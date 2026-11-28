@@ -13,10 +13,9 @@
 //! - NEVER does: data extraction/dumping, stacked (multi-statement) queries,
 //!   OS-level command execution, or WAF-evasion tamper transformations.
 
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use reqwest::blocking::Client;
-use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -670,26 +669,26 @@ struct Response {
 }
 
 fn send_injectable(
-    client: &Client,
+    client: &SafeHttpClient,
     inj: &Injectable,
     method: &str,
     headers: &HashMap<String, String>,
 ) -> Result<Response> {
     let m = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())?;
-    let mut req = client.request(m, &inj.url);
+    let mut hdrs: Vec<(String, String)> = Vec::new();
     for (k, v) in headers {
         let overridden = inj
             .extra_headers
             .iter()
             .any(|(ek, _)| ek.eq_ignore_ascii_case(k));
         if !overridden {
-            req = req.header(k.as_str(), v.as_str());
+            hdrs.push((k.clone(), v.clone()));
         }
     }
     for (k, v) in &inj.extra_headers {
-        req = req.header(k.as_str(), v.as_str());
+        hdrs.push((k.clone(), v.clone()));
     }
-    if let Some(body) = &inj.body {
+    if inj.body.is_some() {
         let has_ct = headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("content-type"))
@@ -703,16 +702,14 @@ fn send_injectable(
             } else {
                 "application/x-www-form-urlencoded"
             };
-            req = req.header("Content-Type", content_type);
+            hdrs.push(("Content-Type".into(), content_type.into()));
         }
-        req = req.body(body.clone());
     }
-    let resp = req.send()?;
-    let status = resp.status().as_u16();
-    let mut raw = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(resp, 2 * 1024 * 1024), &mut raw);
-    let body = String::from_utf8_lossy(&raw).into_owned();
-    Ok(Response { status, body })
+    let resp = client.send(m, &inj.url, &hdrs, inj.body.as_deref().map(str::as_bytes))?;
+    Ok(Response {
+        status: resp.status,
+        body: resp.body_lossy(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -923,25 +920,19 @@ pub fn run_sqli_audit(cfg: &SqliAuditConfig) -> Result<SqliAuditReport> {
         bail!("POST requires a --data body (urlencoded or JSON)");
     }
 
-    crate::idor_audit::ensure_rustls_ring_provider();
-    let (_, dns_host, pinned_addrs) =
-        crate::idor_audit::resolve_and_pin_live_target_url(&cfg.url, cfg.allow_remote)?;
     let safe_delay = cfg.delay_secs.clamp(1, 30);
-    let mut client_builder = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(
+    let client = SafeHttpClient::new(SafeHttpConfig {
+        allow_remote: cfg.allow_remote,
+        timeout: Duration::from_secs(
             safe_delay
                 .saturating_mul(TIME_PAYLOAD_REPS as u64)
                 .saturating_add(20),
-        ))
-        .redirect(Policy::none())
-        .user_agent(concat!("ShellMind-Guard/", env!("CARGO_PKG_VERSION")));
-    if let Some(ref host) = dns_host
-        && !pinned_addrs.is_empty()
-    {
-        client_builder = client_builder.resolve_to_addrs(host, &pinned_addrs);
-    }
-    let client = client_builder.build()?;
+        ),
+        max_body_bytes: 2 * 1024 * 1024,
+        follow_redirects: false,
+        max_redirects: 0,
+        ..Default::default()
+    });
 
     // Determine the parameter set across all testable surfaces.
     let mut prefs: Vec<ParamRef> = Vec::new();

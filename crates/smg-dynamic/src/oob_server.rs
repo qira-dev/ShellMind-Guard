@@ -424,7 +424,7 @@ pub struct OobClient {
     /// `host:port` for `{{interactsh-host}}`.
     pub host: String,
     nonce: [u8; 16],
-    client: reqwest::blocking::Client,
+    client: crate::safe_http::SafeHttpClient,
 }
 
 impl OobClient {
@@ -453,11 +453,13 @@ impl OobClient {
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("--oob-server must use http:// or https://");
         }
-        crate::idor_audit::ensure_rustls_ring_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = crate::safe_http::SafeHttpClient::new(crate::safe_http::SafeHttpConfig {
+            allow_remote: true,
+            timeout: Duration::from_secs(4),
+            max_body_bytes: MAX_CHECK_RESPONSE_BYTES as usize,
+            max_redirects: 0,
+            ..Default::default()
+        });
         Ok(Self {
             base,
             host,
@@ -482,21 +484,14 @@ impl OobClient {
     /// Queries the listener for callbacks carrying this run's token.
     pub fn check(&self, token: &str) -> Result<Vec<OobHit>> {
         // Tokens are blake3 hex, so direct URL interpolation is safe.
-        let resp = self
-            .client
-            .get(format!("{}/smg-check?token={token}", self.base))
-            .send()?;
-        let status = resp.status();
-        let mut raw = Vec::new();
-        resp.take(MAX_CHECK_RESPONSE_BYTES)
-            .read_to_end(&mut raw)
-            .with_context(|| {
-                format!(
-                    "reading /smg-check response (HTTP {status}) from {}",
-                    self.base
-                )
-            })?;
-        let body: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
+        let resp = self.client.send(
+            reqwest::Method::GET,
+            &format!("{}/smg-check?token={token}", self.base),
+            &[],
+            None,
+        )?;
+        let status = resp.status;
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).with_context(|| {
             format!(
                 "parsing /smg-check response (HTTP {status}) from {}",
                 self.base

@@ -14,14 +14,12 @@
 //! - Deterministic substitution: `{{randstr}}` is derived from the template id
 //!   via BLAKE3 so every re-run is byte-for-byte reproducible (zero hallucination).
 
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use md5::{Digest, Md5};
 use regex::{Captures, Regex};
-use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::redirect::Policy;
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::Sha256;
@@ -30,6 +28,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -773,10 +773,13 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+const MAX_TEMPLATE_HTTP_REQUESTS: usize = 500;
+
 pub struct HttpRunners {
-    no_redirect: Client,
-    redirect: Client,
+    client: SafeHttpClient,
     allow_remote: bool,
+    get_cache: Mutex<HashMap<String, HttpResponse>>,
+    request_count: AtomicUsize,
 }
 
 impl HttpRunners {
@@ -790,59 +793,28 @@ impl HttpRunners {
         timeout: Duration,
         allow_remote: bool,
     ) -> Result<HttpRunners> {
-        crate::idor_audit::ensure_rustls_ring_provider();
-        let pinned = if let Some(u) = base_url {
-            let (_, dns_host, addrs) =
-                crate::idor_audit::resolve_and_pin_live_target_url(u, allow_remote)?;
-            dns_host.map(|h| (h, addrs))
-        } else {
-            None
-        };
-        let build = |redirects: bool| -> Result<Client> {
-            let policy = if redirects {
-                Policy::custom(move |attempt| {
-                    if attempt.previous().len() >= 10 {
-                        return attempt.stop();
-                    }
-                    // Unconditionally deny redirects to cloud metadata / link-local /
-                    // unspecified hosts even when `allow_remote == true` (Council T5).
-                    if crate::idor_audit::validate_live_target_url(
-                        attempt.url().as_str(),
-                        allow_remote,
-                    )
-                    .is_err()
-                    {
-                        return attempt.stop();
-                    }
-                    attempt.follow()
-                })
-            } else {
-                Policy::none()
-            };
-            let mut builder = Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(timeout)
-                .redirect(policy)
-                .user_agent(concat!(
-                    "Mozilla/5.0 (compatible; ShellMind-Guard/",
-                    env!("CARGO_PKG_VERSION"),
-                    ")"
-                ))
-                // Lab-only runner: loopback/RFC1918 targets frequently use
-                // self-signed certs; remote staging targets verify TLS by default.
-                .danger_accept_invalid_certs(!allow_remote); // smg-ignore: SMG-CFG-TLS
-            if let Some((ref host, ref addrs)) = pinned
-                && !addrs.is_empty()
-            {
-                builder = builder.resolve_to_addrs(host, addrs);
-            }
-            let client = builder.build()?;
-            Ok(client)
-        };
-        Ok(HttpRunners {
-            no_redirect: build(false)?,
-            redirect: build(true)?,
+        if let Some(u) = base_url {
+            let _ = crate::idor_audit::resolve_and_pin_live_target_url(u, allow_remote)?;
+        }
+        let client = SafeHttpClient::new(SafeHttpConfig {
             allow_remote,
+            timeout,
+            max_body_bytes: MAX_CAPTURE_BODY,
+            follow_redirects: true,
+            max_redirects: 10,
+            user_agent: concat!(
+                "Mozilla/5.0 (compatible; ShellMind-Guard/",
+                env!("CARGO_PKG_VERSION"),
+                ")"
+            )
+            .to_string(),
+            ..Default::default()
+        });
+        Ok(HttpRunners {
+            client,
+            allow_remote,
+            get_cache: Mutex::new(HashMap::new()),
+            request_count: AtomicUsize::new(0),
         })
     }
 }
@@ -913,42 +885,56 @@ fn send_request(
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("HTTP template engine only supports http/https URLs");
     }
-    let client = if follow_redirects {
-        &runners.redirect
+
+    // Phase 2 (Q94): GET-response deduplication cache within a single run.
+    let cache_key = if *method == reqwest::Method::GET && body.is_empty() {
+        let mut sorted_hdrs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        sorted_hdrs.sort_unstable();
+        Some(format!(
+            "GET|{}|{:?}|{}",
+            url, sorted_hdrs, follow_redirects
+        ))
     } else {
-        &runners.no_redirect
+        None
     };
-    let mut req = client.request(method.clone(), url);
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            req = req.header(name, val);
-        }
+    if let Some(ref key) = cache_key
+        && let Ok(guard) = runners.get_cache.lock()
+        && let Some(cached) = guard.get(key)
+    {
+        return Ok(cached.clone());
     }
-    if !body.is_empty() {
-        req = req.body(body.to_string());
+
+    // Hard global request budget per template run.
+    let sent = runners.request_count.fetch_add(1, Ordering::Relaxed);
+    if sent >= MAX_TEMPLATE_HTTP_REQUESTS {
+        bail!("Template HTTP request budget ({MAX_TEMPLATE_HTTP_REQUESTS}) exceeded for this run");
     }
-    let resp = req.send()?;
-    let status = resp.status().as_u16();
-    let mut header_str = String::new();
-    let hmap: &HeaderMap = resp.headers();
-    for (k, v) in hmap.iter() {
-        header_str.push_str(&format!(
-            "{}: {}\r\n",
-            k.as_str(),
-            v.to_str().unwrap_or("<binary>")
-        ));
+
+    let max_redir = if follow_redirects { 10 } else { 0 };
+    let body_opt = (!body.is_empty()).then_some(body.as_bytes());
+    let resp = runners.client.send_with_redirect_limit(
+        method.clone(),
+        url,
+        headers,
+        body_opt,
+        follow_redirects,
+        max_redir,
+    )?;
+    let out = HttpResponse {
+        status: resp.status,
+        headers: resp.headers_formatted(),
+        body: resp.body_lossy(),
+    };
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = runners.get_cache.lock()
+        && guard.len() < 1024
+    {
+        guard.insert(key, out.clone());
     }
-    let mut bytes = Vec::new();
-    let _ = resp.take(MAX_CAPTURE_BODY as u64).read_to_end(&mut bytes);
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(HttpResponse {
-        status,
-        headers: header_str,
-        body,
-    })
+    Ok(out)
 }
 
 pub fn execute_http_block(

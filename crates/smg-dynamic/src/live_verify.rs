@@ -5,8 +5,9 @@
 //! non-destructive identity/whoami endpoint with redirects disabled so credentials
 //! are never forwarded to third parties, and raw tokens are NEVER logged or printed.
 
-use reqwest::blocking::Client;
-use reqwest::redirect::Policy;
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use smg_graph::{
     Confidence, LatticeFinding, SecretCandidate, extract_aws_secret_near, extract_tokens_from_line,
 };
@@ -50,15 +51,15 @@ pub fn redact_token(raw: &str) -> String {
     format!("{head}****...{tail}")
 }
 
-fn build_verify_client() -> anyhow::Result<Client> {
-    crate::idor_audit::ensure_rustls_ring_provider();
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .redirect(Policy::none())
-        .user_agent(concat!("ShellMind-Guard/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    Ok(client)
+fn build_verify_client() -> anyhow::Result<SafeHttpClient> {
+    Ok(SafeHttpClient::new(SafeHttpConfig {
+        allow_remote: true,
+        timeout: Duration::from_secs(8),
+        max_body_bytes: 256 * 1024,
+        follow_redirects: false,
+        max_redirects: 0,
+        ..Default::default()
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -311,7 +312,7 @@ fn match_provider(token: &str) -> Option<ProviderVerifier> {
 
 /// Verifies a single credential against its provider's read-only endpoint (or `override_url` for tests).
 pub fn verify_single_token(
-    client: &Client,
+    client: &SafeHttpClient,
     token: &str,
     paired_secret: Option<&str>,
     override_url: Option<&str>,
@@ -348,42 +349,53 @@ pub fn verify_single_token(
         return verify_aws_sts(client, token, paired_aws_cred, &target_url);
     }
 
-    let mut req = if spec.method_post {
-        client.post(&target_url)
+    let method = if spec.method_post {
+        reqwest::Method::POST
     } else {
-        client.get(&target_url)
+        reqwest::Method::GET
     };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut body_bytes: Option<&[u8]> = None;
 
-    req = match spec.auth {
-        AuthStyle::Bearer => req.bearer_auth(token),
-        AuthStyle::Header(h) => req.header(h, token),
-        AuthStyle::BasicUserOnly => req.basic_auth(token, Some("")),
-        AuthStyle::Anthropic => req
-            .header("x-api-key", token)
-            .header("anthropic-version", "2023-06-01"),
-        AuthStyle::Notion => req
-            .bearer_auth(token)
-            .header("Notion-Version", "2022-06-28"),
-        AuthStyle::LinearGraphQl => req
-            .header("Authorization", token)
-            .header("Content-Type", "application/json")
-            .body(r#"{"query":"{ viewer { id } }"}"#),
-        AuthStyle::SlackAuthTest => req.bearer_auth(token),
-        AuthStyle::QueryKey(_) | AuthStyle::TelegramGetMe | AuthStyle::AwsSts => req,
-    };
+    match spec.auth {
+        AuthStyle::Bearer | AuthStyle::SlackAuthTest => {
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
+        }
+        AuthStyle::Header(h) => {
+            headers.push((h.into(), token.into()));
+        }
+        AuthStyle::BasicUserOnly => {
+            let encoded = B64.encode(format!("{token}:"));
+            headers.push(("Authorization".into(), format!("Basic {encoded}")));
+        }
+        AuthStyle::Anthropic => {
+            headers.push(("x-api-key".into(), token.into()));
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
+        AuthStyle::Notion => {
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
+            headers.push(("Notion-Version".into(), "2022-06-28".into()));
+        }
+        AuthStyle::LinearGraphQl => {
+            headers.push(("Authorization".into(), token.into()));
+            headers.push(("Content-Type".into(), "application/json".into()));
+            body_bytes = Some(br#"{"query":"{ viewer { id } }"}"#);
+        }
+        AuthStyle::QueryKey(_) | AuthStyle::TelegramGetMe | AuthStyle::AwsSts => {}
+    }
 
-    let resp = match req.send() {
+    let resp = match client.send(method, &target_url, &headers, body_bytes) {
         Ok(r) => r,
         Err(e) => {
             return LiveVerifyStatus::Unverified {
                 provider: spec.provider,
-                reason: format!("network error: {}", sanitize_reqwest_error(&e)),
+                reason: format!("network error: {}", sanitize_error_msg(&e)),
             };
         }
     };
 
-    let status = resp.status().as_u16();
-    let body = read_response_bounded(resp, 256 * 1024);
+    let status = resp.status;
+    let body = resp.body_lossy();
 
     // Slack & Telegram return HTTP 200 with {"ok": true|false}
     if matches!(
@@ -488,7 +500,7 @@ fn extract_identity_hint(body: &str) -> String {
 
 /// Pure-Rust AWS SigV4 `sts:GetCallerIdentity` verification (zero external crypto crate needed).
 fn verify_aws_sts(
-    client: &Client,
+    client: &SafeHttpClient,
     access_key: &str,
     aws_signing_cred: &str,
     url: &str,
@@ -531,25 +543,26 @@ fn verify_aws_sts(
         "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
 
-    let resp = match client
-        .post(url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("X-Amz-Date", &amz_date)
-        .header("Authorization", auth_header)
-        .body(body)
-        .send()
-    {
+    let headers = vec![
+        (
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ),
+        ("X-Amz-Date".into(), amz_date),
+        ("Authorization".into(), auth_header),
+    ];
+    let resp = match client.send(reqwest::Method::POST, url, &headers, Some(body.as_bytes())) {
         Ok(r) => r,
         Err(e) => {
             return LiveVerifyStatus::Unverified {
                 provider: "AWS-STS",
-                reason: format!("network error: {}", sanitize_reqwest_error(&e)),
+                reason: format!("network error: {}", sanitize_error_msg(&e)),
             };
         }
     };
 
-    let status = resp.status().as_u16();
-    let text = read_response_bounded(resp, 256 * 1024);
+    let status = resp.status;
+    let text = resp.body_lossy();
     if status == 200 && text.contains("GetCallerIdentityResult") {
         let arn = text
             .split("<Arn>")
@@ -576,7 +589,7 @@ fn verify_aws_sts(
 
 /// Verifies all secret findings (working tree + git history candidates) and mutates
 /// `findings` in-place with live verification tags, severity upgrades, and optional `--only-verified` filtering.
-fn sanitize_reqwest_error(e: &reqwest::Error) -> String {
+fn sanitize_error_msg(e: &anyhow::Error) -> String {
     let raw = e.to_string();
     let without_url = raw.split(" for url (").next().unwrap_or(&raw).trim();
     let scrubbed: String = without_url
@@ -608,13 +621,6 @@ fn token_matches_rule_hint(tok: &str, rule_id: &str) -> bool {
         "SMG-SEC-GOOGLE" => tok.starts_with("AIza"),
         _ => false,
     }
-}
-
-fn read_response_bounded(resp: reqwest::blocking::Response, max_bytes: usize) -> String {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    let _ = resp.take(max_bytes as u64).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub fn run_live_secret_verification(

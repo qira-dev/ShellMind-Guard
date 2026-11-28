@@ -16,8 +16,7 @@
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use reqwest::blocking::Client;
-use reqwest::redirect::Policy;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -25,7 +24,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::dast_audit::{DastFinding, PageResponse, passive_header_findings, to_page_response};
+use crate::dast_audit::{DastFinding, PageResponse, from_safe_response, passive_header_findings};
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig};
 
 const OPENAPI_PROBE_PATHS: &[&str] = &[
     "/openapi.json",
@@ -86,42 +86,32 @@ fn client_build(
     target_url: Option<&str>,
     allow_remote: bool,
     timeout: Duration,
-    headers: &HashMap<String, String>,
-) -> Result<Client> {
-    crate::idor_audit::ensure_rustls_ring_provider();
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(timeout)
-        .redirect(Policy::none())
-        .user_agent(concat!(
+) -> Result<SafeHttpClient> {
+    if let Some(u) = target_url {
+        let _ = crate::safe_http::validate_and_resolve_url(u, allow_remote)?;
+    }
+    Ok(SafeHttpClient::new(SafeHttpConfig {
+        allow_remote,
+        follow_redirects: false,
+        timeout,
+        max_body_bytes: 2 * 1024 * 1024,
+        user_agent: concat!(
             "Mozilla/5.0 (compatible; ShellMind-Guard-HTTP-Audit/",
             env!("CARGO_PKG_VERSION"),
             ")"
-        ));
-    if let Some(u) = target_url {
-        let (_, dns_host, pinned_addrs) =
-            crate::idor_audit::resolve_and_pin_live_target_url(u, allow_remote)?;
-        if let Some(ref host) = dns_host
-            && !pinned_addrs.is_empty()
-        {
-            builder = builder.resolve_to_addrs(host, &pinned_addrs);
-        }
-    }
-    let mut default_headers = reqwest::header::HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            default_headers.insert(name, val);
-        }
-    }
-    Ok(builder.default_headers(default_headers).build()?)
+        )
+        .to_string(),
+        ..Default::default()
+    }))
 }
 
-fn fetch_passive(client: &Client, url: &str) -> Result<PageResponse> {
-    let resp = client.get(url).send()?;
-    to_page_response(url, resp)
+fn fetch_passive(
+    client: &SafeHttpClient,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<PageResponse> {
+    let resp = client.send(Method::GET, url, headers, None)?;
+    Ok(from_safe_response(url, resp))
 }
 
 fn dedup_insert(findings: &mut Vec<DastFinding>, f: DastFinding) {
@@ -342,18 +332,23 @@ fn detect_schema_kind(content: &str) -> Option<&'static str> {
     None
 }
 
-fn probe_graphql_introspection(client: &Client, endpoint: &str, findings: &mut Vec<DastFinding>) {
-    if let Ok(resp) = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .body(GRAPHQL_INTROSPECTION_QUERY)
-        .send()
-    {
-        let status = resp.status().as_u16();
-        let mut buf = Vec::new();
-        let _ =
-            std::io::Read::read_to_end(&mut std::io::Read::take(resp, 2 * 1024 * 1024), &mut buf);
-        let body = String::from_utf8_lossy(&buf);
+fn probe_graphql_introspection(
+    client: &SafeHttpClient,
+    endpoint: &str,
+    default_headers: &[(String, String)],
+    findings: &mut Vec<DastFinding>,
+) {
+    let mut hdrs = default_headers.to_vec();
+    hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+    hdrs.push(("Content-Type".into(), "application/json".into()));
+    if let Ok(resp) = client.send(
+        Method::POST,
+        endpoint,
+        &hdrs,
+        Some(GRAPHQL_INTROSPECTION_QUERY.as_bytes()),
+    ) {
+        let status = resp.status;
+        let body = resp.body_lossy();
         if (200..300).contains(&status) && body.contains("__schema") {
             dedup_insert(
                 findings,
@@ -385,11 +380,15 @@ pub fn run_http_audit(cfg: &HttpAuditConfig) -> Result<HttpAuditReport> {
         }
     }
 
+    let default_headers: Vec<(String, String)> = cfg
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let client = client_build(
         (!offline_only).then_some(cfg.url.as_str()),
         cfg.allow_remote,
         cfg.timeout,
-        &cfg.headers,
     )?;
     let mut passive: Vec<DastFinding> = Vec::new();
     let mut schema_findings: Vec<DastFinding> = Vec::new();
@@ -400,7 +399,7 @@ pub fn run_http_audit(cfg: &HttpAuditConfig) -> Result<HttpAuditReport> {
 
     if !offline_only {
         // 1. Passive posture: exactly one GET.
-        let page = fetch_passive(&client, &target_url)?;
+        let page = fetch_passive(&client, &target_url, &default_headers)?;
         passive.extend(passive_header_findings(&page));
 
         // 1b. Optional SPA render (`--spa`): JS-executed DOM source-sink
@@ -472,19 +471,15 @@ pub fn run_http_audit(cfg: &HttpAuditConfig) -> Result<HttpAuditReport> {
                 {
                     continue;
                 }
-                let Ok(resp) = client.get(schema_url.as_str()).send() else {
+                let Ok(resp) =
+                    client.send(Method::GET, schema_url.as_str(), &default_headers, None)
+                else {
                     continue;
                 };
-                let status = resp.status().as_u16();
-                if !(200..300).contains(&status) {
+                if !(200..300).contains(&resp.status) {
                     continue;
                 }
-                let mut raw = Vec::new();
-                let _ = std::io::Read::read_to_end(
-                    &mut std::io::Read::take(resp, 2 * 1024 * 1024),
-                    &mut raw,
-                );
-                let body = String::from_utf8_lossy(&raw).into_owned();
+                let body = resp.body_lossy();
                 if detect_schema_kind(&body) == Some("openapi") {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
                         schema_findings.extend(lint_openapi(&value, schema_url.as_str()));
@@ -502,7 +497,12 @@ pub fn run_http_audit(cfg: &HttpAuditConfig) -> Result<HttpAuditReport> {
                 .or_else(|| parsed.join("graphql").ok().map(|u| u.to_string()));
             if let Some(endpoint) = gql {
                 crate::idor_audit::validate_live_target_url(&endpoint, cfg.allow_remote)?;
-                probe_graphql_introspection(&client, &endpoint, &mut schema_findings);
+                probe_graphql_introspection(
+                    &client,
+                    &endpoint,
+                    &default_headers,
+                    &mut schema_findings,
+                );
             }
         }
     }

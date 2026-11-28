@@ -196,32 +196,32 @@ impl CdpEngine {
 
     /// `PUT /json/new?url=about:blank` (older builds only accept GET).
     fn open_page_target(&self) -> Result<String> {
-        use std::io::Read as _;
-        crate::idor_audit::ensure_rustls_ring_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let base = format!("http://127.0.0.1:{}/json/new", self.devtools_port);
-        let resp = match client.put(format!("{base}?url=about:blank")).send() {
-            Ok(resp) if resp.status().is_success() => resp,
+        let client = crate::safe_http::SafeHttpClient::new(crate::safe_http::SafeHttpConfig {
+            allow_remote: false,
+            timeout: Duration::from_secs(5),
+            max_body_bytes: MAX_DEVTOOLS_JSON_BYTES as usize,
+            max_redirects: 0,
+            ..Default::default()
+        });
+        let url = format!(
+            "http://127.0.0.1:{}/json/new?url=about:blank",
+            self.devtools_port
+        );
+        let resp = match client.send(reqwest::Method::PUT, &url, &[], None) {
+            Ok(resp) if (200..300).contains(&resp.status) => resp,
             _ => {
                 // Older Chrome: GET only.
                 let resp = client
-                    .get(format!("{base}?url=about:blank"))
-                    .send()
+                    .send(reqwest::Method::GET, &url, &[], None)
                     .context("creating a CDP page target (/json/new)")?;
-                if !resp.status().is_success() {
-                    bail!("CDP /json/new returned {}", resp.status());
+                if !(200..300).contains(&resp.status) {
+                    bail!("CDP /json/new returned {}", resp.status);
                 }
                 resp
             }
         };
-        let mut raw = Vec::new();
-        resp.take(MAX_DEVTOOLS_JSON_BYTES)
-            .read_to_end(&mut raw)
-            .context("reading CDP /json/new response")?;
-        let parsed: Value = serde_json::from_slice(&raw).context("parsing /json/new response")?;
+        let parsed: Value =
+            serde_json::from_slice(&resp.body).context("parsing /json/new response")?;
         let entry = if parsed.is_array() {
             parsed
                 .as_array()

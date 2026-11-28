@@ -9,9 +9,8 @@
 //!   3. Verifies unauthenticated request is DENIED (`401`/`403`)
 //!   4. Supports vertical BFLA checks (`admin_only: true` must deny regular `user_b`)
 
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig};
 use anyhow::{Context, Result, bail};
-use reqwest::blocking::Client;
-use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -89,89 +88,16 @@ pub struct IdorAuditReport {
 /// - IPv6 link-local (`fe80::/10`), unspecified (`::`), AWS IPv6 IMDS (`fd00:ec2::254`),
 ///   and IPv4-mapped IPv6 encodings of forbidden IPv4 addresses.
 pub fn is_forbidden_metadata_or_special_ip(ip: IpAddr) -> bool {
-    let is_forbidden_v4 = |v4: std::net::Ipv4Addr| {
-        v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_multicast()
-            || v4.is_broadcast()
-            || v4.octets() == [100, 100, 100, 200]
-            || v4.octets() == [192, 0, 0, 192]
-    };
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                is_forbidden_v4(mapped)
-            } else {
-                let segs = v6.segments();
-                // RFC 6052 Well-Known Prefix 64:ff9b::/96 NAT64 embedded IPv4
-                if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                    let embedded = std::net::Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        (segs[6] & 0xff) as u8,
-                        (segs[7] >> 8) as u8,
-                        (segs[7] & 0xff) as u8,
-                    );
-                    if is_forbidden_v4(embedded) {
-                        return true;
-                    }
-                }
-                v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (segs[0] & 0xffc0) == 0xfe80
-                    || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-            }
-        }
-    }
+    crate::safe_http::is_unconditionally_denied_ip(ip)
 }
 
 /// Returns true only for loopback or RFC1918 private lab IPs (never link-local/IMDS/unspecified).
 pub fn is_lab_ip(ip: IpAddr) -> bool {
-    if is_forbidden_metadata_or_special_ip(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                !mapped.is_link_local()
-                    && !mapped.is_unspecified()
-                    && (mapped.is_loopback() || mapped.is_private())
-            } else {
-                v6.is_loopback()
-            }
-        }
-    }
+    crate::safe_http::is_private_or_loopback_ip(ip)
 }
 
 pub fn is_forbidden_metadata_or_special_host(host: &str) -> bool {
-    let clean = host
-        .trim()
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if matches!(
-        clean.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata.azure.com"
-            | "169.254.169.254"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-            | "metadata.tencentyun.com"
-            | "metadata.packet.net"
-    ) {
-        return true;
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return is_forbidden_metadata_or_special_ip(ip);
-    }
-    false
-}
-
-fn is_local_alias_hostname(host: &str) -> bool {
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    clean == "localhost" || clean.ends_with(".local")
+    crate::safe_http::is_denied_metadata_host(host)
 }
 
 /// Resolves `host:port` and enforces both unconditional IMDS/link-local denial
@@ -182,142 +108,30 @@ pub fn resolve_and_validate_live_addrs(
     port: u16,
     allow_remote: bool,
 ) -> Result<Vec<SocketAddr>> {
-    let clean = host.trim().trim_matches(['[', ']']);
-    if clean.is_empty() || clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("Invalid or empty target host '{host}'");
-    }
-    if is_forbidden_metadata_or_special_host(clean) {
-        bail!(
-            "Refusing cloud metadata / link-local / unspecified host '{clean}' (unconditionally denied even with --allow-remote)"
-        );
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        if is_forbidden_metadata_or_special_ip(ip) {
-            bail!(
-                "Refusing cloud metadata / link-local / unspecified IP '{ip}' (unconditionally denied even with --allow-remote)"
-            );
-        }
-        if !allow_remote && !is_lab_ip(ip) {
-            bail!(
-                "Refusing non-lab remote target '{clean}:{port}' (pass --allow-remote for an explicitly owned staging host)"
-            );
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    let local_alias = is_local_alias_hostname(clean);
-    if !allow_remote && !local_alias {
-        bail!(
-            "Refusing non-lab remote target '{clean}:{port}' (pass --allow-remote for an explicitly owned staging host)"
-        );
-    }
-
-    let addrs: Vec<SocketAddr> = (clean, port)
-        .to_socket_addrs()
-        .with_context(|| format!("Failed to resolve target host '{clean}:{port}'"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("Target host '{clean}:{port}' resolved to no addresses");
-    }
-    for addr in &addrs {
-        if is_forbidden_metadata_or_special_ip(addr.ip()) {
-            bail!(
-                "Refusing host '{clean}' resolving to forbidden cloud metadata / link-local / unspecified IP '{}'",
-                addr.ip()
-            );
-        }
-        if !allow_remote && !is_lab_ip(addr.ip()) {
-            bail!(
-                "Refusing local host '{clean}' resolving to non-lab IP '{}'",
-                addr.ip()
-            );
-        }
-    }
-    Ok(addrs)
+    crate::safe_http::resolve_and_validate_addrs(host, port, allow_remote)
 }
 
 /// Unified unconditional IMDS / link-local / lab-scope guardrail.
 /// Even when `allow_remote == true`, cloud metadata & link-local addresses are ALWAYS denied.
 pub fn validate_live_target_url(raw_url: &str, allow_remote: bool) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(raw_url.trim())
-        .with_context(|| format!("Invalid target URL '{raw_url}'"))?;
-    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-        bail!("Unsupported URL scheme '{}'", parsed.scheme());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        bail!("Refusing URL with embedded credentials");
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Target URL is missing host"))?;
-    if is_forbidden_metadata_or_special_host(host) {
-        bail!(
-            "Refusing cloud metadata / link-local / unspecified host '{host}' (unconditionally denied even with --allow-remote)"
-        );
-    }
-    let clean = host.trim_matches(['[', ']']);
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        if is_forbidden_metadata_or_special_ip(ip) {
-            bail!(
-                "Refusing cloud metadata / link-local / unspecified IP '{ip}' (unconditionally denied even with --allow-remote)"
-            );
-        }
-        if !allow_remote && !is_lab_ip(ip) {
-            bail!(
-                "Refusing non-lab remote target '{raw_url}' (pass --allow-remote for an explicitly owned staging host)"
-            );
-        }
-        return Ok(parsed);
-    }
-
-    if is_local_alias_hostname(clean) {
-        // Fail closed on DNS failure or forbidden/non-lab resolution for localhost / *.local.
-        let _ = resolve_and_validate_live_addrs(clean, port, allow_remote)?;
-        return Ok(parsed);
-    }
-
-    if !allow_remote {
-        bail!(
-            "Refusing non-lab remote target '{raw_url}' (pass --allow-remote for an explicitly owned staging host)"
-        );
-    }
-
-    // Even when `allow_remote == true`, if DNS resolves the hostname to any
-    // cloud metadata / link-local / unspecified address, unconditionally deny.
-    if let Ok(addrs) = (clean, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_forbidden_metadata_or_special_ip(addr.ip()) {
-                bail!(
-                    "Refusing host '{clean}' resolving to forbidden cloud metadata / link-local / unspecified IP '{}'",
-                    addr.ip()
-                );
-            }
-        }
-    }
-    Ok(parsed)
+    crate::safe_http::validate_url_with_schemes(
+        raw_url,
+        allow_remote,
+        &["http", "https", "ws", "wss"],
+    )
 }
 
 /// Resolves `raw_url` fail-closed and returns `(parsed_url, clean_dns_host_opt, pinned_addrs)`
-/// so live HTTP `reqwest::blocking::Client` builders can pin `.resolve_to_addrs(...)`
-/// and completely eliminate DNS-rebinding TOCTOU.
+/// so live HTTP clients can pin resolved addresses and eliminate DNS-rebinding TOCTOU.
 pub fn resolve_and_pin_live_target_url(
     raw_url: &str,
     allow_remote: bool,
 ) -> Result<(reqwest::Url, Option<String>, Vec<SocketAddr>)> {
-    let parsed = validate_live_target_url(raw_url, allow_remote)?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Target URL is missing host"))?;
-    let clean = host.trim_matches(['[', ']']);
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = resolve_and_validate_live_addrs(clean, port, allow_remote)?;
-    let dns_host = if clean.parse::<IpAddr>().is_ok() {
-        None
-    } else {
-        Some(clean.to_string())
-    };
-    Ok((parsed, dns_host, addrs))
+    crate::safe_http::validate_and_resolve_url_with_schemes(
+        raw_url,
+        allow_remote,
+        &["http", "https", "ws", "wss"],
+    )
 }
 
 fn looks_like_html_or_error_envelope(body: &str) -> bool {
@@ -396,7 +210,7 @@ pub fn run_idor_audit_config_with_options(
     allow_remote: bool,
     allow_mutations: bool,
 ) -> Result<IdorAuditReport> {
-    let (base_parsed, pinned_host, pinned_addrs) =
+    let (base_parsed, _pinned_host, _pinned_addrs) =
         resolve_and_pin_live_target_url(&cfg.base_url, allow_remote)?;
     if !matches!(base_parsed.scheme(), "http" | "https") {
         bail!("IDOR audit requires http:// or https:// base_url");
@@ -416,16 +230,13 @@ pub fn run_idor_audit_config_with_options(
         );
     }
 
-    ensure_rustls_ring_provider();
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .redirect(Policy::none())
-        .user_agent(concat!("ShellMind-Guard/", env!("CARGO_PKG_VERSION")));
-    if let Some(ref host_name) = pinned_host {
-        builder = builder.resolve_to_addrs(host_name, &pinned_addrs);
-    }
-    let client = builder.build()?;
+    let client = SafeHttpClient::new(SafeHttpConfig {
+        allow_remote,
+        follow_redirects: false,
+        timeout: Duration::from_secs(10),
+        max_body_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    });
 
     let base = cfg.base_url.trim_end_matches('/');
     let mut outcomes = Vec::with_capacity(cfg.checks.len());
@@ -576,28 +387,31 @@ pub fn run_idor_audit_config_with_options(
 }
 
 fn send_with_headers(
-    client: &Client,
+    client: &SafeHttpClient,
     method: reqwest::Method,
     url: &str,
     headers: &HashMap<String, String>,
     body: Option<&serde_json::Value>,
 ) -> Result<(u16, String)> {
-    let mut req = client.request(method, url);
-    if let Some(json_body) = body {
-        req = req.json(json_body);
-    }
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let resp = req
-        .send()
+    let mut hdrs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let payload = if let Some(json_body) = body {
+        if !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            hdrs.push(("Content-Type".into(), "application/json".into()));
+        }
+        Some(serde_json::to_vec(json_body).context("Failed serializing IDOR JSON body")?)
+    } else {
+        None
+    };
+    let resp = client
+        .send(method, url, &hdrs, payload.as_deref())
         .with_context(|| format!("HTTP request failed for {url}"))?;
-    let status = resp.status().as_u16();
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(resp, 2 * 1024 * 1024), &mut buf)
-        .with_context(|| format!("Failed reading HTTP response body from {url}"))?;
-    let body = String::from_utf8_lossy(&buf).into_owned();
-    Ok((status, body))
+    Ok((resp.status, resp.body_lossy()))
 }
 
 #[cfg(test)]

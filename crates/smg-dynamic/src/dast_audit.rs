@@ -15,11 +15,10 @@
 //!   error-based SQLi signature) — no OS-shell CMDi metacharacter payloads, no
 //!   WAF-evasion catalogs, no data extraction, no destructive payloads.
 
+use crate::safe_http::{SafeHttpClient, SafeHttpConfig, SafeHttpResponse};
 use anyhow::{Result, bail};
 use regex::Regex;
-use reqwest::blocking::Client;
-use reqwest::header::HeaderMap;
-use reqwest::redirect::Policy;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -153,9 +152,8 @@ pub(crate) struct PageResponse {
 }
 
 struct HttpHelper {
-    client: Client,
-    headers: HashMap<String, String>,
-    allow_remote: bool,
+    client: SafeHttpClient,
+    headers: Vec<(String, String)>,
 }
 
 impl HttpHelper {
@@ -165,34 +163,30 @@ impl HttpHelper {
         headers: HashMap<String, String>,
         allow_remote: bool,
     ) -> Result<HttpHelper> {
-        crate::idor_audit::ensure_rustls_ring_provider();
-        let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
-            .redirect(Policy::none())
-            .user_agent(concat!(
+        if let Some(url) = base_url {
+            let _ = crate::safe_http::validate_and_resolve_url(url, allow_remote)?;
+        }
+        let client = SafeHttpClient::new(SafeHttpConfig {
+            allow_remote,
+            follow_redirects: false,
+            timeout,
+            max_body_bytes: MAX_BODY_CAPTURE,
+            user_agent: concat!(
                 "Mozilla/5.0 (compatible; ShellMind-Guard-DAST/",
                 env!("CARGO_PKG_VERSION"),
                 ")"
-            ));
-        if let Some(url) = base_url {
-            let (_, dns_host, pinned_addrs) =
-                crate::idor_audit::resolve_and_pin_live_target_url(url, allow_remote)?;
-            if let Some(ref host) = dns_host
-                && !pinned_addrs.is_empty()
-            {
-                builder = builder.resolve_to_addrs(host, &pinned_addrs);
-            }
-        }
-        let client = builder.build()?;
+            )
+            .to_string(),
+            ..Default::default()
+        });
+        let hdrs: Vec<(String, String)> = headers.into_iter().collect();
         Ok(HttpHelper {
             client,
-            headers,
-            allow_remote,
+            headers: hdrs,
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn build(
         timeout: Duration,
         headers: HashMap<String, String>,
@@ -202,69 +196,41 @@ impl HttpHelper {
     }
 
     fn get(&self, url: &str) -> Result<PageResponse> {
-        crate::idor_audit::validate_live_target_url(url, self.allow_remote)?;
-        let mut req = self.client.get(url);
-        for (k, v) in &self.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req.send()?;
-        to_page_response(url, resp)
+        let resp = self.client.send(Method::GET, url, &self.headers, None)?;
+        Ok(from_safe_response(url, resp))
     }
 
     fn post_urlencoded(&self, url: &str, body: &str) -> Result<PageResponse> {
-        crate::idor_audit::validate_live_target_url(url, self.allow_remote)?;
-        let mut req = self.client.post(url);
-        for (k, v) in &self.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body.to_string())
-            .send()?;
-        to_page_response(url, resp)
+        let mut hdrs = self.headers.clone();
+        hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        hdrs.push((
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ));
+        let resp = self
+            .client
+            .send(Method::POST, url, &hdrs, Some(body.as_bytes()))?;
+        Ok(from_safe_response(url, resp))
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<PageResponse> {
-        crate::idor_audit::validate_live_target_url(url, self.allow_remote)?;
-        let mut req = self.client.post(url);
-        for (k, v) in &self.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()?;
-        to_page_response(url, resp)
+        let mut hdrs = self.headers.clone();
+        hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        hdrs.push(("Content-Type".into(), "application/json".into()));
+        let resp = self
+            .client
+            .send(Method::POST, url, &hdrs, Some(body.as_bytes()))?;
+        Ok(from_safe_response(url, resp))
     }
 }
 
-pub(crate) fn to_page_response(
-    url: &str,
-    resp: reqwest::blocking::Response,
-) -> Result<PageResponse> {
-    let status = resp.status().as_u16();
-    let mut header_str = String::new();
-    let hm: &HeaderMap = resp.headers();
-    for (k, v) in hm.iter() {
-        header_str.push_str(&format!(
-            "{}: {}\r\n",
-            k.as_str(),
-            v.to_str().unwrap_or("<binary>")
-        ));
-    }
-    let mut bytes = Vec::new();
-    let _ = std::io::Read::read_to_end(
-        &mut std::io::Read::take(resp, MAX_BODY_CAPTURE as u64),
-        &mut bytes,
-    );
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    let page = PageResponse {
+pub(crate) fn from_safe_response(url: &str, resp: SafeHttpResponse) -> PageResponse {
+    PageResponse {
         url: url.to_string(),
-        status,
-        headers: header_str,
-        body,
-    };
-    Ok(page)
+        status: resp.status,
+        headers: resp.headers_formatted(),
+        body: resp.body_lossy(),
+    }
 }
 
 fn extract_forms(html: &str) -> Vec<Form> {
