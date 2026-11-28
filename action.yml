@@ -12,9 +12,9 @@ inputs:
     required: false
     default: "."
   version:
-    description: "ShellMind Guard release tag to install (e.g. v1.5.5)"
+    description: "ShellMind Guard release tag to install (e.g. v1.6.0)"
     required: false
-    default: "v1.5.5"
+    default: "v1.6.0"
   ci:
     description: "Enable CI gate mode (non-zero exit when findings meet fail-on threshold)"
     required: false
@@ -41,6 +41,10 @@ inputs:
     default: ""
   profile-phases:
     description: "Print per-phase wall-clock timing telemetry to stderr (true/false)"
+    required: false
+    default: "false"
+  pr-summary:
+    description: "Write Confirmed+ PR Markdown summary to GITHUB_STEP_SUMMARY and emit GitHub Actions inline annotations (true/false)"
     required: false
     default: "false"
 
@@ -78,6 +82,7 @@ runs:
         SMG_SARIF: ${{ inputs.sarif }}
         SMG_CHANGED_SINCE: ${{ inputs.changed-since }}
         SMG_PROFILE: ${{ inputs.profile-phases }}
+        SMG_PR_SUMMARY: ${{ inputs.pr-summary }}
       run: |
         set -euo pipefail
         export PATH="${HOME}/.local/bin:${PATH}"
@@ -112,6 +117,13 @@ runs:
 
         if [[ "${SMG_PROFILE}" == "true" ]]; then
           args+=("--profile-phases")
+        fi
+
+        if [[ "${SMG_PR_SUMMARY}" == "true" ]]; then
+          args+=("--github-annotations")
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            args+=("--pr-markdown" "${GITHUB_STEP_SUMMARY}")
+          fi
         fi
 
         smg --version

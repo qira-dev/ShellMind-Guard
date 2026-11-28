@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.6.0] - 2026-11-29
+
+### Structural Purification & Determinism
+- **Bit-for-Bit `1T == 16T` Determinism:** Canonical sorting (`BTreeSet` + BLAKE3 `canonical_witness_hash`), POSIX `/` + Unicode NFC path normalization, UTF-8 BOM stripping, non-UTF8 safe skip counter (`skipped_non_utf8`), v2 baseline fingerprints `(rule_id, posix_rel_path, enclosing_symbol, blake3(whitespace_normalized_sink_line))`, and locked golden snapshots (`tests/determinism_1t_vs_16t.rs`).
+- **Modular Architecture:** Decomposed `src/lib.rs` (`6,679` -> `42` LOC) into `cli`, `baseline`, `pipeline`, `render`, `hooks`, `commands`, and extracted `crates/smg-dynamic` (`unsafe_code = "forbid"`).
+- **Unified `SafeHttpClient`:** Wired DNS-pinned, redirect-revalidating, IMDS/IPv4-mapped-IPv6-blocking `SafeHttpClient` across `idor_audit`, `dast_audit`, `http_audit`, `sqli_audit`, `templates_audit` (+ GET dedup cache & 500-req budget), `live_verify`, `oob_server`, and `cdp_engine`.
+- **Pure-Rust OCI & Proxy Hardening:** Replaced external `gzip` shell-out with pure-Rust `flate2` + streaming `tar`; strict `httparse` RFC 9112 proxy framing; per-IP OOB rate limiting.
+
+### Formal Core, Sandbox, MCP & Precision
+- **Unified `smg-graph::formal`:** Consolidated `Tnum`, `SparseOctagon`, `PointerAliasUnionFind`, and pure-Rust `CdclSolver`; wired `PointerAliasUnionFind` into `phase9/mem_typestate.rs` aliased UAF detection; gated external `z3` behind `--smt-z3`; added 2s per-file Tree-sitter DoS timeout + `degraded_files` surfacing; migrated `ast_cache` to `PRAGMA user_version = 2` compact binary `postcard` (`SMG2`).
+- **Hardened Read-Only MCP & Sandbox:** `smg mcp` is strictly Read-Only by default (`--allow-write` opt-in, `.git/hooks` permanently removed from MCP, `--print-config <claude|cursor|windsurf|antigravity>`, `<untrusted_source_snippet>` framing, protocol `2024-11-05`/`2025-03-26`); isolated all `smg-sandbox` `unsafe` syscalls into `sys_sandbox.rs`; added `is_spa_catchall_html` guard.
+- **Declarative Custom Rules & Reporting:** Wired `[custom_guards]`, `[custom_sanitizers]`, `[custom_sinks]`, and `[custom_secrets]` (exemption rules stripped on untrusted repos); added live-token redaction across terminal/SARIF/PR Markdown (`--pr-markdown`, `--github-annotations`, `action.yml` `pr-summary`); added `deny.toml`, `cargo-binstall` metadata, `<= 16 MiB` release size guardrail, `docs/{rules,mcp,sandbox,frontier,security-model,benchmarks}.md`, and slim `README.md`.
+
 ## [Unreleased]
 
 ## [1.5.5] - 2026-11-26

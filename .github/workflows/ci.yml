@@ -58,8 +58,9 @@ jobs:
           SMG_ENFORCE_PRECISION_GATE: "1"
           RUST_MIN_STACK: "16777216"
         run: cargo test --workspace --locked
-      - name: Self-Scan Dogfood Gate (Ubuntu)
+      - name: Self-Scan Dogfood & Offline MCP Gate (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           cargo run --locked -- scan src --ci --format sarif --sarif /tmp/self-src.sarif
           cargo run --locked -- scan crates --ci --format sarif --sarif /tmp/self-crates.sarif
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n' | cargo run --locked -- mcp | grep -q '"shellmind-guard"'
