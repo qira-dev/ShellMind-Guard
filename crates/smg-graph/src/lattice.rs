@@ -76,6 +76,10 @@ pub fn compute_rule_telemetry(findings: &[LatticeFinding]) -> Vec<RuleHitStat> {
     out
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphAnalysisResult {
     pub parsed_files: usize,
@@ -87,6 +91,9 @@ pub struct GraphAnalysisResult {
     pub findings: Vec<LatticeFinding>,
     #[serde(default)]
     pub route_schemas: Vec<crate::phase10::RouteSchema>,
+    /// Phase 3/4: Number of files with degraded Tree-sitter parses (syntax errors or 2s timeout).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub degraded_files: usize,
 }
 
 pub fn solve_guard_lattice(summaries: &[FileAstSummary]) -> GraphAnalysisResult {
@@ -2228,6 +2235,8 @@ pub fn solve_guard_lattice_with_slice_mode(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    let degraded_files = summaries.iter().filter(|s| s.parse_degraded).count();
+
     GraphAnalysisResult {
         parsed_files: summaries.len(),
         symbol_count: graph.node_count(),
@@ -2236,6 +2245,7 @@ pub fn solve_guard_lattice_with_slice_mode(
         active_domains,
         findings: deduped,
         route_schemas,
+        degraded_files,
     }
 }
 

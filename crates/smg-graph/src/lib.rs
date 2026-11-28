@@ -207,6 +207,7 @@ pub fn analyze_codebase_cached_changed_since(
                 active_domains: Vec::new(),
                 findings: Vec::new(),
                 route_schemas: Vec::new(),
+                degraded_files: 0,
             },
         ));
     }

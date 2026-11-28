@@ -231,6 +231,20 @@ pub fn analyze_c_cpp_memory_typestate(rel_path: &str, source: &str) -> Vec<Local
     findings
 }
 
+fn ptr_alias_copy_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:const|struct|unsigned|signed)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*\s*\*+\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;")
+            .unwrap()
+    })
+}
+
+fn is_unexpanded_macro_call(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9_]{3,}\s*\(").unwrap());
+    re.is_match(line)
+}
+
 fn analyze_c_cpp_lines_window(
     rel_path: &str,
     lines: &[&str],
@@ -238,6 +252,8 @@ fn analyze_c_cpp_lines_window(
     findings: &mut Vec<LocalStaticFinding>,
 ) {
     let mut ptr_states: HashMap<String, PtrState> = HashMap::new();
+    let mut ptr_aliases = crate::formal::PointerAliasUnionFind::default();
+    let mut tracked_vars: Vec<String> = Vec::new();
     let mut buf_sizes: HashMap<String, (usize, i32)> = HashMap::new();
     let mut brace_depth: i32 = 0;
 
@@ -357,7 +373,23 @@ fn analyze_c_cpp_lines_window(
             continue;
         }
 
-        // 4. `free(p)` / `delete p` -> Double-Free check + transition to Freed
+        // 3b. Pointer alias copy (`q = p;` or `T *q = p;`) -> union in `PointerAliasUnionFind`
+        if let Some(c) = ptr_alias_copy_re().captures(line)
+            && let (Some(lhs), Some(rhs)) = (c.get(1), c.get(2))
+        {
+            let lhs_s = lhs.as_str();
+            let rhs_s = rhs.as_str();
+            if lhs_s != rhs_s && !matches!(rhs_s, "NULL" | "nullptr" | "0" | "true" | "false") {
+                ptr_aliases.union_names(lhs_s, rhs_s);
+                for name in [lhs_s, rhs_s] {
+                    if !tracked_vars.iter().any(|x| x == name) && tracked_vars.len() < 128 {
+                        tracked_vars.push(name.to_string());
+                    }
+                }
+            }
+        }
+
+        // 4. `free(p)` / `delete p` -> Double-Free check + transition to Freed (propagating to aliases)
         if let Some(c) = free_call_re().captures(line)
             && let Some(v) = c.get(1).or_else(|| c.get(2))
         {
@@ -374,7 +406,11 @@ fn analyze_c_cpp_lines_window(
                     symbol: var.to_string(),
                     sink_kind: SinkKind::MemorySafety,
                     missing_guard: GuardKind::MemoryBounds,
-                    confidence: Confidence::Confirmed,
+                    confidence: if is_unexpanded_macro_call(line) {
+                        Confidence::Heuristic
+                    } else {
+                        Confidence::Confirmed
+                    },
                     remediation: format!(
                         "Set `{var} = NULL` immediately after freeing and ensure single ownership."
                     ),
@@ -385,6 +421,15 @@ fn analyze_c_cpp_lines_window(
                     (line.starts_with("if ") || line.starts_with("if(")) && !line.contains('{');
                 if !is_single_line_cond {
                     ptr_states.insert(var.to_string(), PtrState::Freed(ln, brace_depth));
+                    // Propagate `Freed` state to all Steensgaard aliases of `var`
+                    let aliases: Vec<String> = tracked_vars
+                        .iter()
+                        .filter(|other| other.as_str() != var && ptr_aliases.same_alias(var, other))
+                        .cloned()
+                        .collect();
+                    for al in aliases {
+                        ptr_states.insert(al, PtrState::Freed(ln, brace_depth));
+                    }
                 }
             }
             continue;
@@ -647,6 +692,23 @@ async fn safe_drop(m: &Mutex<u32>) {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule_id, "SMG-CONC-DEADLOCK");
         assert!(hits[0].title.contains("acquired at line 4"));
+    }
+
+    #[test]
+    fn catches_aliased_pointer_uaf_via_union_find() {
+        let c = r#"
+void aliased_uaf(struct Node *p) {
+    struct Node *q = p;
+    free(p);
+    q->val = 42;
+}
+"#;
+        let hits = analyze_c_cpp_memory_typestate("src/alias.c", c);
+        assert!(
+            hits.iter()
+                .any(|h| h.rule_id == "SMG-MEM-BOUNDS" && h.title.contains("Use-after-free")),
+            "aliased pointer q = p; free(p); q->val = 42 must trigger UAF: {hits:?}"
+        );
     }
 
     #[test]

@@ -474,6 +474,13 @@ pub(crate) fn format_scan_output(
                 outcome.delta.added_or_modified,
                 outcome.delta.unchanged_cached
             ));
+            if outcome.graph.degraded_files > 0 {
+                out.push_str(&format!(
+                    "  {} {} file(s) had degraded AST parses (syntax errors or 2s timeout); static findings preserved.\n",
+                    pal.cyan("[i]"),
+                    outcome.graph.degraded_files
+                ));
+            }
             if outcome.graph.findings.is_empty() {
                 out.push_str(&format!(
                     "  {}\n",

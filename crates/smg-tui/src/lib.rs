@@ -3563,6 +3563,7 @@ mod tests {
             route_entries: 2,
             active_domains: vec!["web".to_string()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings: vec![LatticeFinding {
                 id: "SMG-RACE-002".into(),
                 rule_id: "SMG-RACE-001".into(),
@@ -3646,6 +3647,7 @@ mod tests {
             route_entries: 20,
             active_domains: vec!["web".to_string()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings,
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3735,6 +3737,7 @@ mod tests {
             route_entries: 3,
             active_domains: vec!["web".into()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings: vec![f3, f1, f2],
         };
         // Mark SMG-RACE-003 (MEDIUM) as PROVEN -> must sort first ahead of CRITICAL
@@ -3779,6 +3782,7 @@ mod tests {
             route_entries: 1,
             active_domains: vec!["web".into()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings: vec![LatticeFinding {
                 id: "SMG-RACE-002".into(),
                 rule_id: "SMG-RACE-001".into(),
@@ -3840,6 +3844,7 @@ mod tests {
             route_entries: 3,
             active_domains: vec!["web".into(), "concurrency".into()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings: vec![LatticeFinding {
                 id: "SMG-RACE-002".into(),
                 rule_id: "SMG-RACE-001".into(),
@@ -3972,6 +3977,7 @@ mod tests {
             route_entries: 2,
             active_domains: vec!["web".into()],
             route_schemas: Vec::new(),
+            degraded_files: 0,
             findings: vec![f1.clone(), f2],
         };
         let mut state = TuiState::new(&tmp, graph, Vec::new(), 5);

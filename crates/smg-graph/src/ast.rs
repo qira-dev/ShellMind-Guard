@@ -391,6 +391,98 @@ impl SymbolInfo {
     }
 }
 
+fn compile_bounded_custom_regexes(patterns: &[String]) -> Vec<regex::Regex> {
+    patterns
+        .iter()
+        .take(64)
+        .filter(|p| !p.trim().is_empty() && p.len() <= 512)
+        .filter_map(|p| {
+            regex::RegexBuilder::new(p)
+                .size_limit(256 * 1024)
+                .dfa_size_limit(256 * 1024)
+                .build()
+                .ok()
+        })
+        .collect()
+}
+
+/// Applies safe, declarative `[custom_secrets]`, `[custom_sinks]`, and `[custom_sanitizers]`
+/// rules from `.shellmind-guard.toml` (never executes shell commands; `[custom_sanitizers]` is
+/// stripped on untrusted repos by `load_trusted_from_dir(root, false)`).
+fn apply_declarative_custom_rules(
+    rel_path: &str,
+    source: &str,
+    cfg: &ShellMindGuardConfig,
+    findings: &mut Vec<LocalStaticFinding>,
+) {
+    let custom_secret_res = compile_bounded_custom_regexes(&cfg.custom_secrets.patterns);
+    let custom_sink_res = compile_bounded_custom_regexes(&cfg.custom_sinks.patterns);
+    let custom_san_res = compile_bounded_custom_regexes(&cfg.custom_sanitizers.patterns);
+    let has_san_names = !cfg.custom_sanitizers.names.is_empty();
+
+    if !custom_secret_res.is_empty() || !custom_sink_res.is_empty() {
+        for (idx, line) in source.lines().enumerate() {
+            let ln = idx + 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            for re in &custom_secret_res {
+                if re.is_match(line) {
+                    findings.push(LocalStaticFinding {
+                        rule_id: "SMG-SEC-CUSTOM".into(),
+                        severity: "HIGH".into(),
+                        title: "Matched declarative `[custom_secrets]` pattern from `.shellmind-guard.toml`".into(),
+                        rel_path: rel_path.to_string(),
+                        line: ln,
+                        symbol: "custom_secret".into(),
+                        sink_kind: SinkKind::SecretLeak,
+                        missing_guard: GuardKind::SecretPolicy,
+                        confidence: Confidence::Confirmed,
+                        remediation: "Remove the hardcoded credential and load it from a secret manager or environment variable.".into(),
+                    });
+                    break;
+                }
+            }
+            for re in &custom_sink_res {
+                if re.is_match(line) {
+                    findings.push(LocalStaticFinding {
+                        rule_id: "SMG-CMDI-001".into(),
+                        severity: "HIGH".into(),
+                        title: "Matched declarative `[custom_sinks]` pattern from `.shellmind-guard.toml`".into(),
+                        rel_path: rel_path.to_string(),
+                        line: ln,
+                        symbol: "custom_sink".into(),
+                        sink_kind: SinkKind::CommandInjection,
+                        missing_guard: GuardKind::CmdSanitizer,
+                        confidence: Confidence::Confirmed,
+                        remediation: "Validate or sanitize inputs before invoking this custom security-sensitive sink.".into(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    if !custom_san_res.is_empty() || has_san_names {
+        let lines: Vec<&str> = source.lines().collect();
+        findings.retain(|f| {
+            if f.missing_guard == GuardKind::SecretPolicy {
+                return true;
+            }
+            let Some(line) = f.line.checked_sub(1).and_then(|i| lines.get(i)) else {
+                return true;
+            };
+            let matches_name = cfg.custom_sanitizers.names.iter().any(|n| {
+                let t = n.trim();
+                !t.is_empty() && line.contains(t)
+            });
+            let matches_re = custom_san_res.iter().any(|re| re.is_match(line));
+            !(matches_name || matches_re)
+        });
+    }
+}
+
 pub fn parse_file_ast_with_hash(
     file: &IndexedFile,
     cfg: &ShellMindGuardConfig,
@@ -458,6 +550,9 @@ pub fn parse_file_ast_with_hash(
     } else {
         crate::secrets_config::scan_secrets_and_config(&file.rel_path, source)
     };
+    if !is_scanner_rule_cfg {
+        apply_declarative_custom_rules(&file.rel_path, source, cfg, &mut static_findings);
+    }
     if !is_scanner_rule_cfg && !matches!(file.language, Language::Solidity | Language::Move) {
         static_findings.extend(crate::infra_dos::scan_infra_dos_crypto_and_queues(
             &file.rel_path,
@@ -775,9 +870,19 @@ pub(crate) fn is_auth_guard_ident(name: &str, cfg: &ShellMindGuardConfig) -> boo
     {
         return false;
     }
-    cfg.guards.auth_guards.iter().any(|pat| {
+    if cfg.guards.auth_guards.iter().any(|pat| {
         let p = pat.to_ascii_lowercase();
         low == p || low.ends_with(&format!(".{}", p)) || low.starts_with(&format!("{}(", p))
+    }) {
+        return true;
+    }
+    // Phase 4/5: Honor declarative `[custom_guards].names` (stripped on untrusted repos).
+    cfg.custom_guards.names.iter().any(|pat| {
+        let p = pat.trim().to_ascii_lowercase();
+        !p.is_empty()
+            && (low == p
+                || low.ends_with(&format!(".{}", p))
+                || low.starts_with(&format!("{}(", p)))
     })
 }
 
