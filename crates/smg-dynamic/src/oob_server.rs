@@ -221,7 +221,7 @@ pub fn start_oob_server(listen: SocketAddr, log_path: Option<PathBuf>) -> Result
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
@@ -254,7 +254,7 @@ pub fn start_oob_server(listen: SocketAddr, log_path: Option<PathBuf>) -> Result
                     );
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
