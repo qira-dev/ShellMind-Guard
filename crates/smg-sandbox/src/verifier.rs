@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::{Context, Result};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -379,15 +380,17 @@ async fn read_probe_bounded(stream: &mut ProbeStream) -> Result<(u16, String, bo
     };
     let hdrs = String::from_utf8_lossy(hdr_bytes);
     let status = extract_http_status(&hdrs);
-    let is_html = hdrs.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("content-type:")
-            && l.to_ascii_lowercase().contains("text/html")
-    });
+    let content_type_line = hdrs
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+        .unwrap_or("");
     let decoded = if is_chunked_encoding(&hdrs) {
         decode_chunked_body(body_bytes)
     } else {
         String::from_utf8_lossy(body_bytes).to_string()
     };
+    let is_html = content_type_line.to_ascii_lowercase().contains("text/html")
+        || crate::is_spa_catchall_html(&decoded, content_type_line);
     if res.is_err() && status == 0 {
         anyhow::bail!("Timed out reading HTTP response");
     }
@@ -1404,8 +1407,16 @@ async fn verify_csrf_origin_probe_with_tls(
         "{m} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.shellmind.invalid\r\nCookie: session=smg_csrf_probe\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let (code, _, resp_body) = send_raw_protocol_probe(port, use_tls, &req).await?;
-    let (status, evidence) = if (200..300).contains(&code) && !is_failure_envelope(code, &resp_body)
+    let (code, head, resp_body) = send_raw_protocol_probe(port, use_tls, &req).await?;
+    let ct_line = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+        .unwrap_or("");
+    let is_spa_html = ct_line.to_ascii_lowercase().contains("text/html")
+        || crate::is_spa_catchall_html(&resp_body, ct_line);
+    let (status, evidence) = if (200..300).contains(&code)
+        && !is_spa_html
+        && !is_failure_envelope(code, &resp_body)
     {
         (
             VerificationStatus::Proven,
@@ -3348,5 +3359,106 @@ mod tests {
             classify_race_ledger_bodies(req, &solvent),
             RaceLedgerVerdict::SerializedSolvent(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_spa_catchall_html_and_http_500_never_yield_proven() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status_line, ctype, body) = if first.contains("/crash500") {
+                        (
+                            "500 Internal Server Error",
+                            "application/json",
+                            r#"{"error":"panic"}"#,
+                        )
+                    } else {
+                        // Misconfigured SPA dev server returning index.html shell even with text/plain!
+                        (
+                            "200 OK",
+                            "text/plain",
+                            "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div></body></html>",
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let make_finding = |id: &str, rule: &str, route: &str, guard: GuardKind| LatticeFinding {
+            id: id.into(),
+            rule_id: rule.into(),
+            severity: "HIGH".into(),
+            title: format!("Test {rule}"),
+            file: "src/app.ts".into(),
+            line: 10,
+            status: "SUSPECT".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: route.into(),
+            sink_kind: SinkKind::SqlWrite,
+            missing_guard: guard,
+            witness_path: vec![],
+            remediation: String::new(),
+            proof_reasons: vec![],
+        };
+
+        // 1. SPA catchall HTML (even with Content-Type: text/plain) -> SuspectUnverified across Auth, CSRF & Race
+        let spa_auth = verify_auth_invariant(
+            port,
+            &make_finding("F1", "SMG-AUTH-001", "POST /api/spa", GuardKind::Auth),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spa_auth.status, VerificationStatus::SuspectUnverified);
+
+        let spa_csrf = verify_csrf_origin_probe(
+            port,
+            &make_finding(
+                "F2",
+                "SMG-CSRF-001",
+                "POST /api/spa",
+                GuardKind::CsrfProtection,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spa_csrf.status, VerificationStatus::SuspectUnverified);
+
+        let spa_race = verify_concurrency_invariant(
+            port,
+            &make_finding("F3", "SMG-RACE-001", "POST /api/spa", GuardKind::TxLock),
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(spa_race.status, VerificationStatus::SuspectUnverified);
+
+        // 2. HTTP 500 server crash -> SuspectUnverified (never Proven)
+        let err_auth = verify_auth_invariant(
+            port,
+            &make_finding("F4", "SMG-AUTH-001", "POST /crash500", GuardKind::Auth),
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_auth.status, VerificationStatus::SuspectUnverified);
+
+        let err_race = verify_concurrency_invariant(
+            port,
+            &make_finding("F5", "SMG-RACE-001", "POST /crash500", GuardKind::TxLock),
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_race.status, VerificationStatus::SuspectUnverified);
     }
 }

@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 pub mod bwrap;
 pub mod h2_race_snapshot;
 mod sys_sandbox;

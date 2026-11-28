@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::path::Path;
 
 /// Cross-platform sandbox isolation backend detected at runtime.
@@ -168,15 +169,7 @@ mod imp {
     pub fn kill_active_sandbox_pgid() {
         let pgid = ACTIVE_SANDBOX_PGID.swap(0, Ordering::SeqCst);
         if pgid > 0 {
-            #[cfg(target_os = "linux")]
-            // SAFETY: `pgid` is an active positive sandbox process-group id spawned with `.process_group(0)`.
-            unsafe {
-                libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
-            }
-            #[cfg(not(target_os = "linux"))]
-            unsafe {
-                libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
-            }
+            crate::sys_sandbox::kill_process_group_sigkill(pgid);
         }
     }
 
@@ -190,10 +183,7 @@ mod imp {
             // to prevent PID-recycling collisions against unrelated processes.
             let still_running = matches!(self.child.try_wait(), Ok(None));
             if still_running && pid > 0 {
-                // SAFETY: `pid` is a live process-group leader owned by `self.child` (not yet waited).
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
+                crate::sys_sandbox::kill_process_group_sigkill(pid);
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
@@ -384,60 +374,9 @@ mod imp {
         )
     }
 
-    #[cfg(target_os = "linux")]
-    fn compute_rlimit_as_bytes(mem_mb: u64) -> Option<libc::rlim_t> {
-        let bytes = mem_mb.checked_mul(1024 * 1024)?;
-        #[allow(clippy::unnecessary_cast)]
-        let max_rlim = libc::rlim_t::MAX as u64;
-        Some(bytes.min(max_rlim) as libc::rlim_t)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn apply_rlimit_as_val(requested: libc::rlim_t) -> std::io::Result<()> {
-        let mut cur = libc::rlimit {
-            rlim_cur: requested,
-            rlim_max: requested,
-        };
-        // Clamp against any pre-existing container hard limit to avoid EPERM.
-        // SAFETY: `cur` is stack-allocated and async-signal-safe; no heap allocation in `pre_exec`.
-        let capped = if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } == 0
-            && cur.rlim_max != libc::RLIM_INFINITY
-        {
-            requested.min(cur.rlim_max)
-        } else {
-            requested
-        };
-        let lim = libc::rlimit {
-            rlim_cur: capped,
-            rlim_max: capped,
-        };
-        // SAFETY: `lim` lives on the stack with a valid initialized `libc::rlimit` layout for RLIMIT_AS.
-        let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn apply_rlimit_as_io(mem_mb: u64) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let requested = compute_rlimit_as_bytes(mem_mb)
-                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-            apply_rlimit_as_val(requested)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // XNU/macOS and several BSDs reject `RLIMIT_AS` in forked children with EINVAL;
-            // Linux enforces `RLIMIT_AS` + cgroups v2, while macOS isolates via Seatbelt profiles.
-            let _ = mem_mb;
-            Ok(())
-        }
-    }
-
     /// Applies an explicit virtual-address-space (`RLIMIT_AS`) cap in MiB to the current process.
     pub fn apply_rlimit_as(mem_mb: u64) -> Result<()> {
-        apply_rlimit_as_io(mem_mb)
+        crate::sys_sandbox::apply_rlimit_as_io(mem_mb)
             .with_context(|| format!("Failed to apply RLIMIT_AS ({} MB)", mem_mb))
     }
 
@@ -479,7 +418,7 @@ mod imp {
             std::thread::spawn(move || {
                 let mut captured = Vec::new();
                 let mut chunk = [0u8; 8192];
-                const CAP: usize = 512 * 1024;
+                const CAP: usize = 1024 * 1024;
                 loop {
                     match out.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
@@ -672,17 +611,9 @@ mod imp {
                 ]);
             }
 
-            #[cfg(target_os = "linux")]
-            if let Some(mb) = probe_cfg.memory_limit_mb.filter(|v| *v > 0 && !used_cgroup)
-                && let Some(lim_bytes) = compute_rlimit_as_bytes(mb)
-            {
-                // SAFETY: `pre_exec` invokes only async-signal-safe `libc::getrlimit`/`libc::setrlimit` without heap allocations.
-                unsafe {
-                    c.pre_exec(move || apply_rlimit_as_val(lim_bytes));
-                }
+            if let Some(mb) = probe_cfg.memory_limit_mb.filter(|v| *v > 0 && !used_cgroup) {
+                crate::sys_sandbox::configure_pre_exec_rlimit_as(&mut c, mb);
             }
-            #[cfg(not(target_os = "linux"))]
-            let _ = used_cgroup;
 
             c.args([
                 "--ro-bind",
@@ -931,10 +862,7 @@ mod imp {
                 cmd.args(["--setenv", k, v]);
             }
             if let Some(mb) = probe_cfg.memory_limit_mb.filter(|v| *v > 0) {
-                // SAFETY: `pre_exec` invokes only async-signal-safe `libc::setrlimit` on `RLIMIT_AS`.
-                unsafe {
-                    cmd.pre_exec(move || apply_rlimit_as_io(mb));
-                }
+                crate::sys_sandbox::configure_pre_exec_rlimit_as(&mut cmd, mb);
             }
             cmd.args(["--", "/bin/sh", "-c", &wrapped_cmd]);
             cmd.stdin(Stdio::null())
@@ -976,10 +904,7 @@ mod imp {
                 cmd.env(k, v);
             }
             if let Some(mb) = probe_cfg.memory_limit_mb.filter(|v| *v > 0 && !used_cgroup) {
-                // SAFETY: `pre_exec` invokes only async-signal-safe `libc::setrlimit` on `RLIMIT_AS`.
-                unsafe {
-                    cmd.pre_exec(move || apply_rlimit_as_io(mb));
-                }
+                crate::sys_sandbox::configure_pre_exec_rlimit_as(&mut cmd, mb);
             }
             cmd.args(["-c", &wrapped_cmd])
                 .current_dir(&abs_root)
@@ -1034,118 +959,7 @@ mod imp {
     static WIN_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[cfg(windows)]
-    mod win_job {
-        use std::os::windows::io::AsRawHandle;
-        use std::process::Child;
-
-        type WinHandle = *mut core::ffi::c_void;
-        type WinBool = i32;
-        type WinDword = u32;
-
-        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
-        const JOB_OBJECT_LIMIT_PROCESS_MEMORY: WinDword = 0x0000_0100;
-        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: WinDword = 0x0000_2000;
-
-        #[repr(C)]
-        struct IoCounters {
-            read_operation_count: u64,
-            write_operation_count: u64,
-            other_operation_count: u64,
-            read_transfer_count: u64,
-            write_transfer_count: u64,
-            other_transfer_count: u64,
-        }
-
-        #[repr(C)]
-        struct JobObjectBasicLimitInformation {
-            per_process_user_time_limit: i64,
-            per_job_user_time_limit: i64,
-            limit_flags: WinDword,
-            minimum_working_set_size: usize,
-            maximum_working_set_size: usize,
-            active_process_limit: WinDword,
-            affinity: usize,
-            priority_class: WinDword,
-            scheduling_class: WinDword,
-        }
-
-        #[repr(C)]
-        struct JobObjectExtendedLimitInformation {
-            basic_limit_information: JobObjectBasicLimitInformation,
-            io_info: IoCounters,
-            process_memory_limit: usize,
-            job_memory_limit: usize,
-            peak_process_memory_used: usize,
-            peak_job_memory_used: usize,
-        }
-
-        unsafe extern "system" {
-            fn CreateJobObjectW(
-                lp_job_attributes: *mut core::ffi::c_void,
-                lp_name: *const u16,
-            ) -> WinHandle;
-            fn SetInformationJobObject(
-                h_job: WinHandle,
-                job_object_information_class: i32,
-                lp_job_object_information: *const core::ffi::c_void,
-                cb_job_object_information_length: WinDword,
-            ) -> WinBool;
-            fn AssignProcessToJobObject(h_job: WinHandle, h_process: WinHandle) -> WinBool;
-            fn TerminateJobObject(h_job: WinHandle, u_exit_code: u32) -> WinBool;
-            fn CloseHandle(h_object: WinHandle) -> WinBool;
-        }
-
-        pub struct JobHandle(WinHandle);
-        // SAFETY: Win32 Job Object handles are kernel objects safe to close/terminate from any thread.
-        unsafe impl Send for JobHandle {}
-        unsafe impl Sync for JobHandle {}
-
-        impl JobHandle {
-            pub fn create_and_assign(child: &Child, memory_limit_mb: Option<u64>) -> Option<Self> {
-                // SAFETY: Valid null-name Job Object creation and extended limit struct initialization.
-                unsafe {
-                    let h = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
-                    if h.is_null() {
-                        return None;
-                    }
-                    let mut info: JobObjectExtendedLimitInformation = core::mem::zeroed();
-                    info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    if let Some(mb) = memory_limit_mb.filter(|v| *v > 0)
-                        && let Some(bytes) = (mb as usize).checked_mul(1024 * 1024)
-                    {
-                        info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-                        info.process_memory_limit = bytes;
-                    }
-                    let ok = SetInformationJobObject(
-                        h,
-                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                        (&raw const info).cast(),
-                        core::mem::size_of::<JobObjectExtendedLimitInformation>() as WinDword,
-                    );
-                    if ok == 0 {
-                        CloseHandle(h);
-                        return None;
-                    }
-                    let proc_h = child.as_raw_handle() as WinHandle;
-                    if AssignProcessToJobObject(h, proc_h) == 0 {
-                        CloseHandle(h);
-                        return None;
-                    }
-                    Some(Self(h))
-                }
-            }
-        }
-
-        impl Drop for JobHandle {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` is a valid owned kernel Job Object handle.
-                unsafe {
-                    let _ = TerminateJobObject(self.0, 1);
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
+    use crate::sys_sandbox::win_job;
 
     pub struct SandboxGuard {
         #[cfg(windows)]
@@ -1363,8 +1177,8 @@ mod imp {
                         if n == 0 {
                             break;
                         }
-                        if buf.len() < 512 * 1024 {
-                            let take = n.min(512 * 1024 - buf.len());
+                        if buf.len() < 1024 * 1024 {
+                            let take = n.min(1024 * 1024 - buf.len());
                             buf.extend_from_slice(&chunk[..take]);
                         }
                     }
@@ -1623,16 +1437,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_rlimit_as_memory_cap_in_child() {
-        use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.args(["-c", "true"]);
-        // SAFETY: `pre_exec` applies async-signal-safe `RLIMIT_AS` before `execve`.
-        unsafe {
-            cmd.pre_exec(|| {
-                apply_rlimit_as(512).map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
+        crate::sys_sandbox::configure_pre_exec_rlimit_as(&mut cmd, 512);
         let status = cmd.status().expect("child shell under 512MB RLIMIT_AS");
         assert!(
             status.success(),

@@ -551,6 +551,17 @@ pub fn version_matches_range(
     true
 }
 
+/// Default staleness threshold (30 days in seconds) before emitting an offline OSV freshness warning (`Q127`).
+pub const ADVISORY_STALE_SECS: i64 = 30 * 86_400;
+
+/// Returns `true` when the local SQLite `advisories.db` has not been synced in over 30 days.
+pub fn is_advisory_db_stale(last_updated_unix: Option<i64>, now_unix: i64) -> bool {
+    match last_updated_unix {
+        Some(ts) if ts > 0 => now_unix.saturating_sub(ts) > ADVISORY_STALE_SECS,
+        _ => true,
+    }
+}
+
 pub fn default_advisories_db_path() -> PathBuf {
     cache_base_dir()
         .join("shellmind-guard")
@@ -794,6 +805,27 @@ impl AdvisoryStore {
             .as_secs() as i64;
         let records = parse_osv_value_into_records(&val, now)?;
         self.upsert_advisories(&records)
+    }
+
+    /// Verifies an optional expected BLAKE3 digest (fail-closed) over raw OSV bundle bytes before importing (`Q127`).
+    pub fn import_osv_bundle_verified(
+        &mut self,
+        raw_bytes: &[u8],
+        expected_blake3_hex: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(exp) = expected_blake3_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual = blake3::hash(raw_bytes).to_hex().to_string();
+            if !actual.eq_ignore_ascii_case(exp) {
+                bail!(
+                    "Offline OSV bundle BLAKE3 verification failed: expected {}, computed {}",
+                    exp,
+                    actual
+                );
+            }
+        }
+        let json_text =
+            std::str::from_utf8(raw_bytes).context("Offline OSV bundle is not valid UTF-8")?;
+        self.import_osv_json(json_text)
     }
 }
 

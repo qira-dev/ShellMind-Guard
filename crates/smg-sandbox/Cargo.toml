@@ -18,6 +18,7 @@ smg-core = { path = "../smg-core" }
 smg-graph = { path = "../smg-graph" }
 
 [lints.rust]
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]

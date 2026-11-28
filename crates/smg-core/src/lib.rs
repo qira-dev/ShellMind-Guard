@@ -5,8 +5,9 @@ pub mod store;
 pub mod yaml;
 
 pub use advisories::{
-    AdvisoryRecord, AdvisoryStore, advisories_db_stamp, default_advisories_db_path,
-    parse_osv_value_into_records, parse_semver_with_prerelease, version_matches_range,
+    ADVISORY_STALE_SECS, AdvisoryRecord, AdvisoryStore, advisories_db_stamp,
+    default_advisories_db_path, is_advisory_db_stale, parse_osv_value_into_records,
+    parse_semver_with_prerelease, version_matches_range,
 };
 pub use config::{AiConfig, SandboxConfig, ShellMindGuardConfig};
 pub use scanner::{

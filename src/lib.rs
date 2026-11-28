@@ -28,6 +28,34 @@ pub use smg_dynamic::{
     proxy, proxy_mitm, safe_http, sqli_audit, templates_audit, tls_audit,
 };
 
+/// Runs the CLI on a dedicated 16 MiB stack thread (preventing 1 MiB main-thread stack overflows
+/// on Windows builds) and maps runtime/IO/config errors to POSIX exit code `2` (`Q126`:
+/// `0` = clean, `1` = policy findings, `2` = CLI/config/IO error).
+pub fn run_cli_entry() -> std::process::ExitCode {
+    const CLI_STACK_BYTES: usize = 16 * 1024 * 1024;
+    let res = match std::thread::Builder::new()
+        .name("smg-main".into())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(run_cli)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(inner) => inner,
+            Err(_) => {
+                eprintln!("Error: smg main thread panicked unexpectedly");
+                return std::process::ExitCode::from(2);
+            }
+        },
+        Err(_) => run_cli(),
+    };
+    match res {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
 #[allow(unused_imports)]
 pub(crate) use baseline::*;
 #[allow(unused_imports)]

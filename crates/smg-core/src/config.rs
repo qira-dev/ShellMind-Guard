@@ -386,15 +386,38 @@ impl ShellMindGuardConfig {
     }
 
     /// Loads `.shellmind-guard.toml` and strips privileged `[sandbox]`, `[ai]`,
-    /// `scan.ignore_paths`, and `[guards]` overrides unless `trust_repo_config`
-    /// is explicitly enabled by the operator (Council CASE-001 T1 + F1-02).
+    /// `scan.ignore_paths`, `[guards]`, and exemption-granting `[custom_guards]` /
+    /// `[custom_sanitizers]` overrides unless `trust_repo_config` is explicitly enabled
+    /// by the operator (Council CASE-001 T1 + F1-02 + Q161/Q165).
+    /// Note: `[custom_sinks]` and `[custom_secrets]` strictly add detections and remain active.
     pub fn load_trusted_from_dir(root: &Path, trust_repo_config: bool) -> Result<Self> {
         let mut cfg = Self::load_from_dir(root)?;
         if !trust_repo_config {
+            let default_ignore = ScanConfig::default().ignore_paths;
+            let default_guards = GuardConfig::default();
+            let had_untrusted_overrides = cfg.sandbox.boot_cmd.is_some()
+                || cfg.ai.is_enabled()
+                || cfg.scan.ignore_paths != default_ignore
+                || cfg.guards.auth_guards != default_guards.auth_guards
+                || cfg.guards.lock_guards != default_guards.lock_guards
+                || cfg.guards.public_routes != default_guards.public_routes
+                || !cfg.custom_guards.names.is_empty()
+                || !cfg.custom_guards.patterns.is_empty()
+                || !cfg.custom_sanitizers.names.is_empty()
+                || !cfg.custom_sanitizers.patterns.is_empty();
+            if had_untrusted_overrides
+                && std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+            {
+                eprintln!(
+                    "[!] Ignoring untrusted repo `.shellmind-guard.toml` exemptions/boot_cmd without --trust-repo-config."
+                );
+            }
             cfg.sandbox = SandboxConfig::default();
             cfg.ai = AiConfig::default();
-            cfg.scan.ignore_paths = ScanConfig::default().ignore_paths;
-            cfg.guards = GuardConfig::default();
+            cfg.scan.ignore_paths = default_ignore;
+            cfg.guards = default_guards;
+            cfg.custom_guards = CustomRulePackConfig::default();
+            cfg.custom_sanitizers = CustomRulePackConfig::default();
         }
         Ok(cfg)
     }

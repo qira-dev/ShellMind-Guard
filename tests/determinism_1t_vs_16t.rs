@@ -86,8 +86,10 @@ fn golden_snapshots_match_fixtures() {
                 golden_path.display()
             )
         });
+        let actual_norm = json_1t.replace("\r\n", "\n");
+        let expected_norm = expected.replace("\r\n", "\n");
         assert_eq!(
-            json_1t, expected,
+            actual_norm, expected_norm,
             "Golden snapshot drift detected on fixture {fixture}! \
              If this behavioral change is intentional, update via SMG_UPDATE_GOLDEN=1."
         );

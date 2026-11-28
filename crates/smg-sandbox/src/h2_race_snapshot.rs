@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Phase 31A: RFC 9113 HTTP/2 Single-Packet Race Engine (`END_STREAM` Gate) &
 //! DB State Snapshot Conservation-of-Value Diff Verifier (strictly loopback-only).
 

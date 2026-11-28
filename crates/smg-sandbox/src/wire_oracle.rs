@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::verifier::{
     SandboxProbeConfig, VerificationStatus, VerifiedFinding, send_http_probe_with_tls,
 };

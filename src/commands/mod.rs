@@ -359,7 +359,18 @@ pub fn run_cli() -> Result<ExitCode> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            let is_error = err.use_stderr();
+            let _ = err.print();
+            return Ok(if is_error {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
+    };
     let color_mode = cli.color;
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
@@ -461,8 +472,10 @@ pub fn run_cli() -> Result<ExitCode> {
                 baseline,
                 write_baseline,
                 min_confidence,
+                all,
                 deep,
                 deep_audit,
+                smt_z3,
                 profile_phases,
                 boot_cmd,
                 port,
@@ -472,6 +485,8 @@ pub fn run_cli() -> Result<ExitCode> {
                 mock_shims,
                 cgroup_v2,
                 sarif,
+                pr_markdown,
+                github_annotations,
                 cyclonedx,
                 export_test,
                 changed_since,
@@ -492,9 +507,14 @@ pub fn run_cli() -> Result<ExitCode> {
                 watch,
             } = *boxed_scan;
             smg_core::set_include_tests(include_tests);
+            smg_graph::smt::set_smt_z3_enabled(smt_z3);
             PROFILE_PHASES_FLAG.store(profile_phases, std::sync::atomic::Ordering::Relaxed);
             let effective_format = if json { OutputFormat::Json } else { format };
-            let min_conf = min_confidence.map(|m| m.to_confidence());
+            let min_conf = if all {
+                Some(Confidence::Heuristic)
+            } else {
+                min_confidence.map(|m| m.to_confidence())
+            };
             let run_pqc = match compliance.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
                 None => false,
                 Some(ref s) if matches!(s.as_str(), "pqc" | "quantum" | "post-quantum") => true,
@@ -671,6 +691,19 @@ pub fn run_cli() -> Result<ExitCode> {
             );
 
             if ci {
+                if let Some(adv_store) = smg_core::AdvisoryStore::open_default_readonly_if_exists()
+                    && let Ok((_, latest)) = adv_store.stats()
+                {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    if smg_core::is_advisory_db_stale(latest, now_unix) {
+                        eprintln!(
+                            "[SMG CI] Notice: offline OSV advisory DB is >30 days old (run `smg deps sync` to refresh)."
+                        );
+                    }
+                }
                 let stale = count_stale_smg_ignores(&path, &pre_suppression_findings);
                 if stale > 0 {
                     eprintln!(
@@ -756,6 +789,23 @@ pub fn run_cli() -> Result<ExitCode> {
                     html_path,
                     to_html_graph(&path.display().to_string(), &outcome.graph, &verified_list),
                 )?;
+            }
+
+            if let Some(ref pr_md_path) = pr_markdown {
+                let md = smg_report::to_pr_markdown_summary_with_codemods(
+                    &outcome.graph.findings,
+                    &verified_list,
+                    |f| synthesize_deterministic_codemod_diff(&path, f),
+                );
+                if let Some(parent) = pr_md_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(pr_md_path, md)?;
+            }
+            if github_annotations {
+                emit_github_actions_annotations(&outcome.graph.findings, &verified_list);
             }
 
             render_scan_output(
@@ -905,14 +955,14 @@ pub fn run_cli() -> Result<ExitCode> {
                                 "[SMG watch] GATE FAILED: {} blocking finding(s)",
                                 next_outcome.graph.findings.len()
                             );
-                            return Ok(ExitCode::from(2));
+                            return Ok(ExitCode::from(1));
                         }
                     }
                 }
             }
 
             if should_fail_gate(&outcome.graph.findings, ci, fail_on) {
-                return Ok(ExitCode::from(2));
+                return Ok(ExitCode::from(1));
             }
         }
         Commands::Replay {
@@ -1050,7 +1100,7 @@ pub fn run_cli() -> Result<ExitCode> {
                         println!("  [MITIGATED] {}", outcome.summary);
                     } else {
                         eprintln!("  [UNMITIGATED] {}", outcome.summary);
-                        return Ok(ExitCode::from(2));
+                        return Ok(ExitCode::from(1));
                     }
                 } else if ai_patch_text.is_some()
                     || (cfg.ai.is_enabled() && trust_repo_config)
@@ -1080,7 +1130,7 @@ pub fn run_cli() -> Result<ExitCode> {
                         println!("  [MITIGATED] {}", cegis.summary);
                     } else {
                         eprintln!("  [UNMITIGATED] {}", cegis.summary);
-                        return Ok(ExitCode::from(2));
+                        return Ok(ExitCode::from(1));
                     }
                 } else {
                     anyhow::bail!(
@@ -2047,11 +2097,19 @@ pub fn run_cli() -> Result<ExitCode> {
                 path,
                 osv_url,
                 from_file,
+                blake3,
             } => {
                 let db_path = smg_core::default_advisories_db_path();
                 let mut store = smg_core::AdvisoryStore::open_default()?;
                 if let Some(ref osv_file) = from_file {
-                    let imported = deps_sync::import_osv_file_to_store(osv_file, &mut store)?;
+                    let imported = if blake3.is_some() {
+                        let raw_bytes = fs::read(osv_file).with_context(|| {
+                            format!("Failed to read offline OSV bundle '{}'", osv_file.display())
+                        })?;
+                        store.import_osv_bundle_verified(&raw_bytes, blake3.as_deref())?
+                    } else {
+                        deps_sync::import_osv_file_to_store(osv_file, &mut store)?
+                    };
                     let (total, _) = store.stats()?;
                     println!(
                         "ShellMind Guard Deps | Imported {} advisory range(s) from {} into {} (total cached: {})",
@@ -2102,14 +2160,24 @@ pub fn run_cli() -> Result<ExitCode> {
                 } else {
                     let store = smg_core::AdvisoryStore::open_at(&db_path, true)?;
                     let (total, last_updated) = store.stats()?;
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let stale_note = if smg_core::is_advisory_db_stale(last_updated, now_unix) {
+                        " [STALE >30d — run `smg deps sync`]"
+                    } else {
+                        " [FRESH]"
+                    };
                     let ts_str = last_updated
                         .map(|ts| ts.to_string())
                         .unwrap_or_else(|| "never".to_string());
                     println!(
-                        "ShellMind Guard Deps | DB: {} | Advisories: {} | Last Sync (UNIX): {}",
+                        "ShellMind Guard Deps | DB: {} | Advisories: {} | Last Sync (UNIX): {}{}",
                         db_path.display(),
                         total,
-                        ts_str
+                        ts_str,
+                        stale_note
                     );
                 }
             }

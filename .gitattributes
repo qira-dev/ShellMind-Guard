@@ -1,0 +1,16 @@
+# Enforce deterministic LF line endings across OS checkouts (prevents Windows CRLF drift in golden snapshots & scripts)
+* text=auto eol=lf
+
+# Binary test fixtures and assets
+*.png binary
+*.jpg binary
+*.ico binary
+*.gz binary
+*.tar binary
+*.zip binary
+*.pkl binary
+*.pt binary
+*.pth binary
+*.der binary
+*.elf binary
+*.so binary

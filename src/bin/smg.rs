@@ -1,3 +1,3 @@
-fn main() -> anyhow::Result<std::process::ExitCode> {
-    shellmind_guard::run_cli()
+fn main() -> std::process::ExitCode {
+    shellmind_guard::run_cli_entry()
 }

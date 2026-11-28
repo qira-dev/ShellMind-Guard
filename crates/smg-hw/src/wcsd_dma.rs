@@ -132,10 +132,31 @@ pub fn audit_linker_script(
         }
     }
 
-    // 1b. RWX memory region check (`SMG-HW-LINKER`)
+    // 1b. RWX memory region check (`SMG-HW-LINKER`) honoring GNU ld `!` attribute negation
     for r in &regions {
-        let pos_attrs = r.attrs.split('!').next().unwrap_or(&r.attrs);
-        if pos_attrs.contains('r') && pos_attrs.contains('w') && pos_attrs.contains('x') {
+        let mut negated = false;
+        let mut pos_w = false;
+        let mut neg_w = false;
+        let mut pos_x = false;
+        let mut neg_x = false;
+        for ch in r.attrs.chars() {
+            if ch == '!' {
+                negated = true;
+            } else if ch == 'w' {
+                if negated {
+                    neg_w = true;
+                } else {
+                    pos_w = true;
+                }
+            } else if ch == 'x' {
+                if negated {
+                    neg_x = true;
+                } else {
+                    pos_x = true;
+                }
+            }
+        }
+        if (pos_w && !neg_w) && (pos_x && !neg_x) {
             findings.push(LocalStaticFinding {
                 rule_id: "SMG-HW-LINKER".into(),
                 severity: "HIGH".into(),
@@ -526,31 +547,110 @@ pub fn compute_wcsd_for_target(
 // ============================================================================
 
 /// Detects embedded DMA cache-coherency hazards:
-/// - Starting DMA TX on a CPU-written buffer without `SCB_CleanDCache` / `dma_sync_single_for_device`
-/// - Reading a DMA RX buffer on CPU without `SCB_InvalidateDCache` / `dma_sync_single_for_cpu`
+/// - Starting DMA TX on a CPU-written buffer without `SCB_CleanDCache` / `dma_sync_single_for_device` / `sys_cache_data_flush_range`
+/// - Reading a DMA RX buffer on CPU without `SCB_InvalidateDCache` / `dma_sync_single_for_cpu` / `sys_cache_data_invd_range`
 pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalStaticFinding> {
     if !source.contains("DMA") && !source.contains("dma_") {
         return Vec::new();
     }
+    static IDENT_RE: OnceLock<Regex> = OnceLock::new();
+    let ident_re =
+        IDENT_RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").expect("ident re"));
+    static UPPER_MACRO_RE: OnceLock<Regex> = OnceLock::new();
+    let upper_macro_re = UPPER_MACRO_RE
+        .get_or_init(|| Regex::new(r"\b([A-Z][A-Z0-9_]{4,})\s*\(").expect("upper macro re"));
+
     let clean_source = smg_graph::taint::strip_comments_simple(source);
     let lines: Vec<&str> = clean_source.lines().collect();
+
+    // Collect buffers placed in non-cacheable / coherent SRAM (`__nocache`, `DTCM`, `dma_alloc_coherent`)
+    let mut nocache_bufs: HashSet<String> = HashSet::new();
+    for line in &lines {
+        let low = line.to_ascii_lowercase();
+        let is_nocache_decl = low.contains("__nocache")
+            || low.contains("\".nocache")
+            || low.contains("noncacheable")
+            || low.contains("dtcm")
+            || low.contains("dma_alloc_coherent")
+            || low.contains("dmam_alloc_coherent");
+        if is_nocache_decl {
+            let lhs = line.split('=').next().unwrap_or(line);
+            let decl_part = lhs.split('[').next().unwrap_or(lhs);
+            if let Some(m) = ident_re.find_iter(decl_part).last() {
+                nocache_bufs.insert(m.as_str().to_string());
+            }
+        }
+    }
 
     let is_clean_line = |l: &str| {
         l.contains("SCB_CleanDCache")
             || l.contains("SCB_CleanInvalidateDCache")
             || l.contains("dma_sync_single_for_device")
+            || l.contains("dma_sync_sg_for_device")
+            || l.contains("dma_sync_single_range_for_device")
+            || l.contains("dma_map_single")
+            || l.contains("sys_cache_data_flush_range")
+            || l.contains("sys_cache_data_flush_all")
+            || l.contains("sys_cache_data_flush_and_invd_range")
+            || l.contains("arch_dcache_flush")
             || l.contains("dcache_clean")
+            || l.contains("DCACHE_CleanByRange")
+            || l.contains("DCACHE_CleanInvalidateByRange")
+            || l.contains("Xil_DCacheFlushRange")
+            || l.contains("Cache_WriteBack")
+            || l.contains("esp_cache_msync")
     };
     let is_invalidate_line = |l: &str| {
         l.contains("SCB_InvalidateDCache")
             || l.contains("SCB_CleanInvalidateDCache")
             || l.contains("dma_sync_single_for_cpu")
+            || l.contains("dma_sync_sg_for_cpu")
+            || l.contains("dma_sync_single_range_for_cpu")
+            || l.contains("dma_unmap_single")
+            || l.contains("sys_cache_data_invd_range")
+            || l.contains("sys_cache_data_invd_all")
+            || l.contains("sys_cache_data_flush_and_invd_range")
+            || l.contains("arch_dcache_invd")
             || l.contains("dcache_invalidate")
+            || l.contains("DCACHE_InvalidateByRange")
+            || l.contains("DCACHE_CleanInvalidateByRange")
+            || l.contains("Xil_DCacheInvalidateRange")
+            || l.contains("esp_cache_msync")
+    };
+    let has_unverified_macro_barrier = |window_lines: &[&str]| -> bool {
+        window_lines.iter().any(|wl| {
+            let wt = wl.trim();
+            if wt.starts_with("#if") {
+                return true;
+            }
+            upper_macro_re.captures_iter(wt).any(|c| {
+                let m = &c[1];
+                !m.starts_with("HAL_")
+                    && !m.starts_with("SCB_")
+                    && (m.contains("CACHE")
+                        || m.contains("BARRIER")
+                        || m.contains("SYNC")
+                        || m.contains("FLUSH")
+                        || m.contains("DMA_PREP"))
+            })
+        })
+    };
+    let uses_nocache_arg = |call_line: &str| -> bool {
+        !nocache_bufs.is_empty()
+            && ident_re
+                .find_iter(call_line)
+                .any(|m| nocache_bufs.contains(m.as_str()))
     };
 
     // Check if the file has a DMA RX completion callback that performs D-Cache invalidation
     let has_rx_callback_invalidate = lines.iter().enumerate().any(|(i, l)| {
-        if l.contains("RxCpltCallback") || l.contains("RxHalfCpltCallback") {
+        if l.contains("RxCpltCallback")
+            || l.contains("RxHalfCpltCallback")
+            || l.contains("RxEventCallback")
+            || l.contains("ConvCpltCallback")
+            || l.contains("dma_rx_callback")
+            || l.contains("dma_callback")
+        {
             let end = (i + 30).min(lines.len());
             lines[i..end].iter().any(|cl| is_invalidate_line(cl))
         } else {
@@ -562,25 +662,38 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let t = line.trim();
-        if t.contains("HAL_DMA_Start")
-            || t.contains("HAL_SPI_Transmit_DMA")
-            || t.contains("HAL_UART_Transmit_DMA")
-        {
+        let is_dma_tx = t.contains("HAL_DMA_Start(")
+            || t.contains("HAL_DMA_Start_IT(")
+            || t.contains("HAL_SPI_Transmit_DMA(")
+            || t.contains("HAL_UART_Transmit_DMA(")
+            || t.contains("HAL_I2C_Master_Transmit_DMA(")
+            || t.contains("HAL_I2C_Slave_Transmit_DMA(")
+            || t.contains("HAL_I2C_Mem_Write_DMA(")
+            || t.contains("HAL_SAI_Transmit_DMA(")
+            || t.contains("HAL_I2S_Transmit_DMA(");
+        if is_dma_tx && !uses_nocache_arg(t) {
             // Look backwards within the current function/local window (up to 25 lines,
             // stopping at a top-level closing brace `}` of a preceding function).
             let mut has_local_clean = false;
+            let mut window_slice: Vec<&str> = Vec::new();
             let start = idx.saturating_sub(25);
             for back in (start..=idx).rev() {
                 let bl = lines[back];
                 if back < idx && bl.starts_with('}') {
                     break;
                 }
+                window_slice.push(bl);
                 if is_clean_line(bl) {
                     has_local_clean = true;
                     break;
                 }
             }
             if !has_local_clean {
+                let conf = if has_unverified_macro_barrier(&window_slice) {
+                    Confidence::Heuristic
+                } else {
+                    Confidence::Confirmed
+                };
                 findings.push(LocalStaticFinding {
                     rule_id: "SMG-HW-DMA".into(),
                     severity: "HIGH".into(),
@@ -590,20 +703,29 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
                     symbol: "dma_tx".into(),
                     sink_kind: SinkKind::MemorySafety,
                     missing_guard: GuardKind::MemoryBounds,
-                    confidence: Confidence::Confirmed,
-                    remediation: "Call `SCB_CleanDCache_by_Addr()` before starting DMA TX, or place the buffer in non-cacheable MPU/DTCM SRAM.".into(),
+                    confidence: conf,
+                    remediation: "Call `SCB_CleanDCache_by_Addr()` / `sys_cache_data_flush_range()` before starting DMA TX, or place the buffer in non-cacheable MPU/DTCM SRAM.".into(),
                 });
             }
         }
-        if t.contains("HAL_SPI_Receive_DMA") || t.contains("HAL_UART_Receive_DMA") {
+        let is_dma_rx = t.contains("HAL_SPI_Receive_DMA(")
+            || t.contains("HAL_UART_Receive_DMA(")
+            || t.contains("HAL_UARTEx_ReceiveToIdle_DMA(")
+            || t.contains("HAL_I2C_Master_Receive_DMA(")
+            || t.contains("HAL_I2C_Slave_Receive_DMA(")
+            || t.contains("HAL_I2C_Mem_Read_DMA(")
+            || t.contains("HAL_ADC_Start_DMA(");
+        if is_dma_rx && !uses_nocache_arg(t) {
             let start = idx.saturating_sub(5);
             let end = (idx + 25).min(lines.len());
             let mut has_local_invalidate = has_rx_callback_invalidate;
+            let mut window_slice: Vec<&str> = Vec::new();
             if !has_local_invalidate {
                 for (cur, cl) in lines.iter().enumerate().take(end).skip(start) {
                     if cur > idx && cl.starts_with('}') {
                         break;
                     }
+                    window_slice.push(cl);
                     if is_invalidate_line(cl) {
                         has_local_invalidate = true;
                         break;
@@ -611,6 +733,11 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
                 }
             }
             if !has_local_invalidate {
+                let conf = if has_unverified_macro_barrier(&window_slice) {
+                    Confidence::Heuristic
+                } else {
+                    Confidence::Confirmed
+                };
                 findings.push(LocalStaticFinding {
                     rule_id: "SMG-HW-DMA".into(),
                     severity: "HIGH".into(),
@@ -620,8 +747,8 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
                     symbol: "dma_rx".into(),
                     sink_kind: SinkKind::MemorySafety,
                     missing_guard: GuardKind::MemoryBounds,
-                    confidence: Confidence::Confirmed,
-                    remediation: "Call `SCB_InvalidateDCache_by_Addr()` after DMA RX completion before CPU reads the buffer.".into(),
+                    confidence: conf,
+                    remediation: "Call `SCB_InvalidateDCache_by_Addr()` / `sys_cache_data_invd_range()` after DMA RX completion before CPU reads the buffer.".into(),
                 });
             }
         }

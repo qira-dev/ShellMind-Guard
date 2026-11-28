@@ -237,6 +237,12 @@ pub(crate) enum DepsAction {
             help = "Import OSV advisory JSON bundle offline instead of querying OSV HTTP API"
         )]
         from_file: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "HEX",
+            help = "Verify expected BLAKE3 hex digest on --from-file offline OSV bundle before importing"
+        )]
+        blake3: Option<String>,
     },
     /// Inspect local offline SQLite CVE/advisory cache path, record count, and sync state
     Status,
@@ -368,6 +374,11 @@ pub(crate) struct ScanCmdArgs {
     pub(crate) min_confidence: Option<MinConfidenceArg>,
     #[arg(
         long,
+        help = "Include all heuristic-tier findings (shorthand for --min-confidence heuristic)"
+    )]
+    pub(crate) all: bool,
+    #[arg(
+        long,
         help = "Enable Phase 10 deep schema validation (SMG-FUZZ-SCHEMA) & targeted route payload fuzzing"
     )]
     pub(crate) deep: bool,
@@ -376,6 +387,11 @@ pub(crate) struct ScanCmdArgs {
         help = "Enable Phase 15 Tier-2 deep audit budget (unlocks 2048-block CFG, 64 CHA targets, 256 witness hops)"
     )]
     pub(crate) deep_audit: bool,
+    #[arg(
+        long,
+        help = "Opt in to external z3 SMT-LIB2 solver subprocess under --deep-audit (default: 100% pure-Rust QF_IDL + CDCL)"
+    )]
+    pub(crate) smt_z3: bool,
     #[arg(
         long,
         help = "Print per-phase wall-clock timing telemetry to stderr (or set SMG_PROFILE_PHASES=1)"
@@ -410,6 +426,17 @@ pub(crate) struct ScanCmdArgs {
     pub(crate) cgroup_v2: bool,
     #[arg(long)]
     pub(crate) sarif: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Write concise GitHub PR Markdown summary (Confirmed+/Proven + 3-hop witness + deterministic codemods) to FILE"
+    )]
+    pub(crate) pr_markdown: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Emit GitHub Actions ::error workflow annotations for Confirmed+/Proven HIGH/CRITICAL findings"
+    )]
+    pub(crate) github_annotations: bool,
     #[arg(
         long,
         value_name = "FILE",
@@ -644,6 +671,7 @@ pub(crate) enum Commands {
         fail_on: Option<FailSeverity>,
     },
     /// Audit live TLS/SSL protocols, weak ciphers, HSTS, and RFC 10024 Post-Quantum key exchange (testssl.sh parity)
+    #[command(next_help_heading = "Beta / Active Testing Engines")]
     Tls {
         /// Target host[:port] or https:// URL
         target: String,
@@ -663,6 +691,7 @@ pub(crate) enum Commands {
         fail_on: Option<FailSeverity>,
     },
     /// Verify Confidential Computing attestation documents (Intel TDX v4, AMD SEV-SNP, AWS Nitro COSE_Sign1)
+    #[command(next_help_heading = "Attestation, Enterprise & Diagnostics")]
     VerifyAttestation {
         /// Attestation platform: tdx, sev-snp, or nitro
         #[arg(long, value_name = "PLATFORM")]
@@ -680,6 +709,7 @@ pub(crate) enum Commands {
         json: bool,
     },
     /// Run non-destructive 2-test-user authorization / IDOR / BFLA regression checks on your own API
+    #[command(next_help_heading = "Beta / Active Testing Engines")]
     Idor {
         /// Path to declarative IDOR test config JSON (base_url, user_a_headers, user_b_headers, checks)
         #[arg(long, value_name = "FILE")]
@@ -915,6 +945,7 @@ pub(crate) enum Commands {
         json: bool,
     },
     /// Confidential Compute Remote TEE Attestation & Commercial Ed25519 License Management
+    #[command(next_help_heading = "Attestation, Enterprise & Diagnostics")]
     Enterprise {
         #[command(subcommand)]
         action: Box<EnterpriseAction>,

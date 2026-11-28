@@ -349,6 +349,19 @@ pub fn synthesize_deterministic_codemod_diff(
     if let Some(replaced) = replaced_opt
         && replaced != raw_line
     {
+        // Phase 5 (Q114): Re-parse candidate source in RAM with Tree-sitter before emitting any
+        // deterministic codemod diff so zero syntax-invalid patches can ever be suggested.
+        if let Some(lang) = Language::from_path(Path::new(rel_path)) {
+            let mut patched_lines: Vec<&str> = lines.clone();
+            patched_lines[idx] = replaced.as_str();
+            let mut patched_src = patched_lines.join("\n");
+            if content.ends_with('\n') {
+                patched_src.push('\n');
+            }
+            if check_source_syntax(lang, rel_path, &patched_src).is_err() {
+                return None;
+            }
+        }
         return Some(format_single_line_udiff(
             rel_path,
             target_line,
@@ -360,13 +373,14 @@ pub fn synthesize_deterministic_codemod_diff(
     // Phase 31/32 fallback: 16-language multi-hunk semantic AST patcher for Auth/TxLock findings
     let lang = Language::from_path(Path::new(rel_path))?;
     if matches!(finding.missing_guard, GuardKind::Auth | GuardKind::TxLock)
-        && let Some((udiff, _patched)) = crate::semantic_patcher::synthesize_16lang_multi_hunk_patch(
+        && let Some((udiff, patched)) = crate::semantic_patcher::synthesize_16lang_multi_hunk_patch(
             lang,
             finding.missing_guard,
             rel_path,
             &content,
             target_line,
         )
+        && check_source_syntax(lang, rel_path, &patched).is_ok()
     {
         return Some(udiff);
     }

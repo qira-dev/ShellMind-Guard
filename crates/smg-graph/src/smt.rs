@@ -11,8 +11,12 @@
 //!   `SMT-LIB2` (`(check-sat)` + `(get-model)`) to `z3 -smt2 -T:1 -memory:512 -in`.
 
 use crate::ast::{node_text, strip_comments};
+use crate::formal::{
+    CdclSolver, SatStatus, SparseOctagon, Tnum, WrappedInterval, domains::MAX_OCTAGON_VARS,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use tree_sitter::Node;
@@ -167,18 +171,83 @@ pub fn is_smt_z3_enabled() -> bool {
     SMT_Z3_OPT_IN.load(std::sync::atomic::Ordering::Relaxed) && is_z3_available()
 }
 
-/// Checks once per process whether `z3` is installed and executable on `PATH`.
+/// Validates once per process whether a safe, non-world-writable `z3` executable exists on an
+/// absolute `PATH` directory and responds cleanly to `-version` within a hard wall-clock budget.
+fn verified_z3_binary() -> Option<&'static PathBuf> {
+    static Z3_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    Z3_BIN
+        .get_or_init(|| {
+            let path_os = std::env::var_os("PATH")?;
+            let exe_name = if cfg!(windows) { "z3.exe" } else { "z3" };
+            for dir in std::env::split_paths(&path_os) {
+                if !dir.is_absolute() {
+                    continue;
+                }
+                let cand = dir.join(exe_name);
+                let Ok(meta) = std::fs::metadata(&cand) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode();
+                    if (mode & 0o111) == 0 || (mode & 0o002) != 0 {
+                        continue;
+                    }
+                    if let Ok(dir_meta) = std::fs::metadata(&dir) {
+                        let dmode = dir_meta.permissions().mode();
+                        if (dmode & 0o002) != 0 && (dmode & 0o1000) == 0 {
+                            continue;
+                        }
+                    }
+                }
+                let Ok(mut child) = Command::new(&cand)
+                    .arg("-version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    continue;
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut ok = false;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            ok = st.success();
+                            break;
+                        }
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Some(cand);
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+/// Checks once per process whether a verified `z3` binary is installed and executable on `PATH`.
 pub fn is_z3_available() -> bool {
-    static Z3_OK: OnceLock<bool> = OnceLock::new();
-    *Z3_OK.get_or_init(|| {
-        Command::new("z3")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    verified_z3_binary().is_some()
 }
 
 /// Parses a boolean/comparison condition string (from JS/TS, Python, Go, Rust, Java, C/C++, Solidity)
@@ -303,6 +372,11 @@ pub fn parse_condition_expr(raw: &str) -> Option<PathConstraint> {
                 op,
                 rhs: rhs.to_string(),
             });
+        }
+
+        // Bitwise mask range & known-bits folding via `Tnum` (`(x & 0xff) > 255`, `(x & 0xfe) == 1`)
+        if let Some(folded) = try_fold_tnum_mask_cmp(lhs, op, rhs) {
+            return Some(PathConstraint::ConstBool(folded));
         }
         return None;
     }
@@ -532,6 +606,11 @@ pub fn solve_path_constraints(constraints: &[PathConstraint], use_z3: bool) -> S
     builtin
 }
 
+/// Convenience helper: returns `true` if `constraints` are mathematically unsatisfiable (`Unsat`).
+pub fn check_path_unsat(constraints: &[PathConstraint]) -> bool {
+    solve_path_constraints(constraints, is_smt_z3_enabled()).is_unsat()
+}
+
 /// Convenience helper: returns `true` if `target_line` inside `fn_node` is reachable (not proven UNSAT).
 pub fn is_line_reachable(fn_node: Node, src: &[u8], target_line: usize, use_z3: bool) -> bool {
     let constraints = extract_path_constraints_to_line(fn_node, src, target_line);
@@ -541,10 +620,358 @@ pub fn is_line_reachable(fn_node: Node, src: &[u8], target_line: usize, use_z3: 
     !solve_path_constraints(&constraints, use_z3).is_unsat()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PropAtom {
+    Bool(String),
+    StrEq(String, String),
+    IntEq(String, i64),
+    IntLt(String, i64),
+    IntLe(String, i64),
+    VarEq(String, String),
+    VarLt(String, String),
+    VarLe(String, String),
+}
+
+fn constraint_to_prop_lit(
+    c: &PathConstraint,
+    atom_ids: &mut HashMap<PropAtom, i32>,
+    atoms_by_id: &mut Vec<PropAtom>,
+) -> Option<Result<i32, bool>> {
+    let intern = |atom: PropAtom,
+                  pol: bool,
+                  atom_ids: &mut HashMap<PropAtom, i32>,
+                  atoms_by_id: &mut Vec<PropAtom>|
+     -> i32 {
+        let id = if let Some(&existing) = atom_ids.get(&atom) {
+            existing
+        } else {
+            atoms_by_id.push(atom.clone());
+            let nid = atoms_by_id.len() as i32;
+            atom_ids.insert(atom, nid);
+            nid
+        };
+        if pol { id } else { -id }
+    };
+
+    match c {
+        PathConstraint::ConstBool(b) => Some(Err(*b)),
+        PathConstraint::BoolLit { name, value } => Some(Ok(intern(
+            PropAtom::Bool(name.clone()),
+            *value,
+            atom_ids,
+            atoms_by_id,
+        ))),
+        PathConstraint::StrEq { var, literal, eq } => Some(Ok(intern(
+            PropAtom::StrEq(var.clone(), literal.clone()),
+            *eq,
+            atom_ids,
+            atoms_by_id,
+        ))),
+        PathConstraint::IntCmp { var, op, value } => {
+            let (atom, pol) = match op {
+                CmpOp::Eq => (PropAtom::IntEq(var.clone(), *value), true),
+                CmpOp::Neq => (PropAtom::IntEq(var.clone(), *value), false),
+                CmpOp::Lt => (PropAtom::IntLt(var.clone(), *value), true),
+                CmpOp::Ge => (PropAtom::IntLt(var.clone(), *value), false),
+                CmpOp::Le => (PropAtom::IntLe(var.clone(), *value), true),
+                CmpOp::Gt => (PropAtom::IntLe(var.clone(), *value), false),
+            };
+            Some(Ok(intern(atom, pol, atom_ids, atoms_by_id)))
+        }
+        PathConstraint::VarCmp { lhs, op, rhs } => {
+            if lhs == rhs {
+                let refl = matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge);
+                return Some(Err(refl));
+            }
+            let (atom, pol) = match op {
+                CmpOp::Eq | CmpOp::Neq => {
+                    let (a, b) = if lhs <= rhs {
+                        (lhs.clone(), rhs.clone())
+                    } else {
+                        (rhs.clone(), lhs.clone())
+                    };
+                    (PropAtom::VarEq(a, b), *op == CmpOp::Eq)
+                }
+                CmpOp::Lt => (PropAtom::VarLt(lhs.clone(), rhs.clone()), true),
+                CmpOp::Ge => (PropAtom::VarLt(lhs.clone(), rhs.clone()), false),
+                CmpOp::Le => (PropAtom::VarLe(lhs.clone(), rhs.clone()), true),
+                CmpOp::Gt => (PropAtom::VarLe(lhs.clone(), rhs.clone()), false),
+            };
+            Some(Ok(intern(atom, pol, atom_ids, atoms_by_id)))
+        }
+        PathConstraint::And(_) | PathConstraint::Or(_) => None,
+    }
+}
+
+/// Fast pure-Rust DPLL/CDCL propositional + equality/bound-complement pre-check (`Q71`, `Q73`).
+fn check_cdcl_propositional_unsat(flat: &[PathConstraint]) -> Option<SmtVerdict> {
+    let mut atom_ids: HashMap<PropAtom, i32> = HashMap::new();
+    let mut atoms_by_id: Vec<PropAtom> = Vec::new();
+    let mut clauses: Vec<Vec<i32>> = Vec::new();
+
+    for c in flat {
+        match c {
+            PathConstraint::Or(parts) => {
+                if parts.is_empty() {
+                    return Some(SmtVerdict::Unsat {
+                        solver: "builtin-cdcl",
+                        reason: "empty disjunction".into(),
+                    });
+                }
+                let mut clause = Vec::with_capacity(parts.len());
+                let mut tautology = false;
+                let mut all_convertible = true;
+                for p in parts {
+                    match constraint_to_prop_lit(p, &mut atom_ids, &mut atoms_by_id) {
+                        Some(Ok(lit)) => clause.push(lit),
+                        Some(Err(true)) => {
+                            tautology = true;
+                            break;
+                        }
+                        Some(Err(false)) => {}
+                        None => {
+                            all_convertible = false;
+                            break;
+                        }
+                    }
+                }
+                if tautology || !all_convertible {
+                    continue;
+                }
+                if clause.is_empty() {
+                    return Some(SmtVerdict::Unsat {
+                        solver: "builtin-cdcl",
+                        reason: "all disjuncts folded to false".into(),
+                    });
+                }
+                clauses.push(clause);
+            }
+            other => match constraint_to_prop_lit(other, &mut atom_ids, &mut atoms_by_id) {
+                Some(Ok(lit)) => clauses.push(vec![lit]),
+                Some(Err(false)) => {
+                    return Some(SmtVerdict::Unsat {
+                        solver: "builtin-cdcl",
+                        reason: "constant false path condition".into(),
+                    });
+                }
+                Some(Err(true)) | None => {}
+            },
+        }
+    }
+
+    if clauses.is_empty() || atoms_by_id.is_empty() || atoms_by_id.len() > 256 {
+        return None;
+    }
+
+    // Add sound pairwise equality/order theory axioms over shared variables (capped per variable)
+    let mut str_by_var: HashMap<&str, Vec<(i32, &str)>> = HashMap::new();
+    let mut int_by_var: HashMap<&str, Vec<(i32, &PropAtom)>> = HashMap::new();
+    for (idx, atom) in atoms_by_id.iter().enumerate() {
+        let id = (idx + 1) as i32;
+        match atom {
+            PropAtom::StrEq(v, lit) => str_by_var.entry(v.as_str()).or_default().push((id, lit)),
+            PropAtom::IntEq(v, _) | PropAtom::IntLt(v, _) | PropAtom::IntLe(v, _) => {
+                int_by_var.entry(v.as_str()).or_default().push((id, atom));
+            }
+            _ => {}
+        }
+    }
+    for group in str_by_var.values() {
+        if group.len() <= 16 {
+            for i in 0..group.len() {
+                for j in (i + 1)..group.len() {
+                    if group[i].1 != group[j].1 {
+                        clauses.push(vec![-group[i].0, -group[j].0]);
+                    }
+                }
+            }
+        }
+    }
+    for group in int_by_var.values() {
+        if group.len() <= 16 {
+            for i in 0..group.len() {
+                for j in (i + 1)..group.len() {
+                    let (id_a, a) = group[i];
+                    let (id_b, b) = group[j];
+                    match (a, b) {
+                        (PropAtom::IntEq(_, k1), PropAtom::IntEq(_, k2)) if k1 != k2 => {
+                            clauses.push(vec![-id_a, -id_b]);
+                        }
+                        (PropAtom::IntEq(_, k), PropAtom::IntLt(_, m))
+                        | (PropAtom::IntLt(_, m), PropAtom::IntEq(_, k)) => {
+                            let (eq_id, lt_id) = if matches!(a, PropAtom::IntEq(_, _)) {
+                                (id_a, id_b)
+                            } else {
+                                (id_b, id_a)
+                            };
+                            if k < m {
+                                clauses.push(vec![-eq_id, lt_id]);
+                            } else {
+                                clauses.push(vec![-eq_id, -lt_id]);
+                            }
+                        }
+                        (PropAtom::IntEq(_, k), PropAtom::IntLe(_, m))
+                        | (PropAtom::IntLe(_, m), PropAtom::IntEq(_, k)) => {
+                            let (eq_id, le_id) = if matches!(a, PropAtom::IntEq(_, _)) {
+                                (id_a, id_b)
+                            } else {
+                                (id_b, id_a)
+                            };
+                            if k <= m {
+                                clauses.push(vec![-eq_id, le_id]);
+                            } else {
+                                clauses.push(vec![-eq_id, -le_id]);
+                            }
+                        }
+                        // x < k1 => x <= k2 when k1 <= k2; !(x <= m) (x > m) && x < k when m >= k is UNSAT
+                        (PropAtom::IntLt(_, k), PropAtom::IntLe(_, m))
+                        | (PropAtom::IntLe(_, m), PropAtom::IntLt(_, k)) => {
+                            let (lt_id, le_id) = if matches!(a, PropAtom::IntLt(_, _)) {
+                                (id_a, id_b)
+                            } else {
+                                (id_b, id_a)
+                            };
+                            if k <= m {
+                                clauses.push(vec![-lt_id, le_id]);
+                            }
+                            // If m >= k - 1 over reals? Sound over BOTH R and Z: if m >= k, x > m && x < k is impossible!
+                            if m >= k {
+                                clauses.push(vec![le_id, -lt_id]);
+                            }
+                        }
+                        (PropAtom::IntLt(_, k1), PropAtom::IntLt(_, k2)) => {
+                            if k1 <= k2 {
+                                clauses.push(vec![-id_a, id_b]);
+                            } else {
+                                clauses.push(vec![-id_b, id_a]);
+                            }
+                        }
+                        (PropAtom::IntLe(_, k1), PropAtom::IntLe(_, k2)) => {
+                            if k1 <= k2 {
+                                clauses.push(vec![-id_a, id_b]);
+                            } else {
+                                clauses.push(vec![-id_b, id_a]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cdcl = CdclSolver::new(atoms_by_id.len());
+    for cl in clauses {
+        cdcl.add_clause(cl);
+    }
+    if cdcl.solve_bounded(2_048) == SatStatus::Unsat {
+        Some(SmtVerdict::Unsat {
+            solver: "builtin-cdcl",
+            reason: "CDCL propositional/clause solver proved path constraints unsatisfiable".into(),
+        })
+    } else {
+        None
+    }
+}
+
+fn try_fold_tnum_mask_cmp(lhs: &str, op: CmpOp, rhs: &str) -> Option<bool> {
+    let parse_mask_expr = |expr: &str| -> Option<i64> {
+        let (a, b) = expr.split_once('&')?;
+        if b.contains('&') {
+            return None;
+        }
+        let a = strip_outer_parens(a.trim());
+        let b = strip_outer_parens(b.trim());
+        if is_valid_var_expr(a) {
+            parse_int_literal(b)
+        } else if is_valid_var_expr(b) {
+            parse_int_literal(a)
+        } else {
+            None
+        }
+    };
+
+    let (mask, eff_op, k) =
+        if let (Some(m), Some(val)) = (parse_mask_expr(lhs), parse_int_literal(rhs)) {
+            (m, op, val)
+        } else if let (Some(val), Some(m)) = (parse_int_literal(lhs), parse_mask_expr(rhs)) {
+            (m, op.flip(), val)
+        } else {
+            return None;
+        };
+
+    // Restrict mask to non-negative 31-bit values so JS Int32 `&` and signed 32/64-bit C/Rust/Go/Python agree.
+    if !(0..=i64::from(i32::MAX)).contains(&mask) {
+        return None;
+    }
+    let tnum = Tnum::unknown().tnum_and(Tnum::constant(mask as u64));
+    let min_v = tnum.min_u64() as i64;
+    let max_v = tnum.max_u64() as i64;
+    let bits_conflict = k < 0 || (((k as u64) & !tnum.mask) != tnum.value);
+
+    match eff_op {
+        CmpOp::Eq => {
+            if k < min_v || k > max_v || bits_conflict {
+                Some(false)
+            } else if min_v == max_v && k == min_v {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        CmpOp::Neq => {
+            if k < min_v || k > max_v || bits_conflict {
+                Some(true)
+            } else if min_v == max_v && k == min_v {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Gt => {
+            if k >= max_v {
+                Some(false)
+            } else if k < min_v {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        CmpOp::Ge => {
+            if k > max_v {
+                Some(false)
+            } else if k <= min_v {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        CmpOp::Lt => {
+            if k <= min_v {
+                Some(false)
+            } else if k > max_v {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        CmpOp::Le => {
+            if k < min_v {
+                Some(false)
+            } else if k >= max_v {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Built-in pure-Rust feasibility solver:
+/// - `CdclSolver` CNF contradiction pre-check across arbitrary disjunctive guard clauses
 /// - Boolean literal contradictions (`a && !a`, `false`)
 /// - String equality/disequality contradictions (`role == "admin" && role == "guest"`)
-/// - Integer interval tightening + forbidden values (`x > 5 && x < 5`, `x == 3 && x != 3`)
+/// - `SparseOctagon` + `WrappedInterval`/`Tnum` non-strict bound tightening
 /// - `QF_IDL` Difference-Logic negative-cycle detection via Bellman-Ford (`x < y && y < z && z <= x`)
 /// - Bounded DNF splitting for small `Or` clauses (up to 4 disjuncts)
 fn solve_builtin_conjunction(flat: &[PathConstraint]) -> SmtVerdict {
@@ -556,6 +983,10 @@ fn solve_builtin_conjunction_budgeted(
     flat: &[PathConstraint],
     split_budget: &mut usize,
 ) -> SmtVerdict {
+    if let Some(cdcl_unsat) = check_cdcl_propositional_unsat(flat) {
+        return cdcl_unsat;
+    }
+
     // Handle a single small `Or` by checking if ALL disjuncts are UNSAT (bounded split budget)
     if *split_budget > 0
         && let Some((or_idx, PathConstraint::Or(branches))) = flat
@@ -732,6 +1163,96 @@ fn solve_builtin_conjunction_budgeted(
     }
 
     if !edges.is_empty() {
+        // Phase 3 (`Q71`): Fast SparseOctagon + WrappedInterval/Tnum relational refinement over
+        // non-strict bounds (`Eq`, `Le`, `Ge`) when variable count fits `MAX_OCTAGON_VARS`.
+        let num_vars = next_id.saturating_sub(1);
+        if num_vars > 0 && num_vars <= MAX_OCTAGON_VARS {
+            let mut oct = SparseOctagon::new(num_vars);
+            let mut non_neg_lo: Vec<Option<u64>> = vec![None; num_vars];
+            let mut non_neg_hi: Vec<Option<u64>> = vec![None; num_vars];
+            for c in flat {
+                match c {
+                    PathConstraint::IntCmp { var, op, value } => {
+                        if let Some(&vid) = owned_var_ids.get(var.as_str()) {
+                            let idx = vid - 1;
+                            match op {
+                                CmpOp::Eq => {
+                                    oct.add_upper_bound(idx, *value);
+                                    oct.add_lower_bound(idx, *value);
+                                    if *value >= 0 {
+                                        let uv = *value as u64;
+                                        non_neg_lo[idx] =
+                                            Some(non_neg_lo[idx].map_or(uv, |p| p.max(uv)));
+                                        non_neg_hi[idx] =
+                                            Some(non_neg_hi[idx].map_or(uv, |p| p.min(uv)));
+                                    }
+                                }
+                                CmpOp::Le => {
+                                    oct.add_upper_bound(idx, *value);
+                                    if *value >= 0 {
+                                        let uv = *value as u64;
+                                        non_neg_hi[idx] =
+                                            Some(non_neg_hi[idx].map_or(uv, |p| p.min(uv)));
+                                    }
+                                }
+                                CmpOp::Ge => {
+                                    oct.add_lower_bound(idx, *value);
+                                    if *value >= 0 {
+                                        let uv = *value as u64;
+                                        non_neg_lo[idx] =
+                                            Some(non_neg_lo[idx].map_or(uv, |p| p.max(uv)));
+                                    }
+                                }
+                                CmpOp::Lt | CmpOp::Gt | CmpOp::Neq => {}
+                            }
+                        }
+                    }
+                    PathConstraint::VarCmp { lhs, op, rhs } => {
+                        if let (Some(&lid), Some(&rid)) = (
+                            owned_var_ids.get(lhs.as_str()),
+                            owned_var_ids.get(rhs.as_str()),
+                        ) {
+                            let li = (lid - 1) * 2;
+                            let ri = (rid - 1) * 2;
+                            match op {
+                                CmpOp::Eq => {
+                                    oct.add_diff(li, ri, 0);
+                                    oct.add_diff(ri, li, 0);
+                                }
+                                CmpOp::Le => oct.add_diff(li, ri, 0),
+                                CmpOp::Ge => oct.add_diff(ri, li, 0),
+                                CmpOp::Lt | CmpOp::Gt | CmpOp::Neq => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !oct.close() {
+                return SmtVerdict::Unsat {
+                    solver: "builtin-octagon",
+                    reason: "octagon relational closure proved bounds unsatisfiable".into(),
+                };
+            }
+            for idx in 0..num_vars {
+                if let (Some(lo), Some(hi)) = (non_neg_lo[idx], non_neg_hi[idx]) {
+                    if lo > hi {
+                        return SmtVerdict::Unsat {
+                            solver: "builtin-tnum",
+                            reason: "reduced-product interval/tnum bounds inverted".into(),
+                        };
+                    }
+                    let mut wi = WrappedInterval::from_u64_bounds(lo, hi, 64);
+                    if !wi.reduce_checked() {
+                        return SmtVerdict::Unsat {
+                            solver: "builtin-tnum",
+                            reason: "reduced-product interval/tnum contradiction".into(),
+                        };
+                    }
+                }
+            }
+        }
+
         let n = next_id;
         // Bellman-Ford from virtual super-source over dense `(w, eps)` weights
         let mut dist = vec![(0i128, 0i128); n];
@@ -1005,11 +1526,12 @@ fn constraint_to_smt2(c: &PathConstraint, ident_map: &HashMap<(u8, String), Stri
     }
 }
 
-/// Runs `z3 -smt2 -T:1 -memory:512 -in` on an SMT-LIB2 script with an external hard deadline
-/// and deterministic child reaping.
+/// Runs verified `z3 -smt2 -T:2 -memory:512 -in` on an SMT-LIB2 script with an external hard
+/// 2-second wall-clock deadline, bounded async reader, and deterministic child kill + reaping.
 pub fn run_z3_smtlib2(script: &str) -> Option<SmtVerdict> {
-    let mut child = Command::new("z3")
-        .args(["-smt2", "-T:1", "-memory:512", "-in"])
+    let z3_bin = verified_z3_binary()?;
+    let mut child = Command::new(z3_bin)
+        .args(["-smt2", "-T:2", "-memory:512", "-in"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1022,7 +1544,19 @@ pub fn run_z3_smtlib2(script: &str) -> Option<SmtVerdict> {
             let _ = stdin.write_all(&payload);
         });
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(stdout_pipe) = child.stdout.take() {
+        let _ = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(stdout_pipe, 64 * 1024),
+                &mut buf,
+            );
+            let _ = tx.send(buf);
+        });
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -1041,11 +1575,9 @@ pub fn run_z3_smtlib2(script: &str) -> Option<SmtVerdict> {
             }
         }
     }
-    let mut buf = Vec::new();
-    if let Some(stdout_pipe) = child.stdout.take() {
-        let _ =
-            std::io::Read::read_to_end(&mut std::io::Read::take(stdout_pipe, 256 * 1024), &mut buf);
-    }
+    let buf = rx
+        .recv_timeout(std::time::Duration::from_millis(100))
+        .ok()?;
     let stdout = String::from_utf8_lossy(&buf);
     let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?;

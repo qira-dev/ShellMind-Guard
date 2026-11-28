@@ -93,10 +93,62 @@ pub(crate) fn should_fail_gate(
     if ci {
         return findings.iter().any(|f| {
             f.status == "PROVEN"
-                || (f.status != "MITIGATED" && (f.severity == "CRITICAL" || f.severity == "HIGH"))
+                || (f.status != "MITIGATED"
+                    && f.confidence >= Confidence::Confirmed
+                    && (f.severity == "CRITICAL" || f.severity == "HIGH"))
         });
     }
     false
+}
+
+fn escape_gha_property(val: &str) -> String {
+    val.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
+fn escape_gha_message(val: &str) -> String {
+    val.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Emits GitHub Actions `::error` workflow annotations for up to 25 high-signal
+/// `Confirmed+` / `Proven` `HIGH` / `CRITICAL` findings with secret redaction & injection-safe escaping (`Q53`).
+pub(crate) fn emit_github_actions_annotations(
+    findings: &[LatticeFinding],
+    verified: &[VerifiedFinding],
+) {
+    let ver_map: HashMap<&str, &VerifiedFinding> = verified
+        .iter()
+        .map(|v| (v.finding_id.as_str(), v))
+        .collect();
+    for f in findings
+        .iter()
+        .filter(|f| {
+            f.status != "MITIGATED"
+                && (f.status == "PROVEN" || f.confidence >= Confidence::Confirmed)
+                && matches!(f.severity.as_str(), "CRITICAL" | "HIGH")
+        })
+        .take(25)
+    {
+        let file = escape_gha_property(&smg_core::normalize_rel_path_posix_nfc(&f.file));
+        let line = f.line.max(1);
+        let conf = if ver_map
+            .get(f.id.as_str())
+            .is_some_and(|v| matches!(v.status, VerificationStatus::Proven))
+            || f.status == "PROVEN"
+        {
+            "PROVEN"
+        } else {
+            f.confidence.as_str()
+        };
+        let title = escape_gha_property(&format!("ShellMind Guard {} ({})", f.rule_id, conf));
+        let msg = escape_gha_message(&smg_report::redact_secrets_in_text(&f.title));
+        println!("::error file={file},line={line},title={title}::{msg}");
+    }
 }
 
 pub(crate) struct RenderOptions<'a> {
@@ -448,7 +500,24 @@ pub(crate) fn format_scan_output(
                 ));
                 let canon_root = fs::canonicalize(path).ok();
                 let mut src_cache: HashMap<String, Vec<String>> = HashMap::new();
-                for f in &outcome.graph.findings {
+                let mut sorted_refs: Vec<&LatticeFinding> = outcome.graph.findings.iter().collect();
+                sorted_refs.sort_by(|a, b| {
+                    let a_prov =
+                        u8::from(a.status == "PROVEN" || a.confidence == Confidence::Proven);
+                    let b_prov =
+                        u8::from(b.status == "PROVEN" || b.confidence == Confidence::Proven);
+                    b_prov
+                        .cmp(&a_prov)
+                        .then_with(|| b.confidence.cmp(&a.confidence))
+                        .then_with(|| severity_rank(&b.severity).cmp(&severity_rank(&a.severity)))
+                        .then_with(|| a.file.cmp(&b.file))
+                        .then_with(|| a.line.cmp(&b.line))
+                });
+                let heuristic_count = sorted_refs
+                    .iter()
+                    .filter(|f| f.confidence == Confidence::Heuristic && f.status != "PROVEN")
+                    .count();
+                for f in sorted_refs {
                     let sev_badge = match f.severity.as_str() {
                         "CRITICAL" => pal.purple(&format!("[{}]", f.severity)),
                         "HIGH" => pal.coral(&format!("[{}]", f.severity)),
@@ -470,7 +539,7 @@ pub(crate) fn format_scan_output(
                         conf_badge,
                         pal.bold(&f.id),
                         f.rule_id,
-                        f.title
+                        smg_report::redact_secrets_in_text(&f.title)
                     ));
                     out.push_str(&format!("      Entry: {}\n", f.entry_route));
                     for (i, hop) in f.witness_path.iter().enumerate() {
@@ -494,7 +563,8 @@ pub(crate) fn format_scan_output(
                         &mut src_cache,
                     );
                     for (ln, code, is_target) in snippet {
-                        let clipped = clip_str(code.trim_end(), 96);
+                        let safe_code = smg_report::redact_secrets_in_text(code.trim_end());
+                        let clipped = clip_str(&safe_code, 96);
                         if is_target {
                             out.push_str(&format!(
                                 "      {} {:>4} │ {}\n",
@@ -509,6 +579,15 @@ pub(crate) fn format_scan_output(
                     if !f.remediation.is_empty() {
                         out.push_str(&format!("      Fix  : {}\n", pal.green(&f.remediation)));
                     }
+                }
+                if heuristic_count > 0 {
+                    out.push_str(&format!(
+                        "\n  {}\n",
+                        pal.dim(&format!(
+                            "[i] {} heuristic finding(s) shown after Proven/Confirmed — pass `--min-confidence confirmed` for strict high-signal mode.",
+                            heuristic_count
+                        ))
+                    ));
                 }
             }
 

@@ -94,6 +94,18 @@ pub fn redact_secrets_in_text(input: &str) -> String {
 /// Renders a concise GitHub Pull Request Markdown summary containing ONLY high-signal
 /// `Confirmed+` / `Proven` findings with 3-hop witness traces and redacted messages (`Phase 6 / Q53`).
 pub fn to_pr_markdown_summary(findings: &[LatticeFinding], verified: &[VerifiedFinding]) -> String {
+    to_pr_markdown_summary_with_codemods(findings, verified, |_| None)
+}
+
+/// Renders a GitHub PR Markdown summary with optional deterministic codemod diff blocks (`Q53`).
+pub fn to_pr_markdown_summary_with_codemods<F>(
+    findings: &[LatticeFinding],
+    verified: &[VerifiedFinding],
+    mut codemod_fn: F,
+) -> String
+where
+    F: FnMut(&LatticeFinding) -> Option<String>,
+{
     let ver_map: HashMap<&str, &VerifiedFinding> = verified
         .iter()
         .map(|v| (v.finding_id.as_str(), v))
@@ -140,12 +152,86 @@ pub fn to_pr_markdown_summary(findings: &[LatticeFinding], verified: &[VerifiedF
             f.severity, conf, f.rule_id, file, f.line, title
         ));
     }
+
+    // Emit up to 5 compact 3-hop witness traces + deterministic codemod suggestions
+    let mut details_emitted = 0usize;
+    for f in actionable.iter().take(5) {
+        let patch_opt = codemod_fn(f);
+        if f.witness_path.is_empty() && patch_opt.is_none() {
+            continue;
+        }
+        if details_emitted == 0 {
+            md.push_str("\n<details><summary>Witness Traces &amp; Deterministic Fix Suggestions</summary>\n\n");
+        }
+        details_emitted += 1;
+        md.push_str(&format!("#### `{}` (`{}`)\n", f.id, f.rule_id));
+        if !f.witness_path.is_empty() {
+            for (idx, hop) in f.witness_path.iter().take(3).enumerate() {
+                let hop_file = smg_core::normalize_rel_path_posix_nfc(&hop.file);
+                md.push_str(&format!(
+                    "- Hop {}: `{}:{}` (`{}`)\n",
+                    idx + 1,
+                    hop_file,
+                    hop.line,
+                    redact_secrets_in_text(&hop.symbol)
+                ));
+            }
+        }
+        if let Some(diff) = patch_opt {
+            md.push_str("\n```diff\n");
+            md.push_str(redact_secrets_in_text(diff.trim_end()).as_str());
+            md.push_str("\n```\n");
+        }
+        md.push('\n');
+    }
+    if details_emitted > 0 {
+        md.push_str("</details>\n");
+    }
+
     if hidden_heuristic > 0 {
         md.push_str(&format!(
             "\n_{hidden_heuristic} heuristic finding(s) collapsed — pass `--min-confidence heuristic` to view all._\n"
         ));
     }
     md
+}
+
+fn sarif_cwe_tag_for_rule(rule_id: &str) -> &'static str {
+    if rule_id.starts_with("SMG-SQLI") || rule_id == "SMG-DAST-SQLI" {
+        "external/cwe/cwe-89"
+    } else if rule_id.starts_with("SMG-XSS") || rule_id.contains("DOMXSS") {
+        "external/cwe/cwe-79"
+    } else if rule_id == "SMG-CMDI-DESER" || rule_id.contains("PICKLE") {
+        "external/cwe/cwe-502"
+    } else if rule_id.starts_with("SMG-CMDI") || rule_id == "SMG-DAST-CMDI" {
+        "external/cwe/cwe-78"
+    } else if rule_id.starts_with("SMG-PATH") || rule_id.starts_with("SMG-ZIP") {
+        "external/cwe/cwe-22"
+    } else if rule_id.starts_with("SMG-SSRF") {
+        "external/cwe/cwe-918"
+    } else if rule_id.starts_with("SMG-IDOR") {
+        "external/cwe/cwe-639"
+    } else if rule_id.starts_with("SMG-AUTH") || rule_id.starts_with("SMG-OAUTH") {
+        "external/cwe/cwe-306"
+    } else if rule_id.starts_with("SMG-CSRF") {
+        "external/cwe/cwe-352"
+    } else if rule_id.starts_with("SMG-RACE") || rule_id.contains("DEADLOCK") {
+        "external/cwe/cwe-362"
+    } else if rule_id.starts_with("SMG-SEC") {
+        "external/cwe/cwe-798"
+    } else if rule_id.starts_with("SMG-MEM") || rule_id.starts_with("SMG-HW") {
+        "external/cwe/cwe-787"
+    } else if rule_id.starts_with("SMG-DEP") {
+        "external/cwe/cwe-1395"
+    } else if rule_id.starts_with("SMG-CRYPTO")
+        || rule_id.starts_with("SMG-PQC")
+        || rule_id.starts_with("SMG-TLS")
+        || rule_id.starts_with("SMG-X509")
+    {
+        "external/cwe/cwe-327"
+    } else {
+        "external/cwe/cwe-284"
+    }
 }
 
 fn fnv1a_hex(s: &str) -> String {
@@ -158,38 +244,62 @@ fn fnv1a_hex(s: &str) -> String {
 }
 
 /// Exports findings in standard SARIF 2.1.0 format for GitHub Code Scanning & CI/CD.
+/// Enforces GitHub Code Scanning's 25,000-result upload ceiling (`Q124`).
 pub fn to_sarif_json(findings: &[LatticeFinding], verified: &[VerifiedFinding]) -> String {
+    const MAX_SARIF_RESULTS: usize = 25_000;
     let ver_map: HashMap<&str, &VerifiedFinding> = verified
         .iter()
         .map(|v| (v.finding_id.as_str(), v))
         .collect();
+    let bounded_findings = if findings.len() > MAX_SARIF_RESULTS {
+        &findings[..MAX_SARIF_RESULTS]
+    } else {
+        findings
+    };
 
     let mut rules: Vec<serde_json::Value> = Vec::new();
     let mut seen_rules: HashMap<String, usize> = HashMap::new();
-    for f in findings {
+    for f in bounded_findings {
         if !seen_rules.contains_key(&f.rule_id) {
             let idx = rules.len();
             seen_rules.insert(f.rule_id.clone(), idx);
+            let doc_opt = smg_graph::rules::find_rule_doc(&f.rule_id);
+            let help_uri = format!(
+                "https://github.com/qira-dev/ShellMind-Guard/blob/main/docs/rules.md#{}",
+                f.rule_id.to_ascii_lowercase()
+            );
+            let cwe_tag = sarif_cwe_tag_for_rule(&f.rule_id);
+            let mut tags = vec![
+                "security".to_string(),
+                "shellmind-guard".to_string(),
+                cwe_tag.to_string(),
+            ];
+            if let Some(doc) = doc_opt {
+                tags.push(format!("layer/{}", doc.layer));
+            }
             rules.push(json!({
                 "id": f.rule_id,
                 "name": f.rule_id,
-                "shortDescription": { "text": redact_secrets_in_text(&f.title) },
+                "helpUri": help_uri,
+                "shortDescription": { "text": redact_secrets_in_text(doc_opt.map(|d| d.title).unwrap_or(&f.title)) },
                 "help": {
-                    "text": redact_secrets_in_text(if f.remediation.is_empty() {
-                        &f.title
-                    } else {
+                    "text": redact_secrets_in_text(if !f.remediation.is_empty() {
                         &f.remediation
+                    } else if let Some(doc) = doc_opt {
+                        doc.remediation
+                    } else {
+                        &f.title
                     })
                 },
                 "properties": {
                     "security-severity": security_severity_score(&f.severity),
-                    "tags": ["security", "shellmind-guard"]
+                    "tags": tags
                 }
             }));
         }
     }
 
-    let results: Vec<serde_json::Value> = findings
+    let results: Vec<serde_json::Value> = bounded_findings
         .iter()
         .map(|f| {
             let v_opt = ver_map.get(f.id.as_str()).copied();
