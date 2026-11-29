@@ -1404,7 +1404,11 @@ pub fn run_cli() -> Result<ExitCode> {
                             "Unsupported --starttls protocol '{other}' (expected smtp, imap, or ftp)"
                         ),
                     };
-                    let mut stream = std::net::TcpStream::connect((host.as_str(), port))?;
+                    let addrs = idor_audit::resolve_and_validate_live_addrs(&host, port, true)?;
+                    let mut stream = std::net::TcpStream::connect_timeout(
+                        &addrs[0],
+                        std::time::Duration::from_secs(5),
+                    )?;
                     let upgraded = smg_pqc::negotiate_starttls(
                         &mut stream,
                         proto,

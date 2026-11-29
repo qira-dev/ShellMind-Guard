@@ -707,7 +707,22 @@ pub(crate) fn handle_claude_pre_commit() -> Result<ExitCode> {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        if fs::create_dir_all(&stage_dir).is_ok() {
+        let stage_created = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&stage_dir)
+                    .is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&stage_dir).is_ok()
+            }
+        };
+        if stage_created {
             let prefix = format!("{}/", stage_dir.to_string_lossy().trim_end_matches('/'));
             let ok = Command::new("git")
                 .current_dir(&scan_path)

@@ -315,9 +315,9 @@ fn handle_connection(stream: &mut TcpStream, ctx: &ConnCtx) -> Result<()> {
     }
 }
 
-fn parse_headers(head: &str) -> Vec<(String, String)> {
-    // Phase 2 (Q93): Prefer strict RFC 9112 parsing via `httparse` so malformed/obs-fold headers
-    // are rejected cleanly before proxy forwarding.
+fn parse_headers(head: &str) -> Result<Vec<(String, String)>> {
+    // Phase 2 (Q93): Strict RFC 9112 parsing via `httparse` — fail closed on malformed or
+    // obs-fold headers so smuggling/desync payloads are never forwarded.
     let mut raw = head.as_bytes().to_vec();
     if !raw.ends_with(b"\r\n\r\n") {
         if raw.ends_with(b"\r\n") {
@@ -328,8 +328,8 @@ fn parse_headers(head: &str) -> Vec<(String, String)> {
     }
     let mut hdr_buf = [httparse::EMPTY_HEADER; 128];
     let mut req = httparse::Request::new(&mut hdr_buf);
-    if let Ok(httparse::Status::Complete(_)) = req.parse(&raw) {
-        return req
+    match req.parse(&raw) {
+        Ok(httparse::Status::Complete(_)) => Ok(req
             .headers
             .iter()
             .map(|h| {
@@ -338,15 +338,12 @@ fn parse_headers(head: &str) -> Vec<(String, String)> {
                     String::from_utf8_lossy(h.value).trim().to_string(),
                 )
             })
-            .collect();
+            .collect()),
+        Ok(httparse::Status::Partial) => {
+            bail!("Incomplete HTTP request headers (RFC 9112 parse partial)")
+        }
+        Err(e) => bail!("Malformed HTTP request headers (RFC 9112): {e}"),
     }
-    head.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_string(), v.trim().to_string()))
-        })
-        .collect()
 }
 
 /// The upstream connection of an intercepted request: plain TCP for HTTP, or
@@ -400,7 +397,18 @@ fn intercept_http<S: Read + Write>(
     ctx: &ConnCtx,
     opts: InterceptOpts<'_>,
 ) -> Result<()> {
-    let headers = parse_headers(head);
+    let headers = match parse_headers(head) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            if let Ok(mut s) = ctx.summary.lock() {
+                s.errors += 1;
+            }
+            return Err(e);
+        }
+    };
     let cl_values: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -749,13 +757,25 @@ fn parse_connect_target(target: &str) -> Result<(String, u16)> {
 fn tunnel_mitm(stream: &mut TcpStream, target: &str, mitm: &MitmCa, ctx: &ConnCtx) -> Result<()> {
     let (host, port) = parse_connect_target(target)?;
     // Unconditionally deny IMDS/link-local/unspecified BEFORE confirming 200 Connection established.
-    if let Err(e) = crate::idor_audit::resolve_and_validate_live_addrs(&host, port, true) {
+    let addrs = match crate::idor_audit::resolve_and_validate_live_addrs(&host, port, true) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            if let Ok(mut s) = ctx.summary.lock() {
+                s.errors += 1;
+            }
+            return Err(e);
+        }
+    };
+    if !ctx.peer_is_loopback && addrs.iter().any(|sa| ip_is_loopback_or_mapped(sa.ip())) {
         let _ = stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         if let Ok(mut s) = ctx.summary.lock() {
             s.errors += 1;
         }
-        return Err(e);
+        bail!("Refusing remote proxy client MITM CONNECT to loopback target {host}:{port}");
     }
     // The tunnel is established first; the TLS handshake happens over it.
     stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;

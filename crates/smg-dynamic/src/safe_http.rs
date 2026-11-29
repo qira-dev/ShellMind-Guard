@@ -537,6 +537,15 @@ impl SafeHttpClient {
         let start = Instant::now();
         let mut current_url = reqwest::Url::parse(url.trim())
             .with_context(|| format!("SafeHttpClient: invalid URL '{url}'"))?;
+        let initial_origin = (
+            current_url.scheme().to_ascii_lowercase(),
+            current_url
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase(),
+            current_url.port_or_known_default().unwrap_or(80),
+        );
         let mut current_method = method;
         let mut current_body = body.map(|b| b.to_vec());
         let hop_limit = if follow_redirects { max_redirects } else { 0 };
@@ -564,7 +573,21 @@ impl SafeHttpClient {
 
             let client = self.client_for_origin(&clean_host, port, &pinned_addrs)?;
             let mut req = client.request(current_method.clone(), current_url.clone());
+            let current_origin = (
+                current_url.scheme().to_ascii_lowercase(),
+                clean_host.to_ascii_lowercase(),
+                port,
+            );
+            let is_cross_origin = hop > 0 && current_origin != initial_origin;
             for (k, v) in headers {
+                if is_cross_origin
+                    && (k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("cookie")
+                        || k.eq_ignore_ascii_case("x-api-key"))
+                {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -576,9 +599,14 @@ impl SafeHttpClient {
                 req = req.body(b.clone());
             }
 
-            let mut resp = req
-                .send()
-                .with_context(|| format!("SafeHttpClient: request to '{}' failed", current_url))?;
+            let mut resp = req.send().with_context(|| {
+                format!(
+                    "SafeHttpClient: request to '{}://{}:{}' failed",
+                    current_url.scheme(),
+                    clean_host,
+                    port
+                )
+            })?;
             let status = resp.status().as_u16();
             let resp_headers: Vec<(String, String)> = resp
                 .headers()

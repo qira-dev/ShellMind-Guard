@@ -1111,6 +1111,7 @@ mod imp {
             "--cap-drop",
             "ALL",
             "--die-with-parent",
+            "--clearenv",
             "--ro-bind",
             "/usr",
             "/usr",
@@ -1138,6 +1139,12 @@ mod imp {
             &wsl_boot_cmd,
             "/tmp/smg-boot-cmd.sh",
             "--setenv",
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
             "SMG_PROBE_CONFIG_FILE",
             "/tmp/smg-probe-cfg.json",
             "--setenv",
@@ -1150,6 +1157,17 @@ mod imp {
             "NODE_ENV",
             "test",
         ]);
+        if abs_root.join(".git").exists() {
+            cmd.args(["--tmpfs", "/app/.git"]);
+        }
+        if let Ok(entries) = std::fs::read_dir(&abs_root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with(".env") && ent.path().is_file() {
+                    cmd.args(["--ro-bind", "/dev/null", &format!("/app/{name}")]);
+                }
+            }
+        }
         if let Some(ref wf) = wsl_finding {
             cmd.args([
                 "--ro-bind",

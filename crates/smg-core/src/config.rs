@@ -393,11 +393,15 @@ impl ShellMindGuardConfig {
     pub fn load_trusted_from_dir(root: &Path, trust_repo_config: bool) -> Result<Self> {
         let mut cfg = Self::load_from_dir(root)?;
         if !trust_repo_config {
-            let default_ignore = ScanConfig::default().ignore_paths;
+            let default_scan = ScanConfig::default();
+            let default_ignore = default_scan.ignore_paths;
             let default_guards = GuardConfig::default();
             let had_untrusted_overrides = cfg.sandbox.boot_cmd.is_some()
                 || cfg.ai.is_enabled()
                 || cfg.scan.ignore_paths != default_ignore
+                || cfg.scan.max_file_bytes != default_scan.max_file_bytes
+                || cfg.scan.max_threads != default_scan.max_threads
+                || cfg.scan.deep_audit
                 || cfg.guards.auth_guards != default_guards.auth_guards
                 || cfg.guards.lock_guards != default_guards.lock_guards
                 || cfg.guards.public_routes != default_guards.public_routes
@@ -409,12 +413,15 @@ impl ShellMindGuardConfig {
                 && std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
             {
                 eprintln!(
-                    "[!] Ignoring untrusted repo `.shellmind-guard.toml` exemptions/boot_cmd without --trust-repo-config."
+                    "[!] Ignoring untrusted repo `.shellmind-guard.toml` exemptions/limits/boot_cmd without --trust-repo-config."
                 );
             }
             cfg.sandbox = SandboxConfig::default();
             cfg.ai = AiConfig::default();
             cfg.scan.ignore_paths = default_ignore;
+            cfg.scan.max_file_bytes = default_scan.max_file_bytes;
+            cfg.scan.max_threads = default_scan.max_threads;
+            cfg.scan.deep_audit = false;
             cfg.guards = default_guards;
             cfg.custom_guards = CustomRulePackConfig::default();
             cfg.custom_sanitizers = CustomRulePackConfig::default();
@@ -430,6 +437,7 @@ impl ShellMindGuardConfig {
         root: &Path,
         force: bool,
     ) -> Result<(Vec<String>, std::path::PathBuf)> {
+        use std::io::Write;
         let out_path = root.join(".shellmind-guard.toml");
         if let Ok(meta) = fs::symlink_metadata(&out_path) {
             if meta.file_type().is_symlink() {
@@ -464,7 +472,21 @@ impl ShellMindGuardConfig {
 
         let cfg = Self::default();
         let toml_str = toml::to_string_pretty(&cfg)?;
-        fs::write(&out_path, toml_str)?;
+        if !force {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .with_context(|| {
+                    format!(
+                        "Refusing to overwrite existing {} (pass force=true to overwrite)",
+                        out_path.display()
+                    )
+                })?;
+            f.write_all(toml_str.as_bytes())?;
+        } else {
+            fs::write(&out_path, toml_str)?;
+        }
         Ok((detected, out_path))
     }
 }
@@ -528,6 +550,12 @@ mod tests {
         let untrusted = ShellMindGuardConfig::load_trusted_from_dir(&tmp, false).unwrap();
         assert!(untrusted.sandbox.boot_cmd.is_none());
         assert!(!untrusted.ai.is_enabled());
+        assert_eq!(untrusted.scan.max_file_bytes, default_max_file_bytes());
+        assert_eq!(
+            untrusted.scan.max_threads,
+            ScanConfig::default().max_threads
+        );
+        assert!(!untrusted.scan.deep_audit);
         assert!(!untrusted.guards.auth_guards.iter().any(|g| g == "println"));
         assert!(!untrusted.guards.lock_guards.iter().any(|g| g == "query"));
 

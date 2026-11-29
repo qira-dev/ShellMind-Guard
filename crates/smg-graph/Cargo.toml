@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+flate2.workspace = true
 petgraph.workspace = true
 postcard.workspace = true
 rayon.workspace = true

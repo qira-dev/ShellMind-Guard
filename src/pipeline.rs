@@ -784,14 +784,44 @@ pub(crate) fn verify_patch_apply_check(
                 .unwrap_or(0)
         ));
         let _guard = FrontierCopyGuard(tmp_copy.clone());
-        fs::create_dir_all(&tmp_copy)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&tmp_copy)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&tmp_copy)?;
+        }
         let summary = scan_repository(params.project_root, params.cfg)?;
         for f in &summary.files {
+            let fname_low = std::path::Path::new(&f.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname_low == ".env"
+                || fname_low.starts_with(".env.")
+                || fname_low.ends_with(".pem")
+                || fname_low.ends_with(".key")
+                || fname_low.ends_with(".p12")
+                || fname_low.ends_with(".pfx")
+            {
+                continue;
+            }
             let dst = tmp_copy.join(&f.rel_path);
             if let Some(p) = dst.parent() {
                 fs::create_dir_all(p)?;
             }
-            let _ = fs::copy(&f.abs_path, &dst);
+            fs::copy(&f.abs_path, &dst).with_context(|| {
+                format!(
+                    "Failed to copy {} into frontier verification workspace",
+                    f.rel_path
+                )
+            })?;
         }
         let _ = smg_ai::apply_unified_diff_safely(&tmp_copy, params.raw_diff)?;
         let full_res = execute_scan_pipeline_full(

@@ -871,9 +871,12 @@ fn walk_pickle_opcodes(bytes: &[u8]) -> Option<(String, String)> {
     let mut steps = 0usize;
 
     let push_val = |stack: &mut Vec<PickleVal>, v: PickleVal| {
-        if stack.len() < MAX_STACK {
-            stack.push(v);
+        if stack.len() >= MAX_STACK {
+            // Evict oldest value instead of dropping new Str/Global entries so stack-stuffing
+            // (`NONE` × 4096 + `STACK_GLOBAL`) cannot blind dangerous opcode detection.
+            stack.remove(0);
         }
+        stack.push(v);
     };
 
     while pos < bytes.len() && steps < MAX_OPCODES {
@@ -904,6 +907,9 @@ fn walk_pickle_opcodes(bytes: &[u8]) -> Option<(String, String)> {
                 let Some(f) = read_line_bytes(bytes, &mut pos) else {
                     break;
                 };
+                if is_dangerous_pickle_global(&m, &f) {
+                    return Some((m, f));
+                }
                 push_val(&mut stack, PickleVal::Global(m, f));
             }
             // INST: `i<module>\n<name>\n` — directly invokes callable
@@ -925,6 +931,9 @@ fn walk_pickle_opcodes(bytes: &[u8]) -> Option<(String, String)> {
                 let name = stack.pop();
                 let module = stack.pop();
                 if let (Some(PickleVal::Str(m)), Some(PickleVal::Str(f))) = (module, name) {
+                    if is_dangerous_pickle_global(&m, &f) {
+                        return Some((m, f));
+                    }
                     push_val(&mut stack, PickleVal::Global(m, f));
                 } else {
                     push_val(&mut stack, PickleVal::Other);
@@ -1202,7 +1211,25 @@ fn walk_pickle_opcodes(bytes: &[u8]) -> Option<(String, String)> {
 
 /// Extracts uncompressed (STORED, method 0 — PyTorch's default `torch.save` format) `*.pkl`
 /// entries from a ZIP archive using bounded local-file-header parsing.
-fn extract_stored_zip_pickles(bytes: &[u8]) -> Vec<&[u8]> {
+fn decode_zip_pickle_entry(method: u16, raw: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_INFLATED: u64 = 4 * 1024 * 1024;
+    match method {
+        0 => Some(raw[..raw.len().min(MAX_INFLATED as usize)].to_vec()),
+        8 => {
+            let mut dec = flate2::read::DeflateDecoder::new(raw).take(MAX_INFLATED);
+            let mut inflated = Vec::new();
+            if dec.read_to_end(&mut inflated).is_ok() && !inflated.is_empty() {
+                Some(inflated)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_stored_zip_pickles(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut entries_seen = 0usize;
@@ -1251,8 +1278,11 @@ fn extract_stored_zip_pickles(bytes: &[u8]) -> Vec<&[u8]> {
             end
         };
 
-        if method == 0 && name.to_ascii_lowercase().ends_with(".pkl") {
-            out.push(&bytes[data_start..data_end]);
+        if matches!(method, 0 | 8)
+            && name.to_ascii_lowercase().ends_with(".pkl")
+            && let Some(decoded) = decode_zip_pickle_entry(method, &bytes[data_start..data_end])
+        {
+            out.push(decoded);
         }
 
         // Advance past optional data descriptor (12 or 16 bytes) if present
@@ -1269,27 +1299,44 @@ fn extract_stored_zip_pickles(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Binary Python Pickle Bytecode Inspector (`GLOBAL` `'c'`, `STACK_GLOBAL` `0x93`, `REDUCE` `'R'`).
-/// Scans raw `.pkl`/`.pt`/`.pth` bytes (including PyTorch ZIP `data.pkl` entries) without executing Python!
+/// Scans raw `.pkl`/`.pt`/`.pth` bytes (including PyTorch ZIP `data.pkl` entries, STORED & DEFLATE) without executing Python!
 pub fn inspect_pickle_bytes(rel_path: &str, bytes: &[u8]) -> Vec<LocalStaticFinding> {
     if bytes.len() < 4 {
         return Vec::new();
     }
 
     let mut findings = Vec::new();
-    let streams: Vec<&[u8]> = if bytes.starts_with(b"PK\x03\x04") {
+    let streams: Vec<Vec<u8>> = if bytes.starts_with(b"PK\x03\x04") {
         extract_stored_zip_pickles(bytes)
     } else {
-        vec![bytes]
+        vec![bytes.to_vec()]
     };
 
-    for stream in streams {
+    for stream in &streams {
         if stream.len() < 4 {
             continue;
         }
         let looks_like_pickle = (stream[0] == 0x80 && stream[1] <= 5)
             || matches!(
                 stream[0],
-                b'c' | b'i' | b'(' | b')' | b']' | b'}' | b'S' | b'V' | b'U' | b'X' | 0x8c
+                b'c' | b'i'
+                    | b'('
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'S'
+                    | b'V'
+                    | b'U'
+                    | b'X'
+                    | b'N'
+                    | b'I'
+                    | b'J'
+                    | b'K'
+                    | b'M'
+                    | b'T'
+                    | 0x88
+                    | 0x89
+                    | 0x8c
             );
         if !looks_like_pickle {
             continue;
@@ -1446,7 +1493,7 @@ pub fn inspect_pickle_file_path(
             break;
         }
         let entry_name = String::from_utf8_lossy(&cd_buf[name_start..name_end]);
-        if method == 0
+        if matches!(method, 0 | 8)
             && entry_name.to_ascii_lowercase().ends_with(".pkl")
             && local_hdr_offset + 30 < file_len
             && f.seek(SeekFrom::Start(local_hdr_offset)).is_ok()
@@ -1461,8 +1508,10 @@ pub fn inspect_pickle_file_path(
                     .saturating_add(l_extra_len);
                 if data_off < file_len && f.seek(SeekFrom::Start(data_off)).is_ok() {
                     let read_len = comp_size.min(MAX_PICKLE_READ_BYTES);
-                    let mut pkl_bytes = Vec::new();
-                    if (&f).take(read_len).read_to_end(&mut pkl_bytes).is_ok() {
+                    let mut raw_bytes = Vec::new();
+                    if (&f).take(read_len).read_to_end(&mut raw_bytes).is_ok()
+                        && let Some(pkl_bytes) = decode_zip_pickle_entry(method, &raw_bytes)
+                    {
                         findings.extend(inspect_pickle_bytes(rel_path, &pkl_bytes));
                     }
                 }
@@ -1644,6 +1693,38 @@ cfg = AutoModel.from_pretrained("org/model", trust_remote_code=True)
         p4.extend_from_slice(b"system");
         p4.extend_from_slice(&[0x93, 0x8c, 2, b'i', b'd', 0x85, b'R', b'.']);
         assert_eq!(inspect_pickle_bytes("models/p4.pkl", &p4).len(), 1);
+
+        // Batch 1 regression: 4096 NONE opcodes stack-stuffing before GLOBAL os.system must be caught
+        let mut stuffed = vec![b'N'; 4096];
+        stuffed.extend_from_slice(b"cos\nsystem\n(S'id'\ntR.");
+        assert_eq!(
+            inspect_pickle_bytes("models/stuffed.pkl", &stuffed).len(),
+            1
+        );
+
+        // Batch 1 regression: DEFLATE-compressed (method=8) data.pkl inside ZIP .pt archive must be caught
+        {
+            use std::io::Write;
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&p4).unwrap();
+            let comp = enc.finish().unwrap();
+            let name = b"archive/data.pkl";
+            let mut zip = Vec::new();
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&20u16.to_le_bytes()); // version
+            zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+            zip.extend_from_slice(&8u16.to_le_bytes()); // method = DEFLATE
+            zip.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+            zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(p4.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(&comp);
+            assert_eq!(inspect_pickle_bytes("models/deflated.pt", &zip).len(), 1);
+        }
 
         // MCP JSON manifest poisoning (line starts with `"`) must NOT be skipped
         let mcp_json =

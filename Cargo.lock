@@ -4298,6 +4298,7 @@ version = "1.6.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "flate2",
  "petgraph",
  "postcard",
  "rayon",

@@ -591,8 +591,19 @@ fn verify_aws_sts(
 /// `findings` in-place with live verification tags, severity upgrades, and optional `--only-verified` filtering.
 fn sanitize_error_msg(e: &anyhow::Error) -> String {
     let raw = e.to_string();
-    let without_url = raw.split(" for url (").next().unwrap_or(&raw).trim();
-    let scrubbed: String = without_url
+    let without_url = raw.split(" for url (").next().unwrap_or(&raw);
+    let without_req = without_url
+        .split("request to '")
+        .next()
+        .unwrap_or(without_url);
+    let without_http = without_req.split("https://").next().unwrap_or(without_req);
+    let without_http = without_http
+        .split("http://")
+        .next()
+        .unwrap_or(without_http)
+        .trim()
+        .trim_end_matches(':');
+    let scrubbed: String = without_http
         .chars()
         .filter(|c| !c.is_control())
         .take(120)
