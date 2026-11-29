@@ -49,62 +49,50 @@ Conventional security tools fail on these bugs in two predictable ways:
 
 ```mermaid
 flowchart TD
-    subgraph CLI["Unified Rust Binaries (smg / shellmind-guard — 23 Subcommands)"]
-        A1["CLI / CI & Live Lab Engines\nsmg scan · rules · explain · dast · sqli · proxy · tls · templates"]
-        A2["60fps Interactive TUI\nsmg (or smg ui) (ratatui)"]
-        A3["Stdio MCP Server\nsmg mcp (JSON-RPC 2.0)"]
+    subgraph Surfaces["Access Surfaces (smg / shellmind-guard — 23 Subcommands)"]
+        C1["CLI & CI Merge Gate\nsmg scan · replay · rules · explain · hook"]
+        C2["60fps Interactive TUI\nsmg ui · Proxy TUI (ratatui)"]
+        C3["Read-Only MCP Server\nsmg mcp (JSON-RPC 2.0 Stdio)"]
     end
 
-    subgraph S1["Stage 1: Two-Phase Incremental Ingestion (smg-core)"]
-        B1["ignore::WalkParallel\n(.gitignore + fast path filter)"]
-        B2["BLAKE3 Content Fingerprinting\n+ mtime_ns Fast-Skip"]
-        B3["SQLite WAL + FTS5 Store\n($XDG_CACHE_HOME/shellmind-guard/<hash>/state.db)"]
-        B1 --> B2 --> B3
+    subgraph Core["ShellMind Guard Core Engine (12 Rust Crates · 1T == 16T Deterministic)"]
+        A1["Incremental Ingestion (smg-core)\nWalkParallel · BLAKE3 · POSIX/NFC"]
+        A2["Polyglot AST & Linker (smg-graph)\n17 Tree-sitter Grammars · Move · SQL · HCL"]
+        A3["Formal & Lattice Core (smg-graph::formal)\nO(V+E) Guard Lattice · 2-CFA/SSA · CDCL · SMT"]
+        A4["Frontier Domains (Zero-Overhead Routing)\nsmg-hw · smg-web3 (revm) · smg-pqc · smg-enterprise"]
+        DB[("SQLite WAL + SMG2 Cache\nPostcard AST Blobs · Offline OSV DB")]
     end
 
-    subgraph S2["Stage 2: Polyglot Parsers, Guard-Set Lattice & Frontier Engines"]
-        C1["Rayon Parallel Polyglot Parsers (17 Tree-sitter ASTs + Move + SQL)\nTS/JS · Go · Python · Rust · PHP · Java · C# · Kotlin · Swift · Dart · C/C++ · Ruby · Bash · HCL · Solidity · Move · SQL"]
-        C2["Cross-File Module, Header & IaC Linker\ntsconfig paths · barrels · Go/Java/Kotlin/C#/PHP/Dart/Ruby/Bash/C++ headers · Terraform modules"]
-        C3["6-Layer Guard-Set Lattice & Sink-Typed Bitmask Taint\nG(v) = ⋂ (G(p) ∪ EdgeGuards(p → v))"]
-        C4["Frontier Domain Crates (Auto-Routed / Opt-In)\nsmg-hw (SVD/Tnum/Octagon) · smg-web3 (revm/SVM/Move) · smg-pqc (CBOM) · smg-enterprise (TEE)"]
-        C1 --> C2 --> C3 --> C4
+    subgraph Provers["Runtime Provers, Live Lab & Actionable Outputs"]
+        P1["Cross-OS Exploit Prover (smg-sandbox)\nLinux bwrap · macOS Seatbelt · Win WSL2/Job"]
+        P2["Live Lab & Dynamic Suite (smg-dynamic)\nSafeHttpClient · DAST · SQLi · Nuclei · MITM · TLS · OCI"]
+        P3["Reports & Auto-Patcher (smg-report · smg-ai)\nSARIF 2.1.0 · CycloneDX/OpenVEX · HTML · CEGIS"]
     end
 
-    subgraph S3["Stage 3: Cross-OS Isolated Runtime Prover (smg-sandbox)"]
-        D1["Linux bwrap (--unshare-all) · macOS Seatbelt · Windows WSL2/Job Object\n--ro-bind · --tmpfs · rustls TLS · PGID Reaper"]
-        D2["12-Way Barrier-Synchronized Prober + State Oracle\nAuth Bypass · Cross-Tenant IDOR · Last-Byte Sync + Ledger/Wire/DB Diff"]
-        D1 --> D2
-    end
-
-    subgraph S4["Stage 4: Actionable Outputs (smg-report / smg-ai)"]
-        E1["SARIF 2.1.0 + CycloneDX 1.5 VEX, OpenVEX & CBOM\nGitHub Code Scanning + BLAKE3 Digest"]
-        E2["Interactive HTML/SVG\nMulti-File Witness Graph"]
-        E3["Deterministic Codemods, CEGIS & --apply-check\nExact Witness Hops + Opt-In AI Patch Verifier"]
-    end
-
-    CLI --> S1 --> S2
-    S2 -->|"Static Findings"| S4
-    S2 -->|"--boot-cmd"| S3
-    S3 -->|"Sandbox: PROVEN / MITIGATED"| S4
+    C1 & C2 & C3 --> A1
+    A1 --> DB
+    A1 --> A2 --> A3
+    A2 --> A4
+    A3 & A4 -->|"Static Findings"| P3
+    A3 -->|"--boot-cmd / replay"| P1
+    C1 -->|"Live Lab / OCI"| P2
+    P1 & P2 -->|"PROVEN / MITIGATED"| P3
 ```
 
 ### Deep-Dive Pipeline: Formal Memory Typestate, Concurrency & Taint Dataflow
 
-Inside Stage 2, every parsed file is lowered once into a bounded CFG & symbol summary and dispatched across three parallel formal verification engines before priority-ranked deduplication:
+Inside the core engine, every parsed file is lowered once into a bounded CFG & symbol summary and dispatched across three parallel formal verification engines before priority-ranked deduplication:
 
 ```mermaid
 flowchart LR
-    SRC["Source & Specs\n17 Tree-sitter ASTs + Move + SQL\n+ SVD / .ld / Foundry JSON"] --> PARSE["Single-Pass CST & Arena\nCow Borrow · Depth-Capped Walk\nCross-File Import & Header Linker"]
+    SRC["Source & Specs\n17 ASTs · Move · SQL\nSVD · .ld · Foundry"] --> PARSE["Single-Pass CST & Arena\nDepth-Capped Walk\nCross-File Import Linker"]
 
-    PARSE --> E_TAINT["1. Guard-Set Lattice & Bitmask Taint\nMonotone Worklist O(V + E)\nAST Dominator Guards + Sink Bitmasks\n2-CFA & Field-Sensitive Points-To"]
-    PARSE --> E_MEM["2. Memory Typestate & Abstract Math\nBranch-Scoped Alloc/Free/UAF\nTnum x WrappedInterval + SparseOctagon\nQF_BV / QF_LIA SMT + WCSD DAG Memo"]
-    PARSE --> E_CONC["3. Concurrency & Lock-Order Graph\nStruct-Qualified Go Mutex (Type::lock)\nRust Sync-Lock Across .await\nISR vs Task spin_lock_irqsave ABBA"]
+    PARSE --> E_TAINT["1. Guard Lattice & Taint\nMonotone Worklist O(V+E)\nDominator Guards · 2-CFA/SSA"]
+    PARSE --> E_MEM["2. Typestate & Abstract Math\nAlloc/Free/UAF · Pointer Alias\nTnum · Octagon · CDCL/SMT"]
+    PARSE --> E_CONC["3. Concurrency & Lock Graph\nGo Struct Mutex · Rust .await\nISR vs Task ABBA Deadlocks"]
 
-    E_TAINT --> DEDUP["Canonical Family Deduplicator\nPriority: Proven > Confirmed > Heuristic"]
-    E_MEM --> DEDUP
-    E_CONC --> DEDUP
-
-    DEDUP --> STATIC_OUT["Verified Static Findings\nShortest Unguarded Witness Path"]
+    E_TAINT & E_MEM & E_CONC --> DEDUP["Canonical Family Deduplicator\nProven > Confirmed > Heuristic"]
+    DEDUP --> STATIC_OUT["Verified Static Findings\nShortest Unguarded Witness"]
 ```
 
 ### Runtime Race Prover Protocol: 12-Way Last-Byte Sync & 3-Layer State Corroboration
