@@ -271,6 +271,18 @@ fn split_numeric_and_suffix(part: &str) -> Option<(u64, String)> {
     Some((num, tail))
 }
 
+fn is_post_release_tag(s: &str) -> bool {
+    for prefix in ["post", "sp"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let r = rest.trim_start_matches(['.', '-']);
+            if r.is_empty() || r.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn classify_dot_qualifier(part: &str) -> Option<Option<String>> {
     let q = part.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -279,7 +291,7 @@ fn classify_dot_qualifier(part: &str) -> Option<Option<String>> {
     if matches!(q.as_str(), "final" | "release" | "ga") {
         return Some(None);
     }
-    if q.starts_with("post") || q.starts_with("sp") {
+    if is_post_release_tag(&q) {
         return Some(Some(q));
     }
     if q.starts_with("dev")
@@ -356,7 +368,7 @@ fn parse_semver_key(raw: &str) -> Option<SemverKey> {
         pre_norm = dq;
     }
     // PEP 440 post-release (`post1`) & Maven `.SP1` sort AFTER the release; Go `vX.Y.Z-0.<ts>-<hash>` is a pre-release (< vX.Y.Z).
-    let is_post_tag = pre_norm.starts_with("post") || pre_norm.starts_with("sp");
+    let is_post_tag = is_post_release_tag(&pre_norm);
     let tier = if pre_norm.is_empty() {
         1
     } else if is_post_tag {
@@ -393,39 +405,36 @@ fn prerelease_phase_rank(prefix: &str) -> Option<u8> {
     }
 }
 
+fn prerelease_phase_key(ident: &str) -> Option<(u8, Option<u64>)> {
+    if let Some((p, n)) = split_alpha_num_ident(ident) {
+        return prerelease_phase_rank(p).map(|r| (r, Some(n)));
+    }
+    prerelease_phase_rank(ident).map(|r| (r, None))
+}
+
 fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    // Total strict weak ordering partitioning:
+    //   0: pure numeric identifiers (SemVer 2.0.0 §11.4.3 — lower than non-numeric)
+    //   1: recognized release-phase identifiers (`dev` < `a|alpha` < `b|beta` < `pre|c|cr|rc|m`)
+    //   2: all other lexical identifiers
     match (a.parse::<u64>(), b.parse::<u64>()) {
         (Ok(na), Ok(nb)) => na.cmp(&nb),
-        // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
         (Ok(_), Err(_)) => std::cmp::Ordering::Less,
         (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => {
-            if let (Some((pa, na)), Some((pb, nb))) =
-                (split_alpha_num_ident(a), split_alpha_num_ident(b))
-            {
-                if pa == pb {
+        (Err(_), Err(_)) => match (prerelease_phase_key(a), prerelease_phase_key(b)) {
+            (Some((ra, na)), Some((rb, nb))) => ra.cmp(&rb).then_with(|| na.cmp(&nb)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => {
+                if let (Some((pa, na)), Some((pb, nb))) =
+                    (split_alpha_num_ident(a), split_alpha_num_ident(b))
+                    && pa == pb
+                {
                     return na.cmp(&nb);
                 }
-                if let (Some(ra), Some(rb)) = (prerelease_phase_rank(pa), prerelease_phase_rank(pb))
-                    && ra != rb
-                {
-                    return ra.cmp(&rb);
-                }
+                a.cmp(b)
             }
-            let pa_word = a.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
-            let pb_word = b.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
-            if pa_word > 0
-                && pb_word > 0
-                && let (Some(ra), Some(rb)) = (
-                    prerelease_phase_rank(&a[..pa_word]),
-                    prerelease_phase_rank(&b[..pb_word]),
-                )
-                && ra != rb
-            {
-                return ra.cmp(&rb);
-            }
-            a.cmp(b)
-        }
+        },
     }
 }
 

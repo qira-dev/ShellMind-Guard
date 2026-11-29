@@ -136,7 +136,6 @@ impl StateStore {
             anyhow::bail!("Refusing symlinked state DB '{}'", db_path.display());
         }
         let mut conn = Connection::open(&db_path)?;
-        set_private_file_mode(&db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
         conn.execute_batch(
@@ -146,6 +145,7 @@ impl StateStore {
             PRAGMA foreign_keys = ON;
             ",
         )?;
+        set_private_file_mode(&db_path)?;
 
         let user_ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -355,15 +355,20 @@ impl StateStore {
     }
 
     /// Loads cached per-file compact binary AST blobs (`SMG2` + postcard) keyed by `rel_path`.
+    /// Enforces per-blob (16 MiB) and aggregate (256 MiB) memory caps and verifies the `SMG2`
+    /// magic prefix before retaining blobs so corrupt or tampered cache rows cannot OOM the scan.
     pub fn load_ast_cache_bytes(
         &self,
         config_hash: &str,
     ) -> Result<HashMap<String, (String, Vec<u8>)>> {
+        const MAX_AST_BLOB_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_TOTAL_AST_CACHE_BYTES: usize = 256 * 1024 * 1024;
         let mut map = HashMap::new();
+        let mut total_bytes = 0usize;
         let mut stmt = self.conn.prepare(
-            "SELECT rel_path, blake3_hash, ast_blob FROM ast_cache WHERE config_hash = ?1",
+            "SELECT rel_path, blake3_hash, ast_blob FROM ast_cache WHERE config_hash = ?1 AND length(ast_blob) BETWEEN 5 AND ?2",
         )?;
-        let rows = stmt.query_map(params![config_hash], |r| {
+        let rows = stmt.query_map(params![config_hash, MAX_AST_BLOB_BYTES as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -372,6 +377,13 @@ impl StateStore {
         })?;
         for row in rows {
             let (rel_path, blake3_hash, ast_blob) = row?;
+            if !ast_blob.starts_with(b"SMG2") || ast_blob.len() > MAX_AST_BLOB_BYTES {
+                continue;
+            }
+            if total_bytes.saturating_add(ast_blob.len()) > MAX_TOTAL_AST_CACHE_BYTES {
+                break;
+            }
+            total_bytes += ast_blob.len();
             map.insert(rel_path, (blake3_hash, ast_blob));
         }
         Ok(map)

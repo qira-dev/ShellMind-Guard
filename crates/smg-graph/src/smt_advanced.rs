@@ -283,7 +283,14 @@ pub fn solve_lia_constraints(raw: &[LinearIneq]) -> SmtVerdict {
         for r in rows {
             match r.terms.get(&var).copied().unwrap_or(0) {
                 c if c > 0 => pos.push((c, r)),
-                c if c < 0 => neg.push((-c, r)),
+                c if c < 0 => {
+                    let Some(nc) = c.checked_neg() else {
+                        return SmtVerdict::Unknown {
+                            solver: "builtin-qf-lia",
+                        };
+                    };
+                    neg.push((nc, r));
+                }
                 _ => rest.push(r),
             }
         }
@@ -429,6 +436,18 @@ pub fn solve_array_constraints(constraints: &[ArrayConstraint]) -> SmtVerdict {
                 value,
             } => {
                 let canon_idx = find(&mut parent, index);
+                let canon_const = canon_idx.trim().parse::<i128>().ok();
+                // Sound McCarthy RoW: an intervening store to a symbolic index `k` may alias
+                // another index `i` unless both are proven distinct constant integer literals.
+                latest_store.retain(|(arr, other_idx), _| {
+                    if arr != array || other_idx == &canon_idx {
+                        return true;
+                    }
+                    match (canon_const, other_idx.trim().parse::<i128>().ok()) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => false,
+                    }
+                });
                 latest_store.insert((array.clone(), canon_idx), *value);
             }
             ArrayConstraint::SelectCmp {

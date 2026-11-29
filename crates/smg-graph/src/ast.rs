@@ -1197,8 +1197,11 @@ pub(crate) fn is_rust_test_item(node: Node, src: &[u8]) -> bool {
     let mut prev = node.prev_sibling();
     while let Some(p) = prev {
         if p.kind() == "attribute_item" {
-            let txt = node_text(p, src);
-            if txt.contains("cfg(test)") || txt.contains("#[test]") || txt.contains("::test") {
+            let txt = node_text(p, src).trim();
+            if txt.contains("cfg(test)")
+                || txt == "#[test]"
+                || (txt.ends_with("::test]") && !txt.contains('='))
+            {
                 return true;
             }
             prev = p.prev_sibling();
@@ -2342,6 +2345,7 @@ fn extract_single_node<'a>(
                             guards.insert(GuardKind::Auth);
                         }
                     } else if let Some(sub) = marker.strip_prefix("__AUTH_PREFIX__:")
+                        && !is_explicit_unauth_sub
                         && (rp == sub || rp.starts_with(&format!("{}/", sub.trim_end_matches('/'))))
                     {
                         guards.insert(GuardKind::Auth);

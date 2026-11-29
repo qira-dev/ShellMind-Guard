@@ -187,12 +187,33 @@ pub fn compute_cfg_guard_dominance(
     }
 
     let n = builder.blocks.len();
+    // Compute forward reachability from entry block 0 so unreachable/dead cycles
+    // never poison must-dominance intersection, and seed reachable non-entry blocks
+    // with TOP (u32::MAX) so loop back-edges preserve pre-loop guards.
+    let mut reachable = vec![false; n];
+    reachable[0] = true;
+    let mut bfs = std::collections::VecDeque::new();
+    bfs.push_back(0usize);
+    while let Some(u) = bfs.pop_front() {
+        for &v in &builder.blocks[u].succs {
+            if v < n && !reachable[v] {
+                reachable[v] = true;
+                bfs.push_back(v);
+            }
+        }
+    }
+
     let mut in_bits = vec![GuardBitset::EMPTY; n];
     let mut out_bits = vec![GuardBitset::EMPTY; n];
+    for b_idx in 1..n {
+        if reachable[b_idx] {
+            out_bits[b_idx] = GuardBitset(u32::MAX);
+        }
+    }
     out_bits[0] = builder.blocks[0].post_guards;
 
-    // Iterative forward dataflow meet (intersection over predecessors):
-    // G_in(b)  = Intersection_{p in Pred(b)} G_out(p)
+    // Iterative forward dataflow meet (greatest fixpoint intersection over reachable predecessors):
+    // G_in(b)  = Intersection_{p in ReachablePred(b)} G_out(p)
     // G_out(b) = G_in(b) U block_post_guards(b)
     let mut changed = true;
     let mut iters = 0usize;
@@ -200,6 +221,9 @@ pub fn compute_cfg_guard_dominance(
         changed = false;
         iters += 1;
         for b_idx in 1..n {
+            if !reachable[b_idx] {
+                continue;
+            }
             let preds = &builder.blocks[b_idx].preds;
             if preds.is_empty() {
                 continue;
@@ -207,7 +231,7 @@ pub fn compute_cfg_guard_dominance(
             let mut meet = GuardBitset(u32::MAX);
             let mut any_pred_reachable = false;
             for &p in preds {
-                if p == 0 || !builder.blocks[p].preds.is_empty() {
+                if p < n && reachable[p] {
                     any_pred_reachable = true;
                     meet = meet.intersect(out_bits[p]);
                 }
@@ -772,7 +796,8 @@ impl<'a> CfgBuilder<'a> {
         self.link(pre_bb, body_start);
         self.break_targets.push(join);
         self.continue_targets.push(body_start);
-        let body_end = self.lower_block(loop_node, body_start, depth + 1);
+        let body_node = loop_node.child_by_field_name("body").unwrap_or(loop_node);
+        let body_end = self.lower_block(body_node, body_start, depth + 1);
         self.continue_targets.pop();
         self.break_targets.pop();
 
@@ -780,6 +805,7 @@ impl<'a> CfgBuilder<'a> {
         // body do not dominate statements after the loop unless verified before the loop.
         if !is_unconditional_loop {
             if let Some(be) = body_end {
+                self.link(be, body_start);
                 self.link(be, join);
             }
             self.link(pre_bb, join);
@@ -910,7 +936,10 @@ impl<'a> CfgBuilder<'a> {
             node.child_by_field_name("left"),
             node.child_by_field_name("right"),
         ) {
-            let op_slice = &self.src[left.end_byte()..right.start_byte()];
+            let op_slice = self
+                .src
+                .get(left.end_byte()..right.start_byte())
+                .unwrap_or(&[]);
             let op = std::str::from_utf8(op_slice).unwrap_or("").trim();
             if op == "&&" || op == "and" {
                 let (lt, lf) = self.eval_cond_expr(

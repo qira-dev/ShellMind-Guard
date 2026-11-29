@@ -81,10 +81,17 @@ fn load_or_parse_summaries_cached(
     cfg: &ShellMindGuardConfig,
     store: &mut StateStore,
 ) -> Result<Vec<FileAstSummary>> {
-    let cfg_json = serde_json::to_string(&cfg.guards).unwrap_or_default();
+    let cfg_json = serde_json::to_string(&(
+        &cfg.guards,
+        &cfg.custom_guards,
+        &cfg.custom_sanitizers,
+        &cfg.custom_sinks,
+        &cfg.custom_secrets,
+    ))
+    .unwrap_or_default();
     let adv_stamp = smg_core::advisories_db_stamp();
     let versioned_cfg = format!(
-        "v34-p3-postcard-{}|{}|{}|{}",
+        "v35-p3-postcard-{}|{}|{}|{}",
         env!("CARGO_PKG_VERSION"),
         adv_stamp,
         cfg.scan.deep_audit,
@@ -129,7 +136,11 @@ fn load_or_parse_summaries_cached(
 
         let mut cache_rows: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(newly_parsed.len());
         for (rel_path, hash, summary) in newly_parsed {
-            if let Ok(encoded) = postcard::to_allocvec(&summary) {
+            // Never cache timed-out empty degraded summaries so transient parse timeouts
+            // do not create permanent blind spots on subsequent cached scans.
+            let is_empty_degraded =
+                summary.parse_degraded && summary.symbols.is_empty() && summary.imports.is_empty();
+            if !is_empty_degraded && let Ok(encoded) = postcard::to_allocvec(&summary) {
                 let mut blob = Vec::with_capacity(AST_CACHE_MAGIC.len() + encoded.len());
                 blob.extend_from_slice(AST_CACHE_MAGIC);
                 blob.extend_from_slice(&encoded);

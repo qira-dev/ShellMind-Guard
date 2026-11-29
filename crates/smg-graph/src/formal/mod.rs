@@ -121,7 +121,11 @@ impl CdclSolver {
                 for &lit in clause {
                     let var = lit.unsigned_abs() as usize;
                     if var == 0 || var >= assign.len() {
-                        continue;
+                        // Never silently drop out-of-range literals as falsified (would cause false UNSAT).
+                        for v in trail {
+                            assign[v] = None;
+                        }
+                        return SatStatus::BudgetExceeded;
                     }
                     match assign[var] {
                         Some(val) if val == (lit > 0) => {

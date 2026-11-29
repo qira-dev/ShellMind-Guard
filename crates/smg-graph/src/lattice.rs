@@ -712,6 +712,7 @@ pub fn solve_guard_lattice_with_slice_mode(
             }
         }
         if !concrete_list.is_empty() {
+            concrete_list.sort_by_key(|s| s.0);
             cha_implementors.insert(base_id, concrete_list);
         }
     }
@@ -872,6 +873,17 @@ pub fn solve_guard_lattice_with_slice_mode(
                         }
                         if !dst_indices.is_empty() && !cha_truncated {
                             is_cha_dispatch = true;
+                        } else if cha_truncated && !dst_indices.is_empty() {
+                            // Record truncated polymorphic dispatch as ambiguous so findings
+                            // traversing it downgrade to Confidence::Heuristic.
+                            for &dst_idx in &dst_indices {
+                                if src_idx != dst_idx {
+                                    ambiguous_dispatch_edges.insert(
+                                        (src_idx.index(), dst_idx.index()),
+                                        dst_indices.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                     if !dst_indices.is_empty() || interface_type_ids.contains(&recv_ty_id) {

@@ -255,8 +255,11 @@ impl WrappedInterval {
 
     pub fn from_u64_bounds(umin: u64, umax: u64, width_bits: u32) -> Self {
         let wmask = Tnum::width_mask(width_bits);
-        let umin = umin & wmask;
-        let umax = (umax & wmask).max(umin);
+        let (umin, umax) = if umin > wmask || umax > wmask || umin > umax {
+            (0, wmask)
+        } else {
+            (umin, umax)
+        };
         let sign_bit = Self::sign_bit_for_width(width_bits);
         let (smin, smax) = if umax < sign_bit {
             (umin as i64, umax as i64)
