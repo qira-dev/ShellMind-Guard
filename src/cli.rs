@@ -793,9 +793,8 @@ pub(crate) enum Commands {
         param: Vec<String>,
         #[arg(
             long,
-            value_delimiter = ',',
             value_name = "K=V",
-            help = "Extra request headers, e.g. Authorization=Bearer\\ x"
+            help = "Extra request header (repeatable), e.g. 'Authorization=Bearer x'"
         )]
         header: Vec<String>,
         #[arg(
@@ -841,9 +840,8 @@ pub(crate) enum Commands {
         passive_only: bool,
         #[arg(
             long,
-            value_delimiter = ',',
             value_name = "K=V",
-            help = "Extra request headers, e.g. Authorization=Bearer\\ x"
+            help = "Extra request header (repeatable), e.g. 'Authorization=Bearer x'"
         )]
         header: Vec<String>,
         #[arg(
@@ -907,9 +905,8 @@ pub(crate) enum Commands {
         url: Option<String>,
         #[arg(
             long,
-            value_delimiter = ',',
             value_name = "K=V",
-            help = "Extra request headers, e.g. Authorization=Bearer\\ x"
+            help = "Extra request header (repeatable), e.g. 'Authorization=Bearer x'"
         )]
         header: Vec<String>,
         #[arg(

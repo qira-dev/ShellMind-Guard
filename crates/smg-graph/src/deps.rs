@@ -1464,7 +1464,17 @@ fn audit_go_mod(
 
     for (idx, line) in content.lines().enumerate() {
         let ln = idx + 1;
-        let code = line.split("//").next().unwrap_or("").trim();
+        let bytes = line.as_bytes();
+        let mut cut = line.len();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'/' && bytes[i + 1] == b'/' && (i == 0 || bytes[i - 1] != b':') {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        let code = line[..cut].trim();
         if code.is_empty() {
             continue;
         }

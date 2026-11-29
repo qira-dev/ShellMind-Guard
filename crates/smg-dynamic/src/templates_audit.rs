@@ -2425,7 +2425,8 @@ pub fn run_template_audit(cfg: &TemplateRunConfig) -> Result<TemplateRunReport> 
     } else {
         parse_target(&cfg.target)?
     };
-    let runners = HttpRunners::build_for_url(Some(&cfg.target), cfg.timeout, cfg.allow_remote)?;
+    let http_pin_target = (!target_is_local_path).then_some(cfg.target.as_str());
+    let runners = HttpRunners::build_for_url(http_pin_target, cfg.timeout, cfg.allow_remote)?;
     let oob_client =
         cfg.oob_server.as_ref().and_then(
             |spec| match crate::oob_server::OobClient::from_server_spec(spec) {

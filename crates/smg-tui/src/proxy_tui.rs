@@ -975,7 +975,14 @@ pub fn run_proxy_tui(
                         } else if state.wordlist_field.is_empty() {
                             state.message = Some("wordlist path required".into());
                         } else {
-                            match std::fs::read_to_string(&state.wordlist_field) {
+                            let wordlist_res =
+                                std::fs::File::open(&state.wordlist_field).and_then(|f| {
+                                    use std::io::Read;
+                                    let mut buf = String::new();
+                                    f.take(256 * 1024).read_to_string(&mut buf)?;
+                                    Ok(buf)
+                                });
+                            match wordlist_res {
                                 Ok(content) => {
                                     let words: Vec<String> = content
                                         .lines()

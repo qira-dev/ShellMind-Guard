@@ -277,29 +277,33 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
         return None;
     }
 
-    fn p_bitor(toks: &[LTok], pos: &mut usize) -> Option<i128> {
-        let mut lhs = p_bitand(toks, pos)?;
+    const MAX_LINKER_EXPR_DEPTH: usize = 64;
+    fn p_bitor(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        if depth >= MAX_LINKER_EXPR_DEPTH {
+            return None;
+        }
+        let mut lhs = p_bitand(toks, pos, depth)?;
         while matches!(toks.get(*pos), Some(LTok::BitOr)) {
             *pos += 1;
-            lhs |= p_bitand(toks, pos)?;
+            lhs |= p_bitand(toks, pos, depth)?;
         }
         Some(lhs)
     }
-    fn p_bitand(toks: &[LTok], pos: &mut usize) -> Option<i128> {
-        let mut lhs = p_shift(toks, pos)?;
+    fn p_bitand(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        let mut lhs = p_shift(toks, pos, depth)?;
         while matches!(toks.get(*pos), Some(LTok::BitAnd)) {
             *pos += 1;
-            lhs &= p_shift(toks, pos)?;
+            lhs &= p_shift(toks, pos, depth)?;
         }
         Some(lhs)
     }
-    fn p_shift(toks: &[LTok], pos: &mut usize) -> Option<i128> {
-        let mut lhs = p_add(toks, pos)?;
+    fn p_shift(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        let mut lhs = p_add(toks, pos, depth)?;
         while let Some(op) = toks.get(*pos) {
             match op {
                 LTok::Shl => {
                     *pos += 1;
-                    let r = p_add(toks, pos)?;
+                    let r = p_add(toks, pos, depth)?;
                     if !(0..64).contains(&r) {
                         return None;
                     }
@@ -307,7 +311,7 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
                 }
                 LTok::Shr => {
                     *pos += 1;
-                    let r = p_add(toks, pos)?;
+                    let r = p_add(toks, pos, depth)?;
                     if !(0..64).contains(&r) {
                         return None;
                     }
@@ -318,34 +322,34 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
         }
         Some(lhs)
     }
-    fn p_add(toks: &[LTok], pos: &mut usize) -> Option<i128> {
-        let mut lhs = p_mul(toks, pos)?;
+    fn p_add(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        let mut lhs = p_mul(toks, pos, depth)?;
         while let Some(op) = toks.get(*pos) {
             match op {
                 LTok::Plus => {
                     *pos += 1;
-                    lhs = lhs.checked_add(p_mul(toks, pos)?)?;
+                    lhs = lhs.checked_add(p_mul(toks, pos, depth)?)?;
                 }
                 LTok::Minus => {
                     *pos += 1;
-                    lhs = lhs.checked_sub(p_mul(toks, pos)?)?;
+                    lhs = lhs.checked_sub(p_mul(toks, pos, depth)?)?;
                 }
                 _ => break,
             }
         }
         Some(lhs)
     }
-    fn p_mul(toks: &[LTok], pos: &mut usize) -> Option<i128> {
-        let mut lhs = p_atom(toks, pos)?;
+    fn p_mul(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        let mut lhs = p_atom(toks, pos, depth)?;
         while let Some(op) = toks.get(*pos) {
             match op {
                 LTok::Star => {
                     *pos += 1;
-                    lhs = lhs.checked_mul(p_atom(toks, pos)?)?;
+                    lhs = lhs.checked_mul(p_atom(toks, pos, depth)?)?;
                 }
                 LTok::Slash => {
                     *pos += 1;
-                    let r = p_atom(toks, pos)?;
+                    let r = p_atom(toks, pos, depth)?;
                     if r == 0 {
                         return None;
                     }
@@ -356,7 +360,10 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
         }
         Some(lhs)
     }
-    fn p_atom(toks: &[LTok], pos: &mut usize) -> Option<i128> {
+    fn p_atom(toks: &[LTok], pos: &mut usize, depth: usize) -> Option<i128> {
+        if depth >= MAX_LINKER_EXPR_DEPTH {
+            return None;
+        }
         match toks.get(*pos)? {
             LTok::Num(n) => {
                 let v = *n;
@@ -365,19 +372,19 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
             }
             LTok::Plus => {
                 *pos += 1;
-                p_atom(toks, pos)
+                p_atom(toks, pos, depth + 1)
             }
             LTok::Minus => {
                 *pos += 1;
-                p_atom(toks, pos)?.checked_neg()
+                p_atom(toks, pos, depth + 1)?.checked_neg()
             }
             LTok::BitNot => {
                 *pos += 1;
-                Some((!(p_atom(toks, pos)? as u64)) as i128)
+                Some((!(p_atom(toks, pos, depth + 1)? as u64)) as i128)
             }
             LTok::LParen => {
                 *pos += 1;
-                let v = p_bitor(toks, pos)?;
+                let v = p_bitor(toks, pos, depth + 1)?;
                 if !matches!(toks.get(*pos), Some(LTok::RParen)) {
                     return None;
                 }
@@ -389,7 +396,7 @@ pub fn eval_linker_expr(raw: &str) -> Option<u64> {
     }
 
     let mut pos = 0;
-    let val = p_bitor(&toks, &mut pos)?;
+    let val = p_bitor(&toks, &mut pos, 0)?;
     if pos == toks.len() {
         u64::try_from(val).ok()
     } else {

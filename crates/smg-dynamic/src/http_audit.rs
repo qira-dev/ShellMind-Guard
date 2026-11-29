@@ -507,10 +507,23 @@ pub fn run_http_audit(cfg: &HttpAuditConfig) -> Result<HttpAuditReport> {
         }
     }
 
-    // 4. Static schema file linting (no network at all).
+    // 4. Static schema file linting (no network at all; bounded to 8 MiB).
     if let Some(path) = &cfg.schema_file {
-        let content = fs::read_to_string(path)
+        use std::io::Read;
+        const MAX_LOCAL_SCHEMA_BYTES: u64 = 8 * 1024 * 1024;
+        let file = fs::File::open(path)
             .with_context(|| format!("Failed reading schema file {}", path.display()))?;
+        let mut content = String::new();
+        file.take(MAX_LOCAL_SCHEMA_BYTES + 1)
+            .read_to_string(&mut content)
+            .with_context(|| format!("Failed reading schema file {}", path.display()))?;
+        if (content.len() as u64) > MAX_LOCAL_SCHEMA_BYTES {
+            bail!(
+                "Schema file {} exceeds {} byte safety cap",
+                path.display(),
+                MAX_LOCAL_SCHEMA_BYTES
+            );
+        }
         match detect_schema_kind(&content) {
             Some("openapi") => {
                 let value: serde_json::Value = serde_json::from_str(&content)

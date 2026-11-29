@@ -157,7 +157,8 @@ pub fn inspect_x509_der(
             remediation: "Rotate the expired X.509 certificate and enable automated ACME/PKI renewal.".into(),
         });
     }
-    if !has_san_extension {
+    let is_ca_cert = crate::x509::parse_x509_der(rel_path, 0, der).is_some_and(|c| c.is_ca);
+    if !has_san_extension && !is_ca_cert {
         findings.push(LocalStaticFinding {
             rule_id: "SMG-X509-NO-SAN".into(),
             severity: "MEDIUM".into(),

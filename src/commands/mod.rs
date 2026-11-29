@@ -506,6 +506,9 @@ pub fn run_cli() -> Result<ExitCode> {
                 fail_on,
                 watch,
             } = *boxed_scan;
+            if ci && watch {
+                anyhow::bail!("--ci and --watch cannot be combined (watch mode never exits)");
+            }
             smg_core::set_include_tests(include_tests);
             smg_graph::smt::set_smt_z3_enabled(smt_z3);
             PROFILE_PHASES_FLAG.store(profile_phases, std::sync::atomic::Ordering::Relaxed);

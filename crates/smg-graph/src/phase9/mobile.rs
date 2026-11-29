@@ -120,10 +120,22 @@ pub fn scan_mobile_config(rel_path: &str, source: &str) -> Vec<LocalStaticFindin
     findings
 }
 
+fn strip_non_url_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' && (i == 0 || bytes[i - 1] != b':') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 fn scan_android_gradle(rel_path: &str, source: &str, out: &mut Vec<LocalStaticFinding>) {
     let mut release_depth: Option<i32> = None;
     for (idx, line) in source.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or(line);
+        let code = strip_non_url_line_comment(line);
         let low = code.trim().to_ascii_lowercase();
         if low.is_empty() {
             continue;

@@ -84,11 +84,15 @@ pub fn save_session_prefs(root: &Path, prefs: &TuiSessionPrefs) {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct BaselineEntry {
+    #[serde(default)]
     pub rule_id: String,
+    #[serde(default)]
     pub file: String,
+    #[serde(default)]
     pub entry_route: String,
+    #[serde(default)]
     pub sink_symbol: String,
 }
 

@@ -1158,6 +1158,27 @@ pub fn verify_patch_in_isolated_copy(params: &ApplyCheckParams<'_>) -> Result<Ap
     copy_workspace_filtered(params.project_root, &temp_root)?;
     let report = apply_unified_diff_safely(&temp_root, params.raw_diff)?;
 
+    // Reject patches that break Tree-sitter syntax (prevents parse-broken diffs from
+    // dropping findings and falsely reporting `[MITIGATED]`).
+    for rel in &report.modified_files {
+        let abs = temp_root.join(rel);
+        let rel_str = rel.to_string_lossy();
+        if let Some(lang) = smg_core::Language::from_path(&abs)
+            && let Ok(src) = fs::read_to_string(&abs)
+            && let Err(syntax_err) = smg_graph::check_source_syntax(lang, &rel_str, &src)
+        {
+            return Ok(ApplyCheckOutcome {
+                mitigated: false,
+                summary: format!(
+                    "Patched file '{}' failed Tree-sitter syntax gate: {syntax_err}",
+                    rel.display()
+                ),
+                modified_files: report.modified_files,
+                hunks_applied: report.hunks_applied,
+            });
+        }
+    }
+
     let post_summary = scan_repository(&temp_root, params.cfg)?;
     let mut post_graph = analyze_codebase(&post_summary.files, params.cfg)?;
     if params.finding.rule_id.starts_with("SMG-FUZZ-") {

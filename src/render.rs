@@ -344,7 +344,7 @@ pub(crate) fn format_scan_output(
                         f.rule_id,
                         f.file,
                         f.line,
-                        f.title,
+                        smg_report::redact_secrets_in_text(&f.title),
                         f.entry_route
                     ));
                 }
@@ -371,7 +371,7 @@ pub(crate) fn format_scan_output(
                 out.push('\n');
                 for f in &outcome.graph.findings {
                     let loc = clip_str(&format!("{}:{}", f.file, f.line), 30);
-                    let title = clip_str(&f.title, 36);
+                    let title = clip_str(&smg_report::redact_secrets_in_text(&f.title), 36);
                     let status = if f.status == "PROVEN" {
                         "PROVEN"
                     } else {
@@ -444,12 +444,18 @@ pub(crate) fn format_scan_output(
                         f.rule_id,
                         f.file,
                         f.line,
-                        f.title.replace('|', "\\|")
+                        smg_report::redact_secrets_in_text(&f.title)
+                            .replace('|', "\\|")
+                            .replace(['\r', '\n'], " ")
                     ));
                 }
                 out.push('\n');
                 for f in &outcome.graph.findings {
-                    out.push_str(&format!("### `{}` — {}\n", f.id, f.title));
+                    out.push_str(&format!(
+                        "### `{}` — {}\n",
+                        f.id,
+                        smg_report::redact_secrets_in_text(&f.title)
+                    ));
                     out.push_str(&format!("- **Entry:** `{}`\n", f.entry_route));
                     if !f.remediation.is_empty() {
                         out.push_str(&format!("- **Fix:** {}\n", f.remediation));

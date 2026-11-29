@@ -232,13 +232,30 @@ pub fn start_oob_server(listen: SocketAddr, log_path: Option<PathBuf>) -> Result
     let udp_log = log.clone();
     let udp_stop = Arc::clone(&stop);
     let udp_thread = thread::spawn(move || {
+        const MAX_UDP_OOB_HITS_PER_IP_PER_SEC: u32 = 100;
         let mut buf = [0u8; MAX_HIT_PAYLOAD];
+        let mut udp_rate: std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)> =
+            std::collections::HashMap::new();
         loop {
             if udp_stop.load(Ordering::Relaxed) {
                 break;
             }
             match udp_sock.recv_from(&mut buf) {
                 Ok((n, peer)) => {
+                    let now = std::time::Instant::now();
+                    if udp_rate.len() > 4096 {
+                        udp_rate
+                            .retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(1));
+                    }
+                    let entry = udp_rate.entry(peer.ip()).or_insert((now, 0));
+                    if now.duration_since(entry.0) >= Duration::from_secs(1) {
+                        *entry = (now, 1);
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                        if entry.1 > MAX_UDP_OOB_HITS_PER_IP_PER_SEC {
+                            continue;
+                        }
+                    }
                     let payload = String::from_utf8_lossy(&buf[..n]).into_owned();
                     udp_store.push(
                         &udp_log,

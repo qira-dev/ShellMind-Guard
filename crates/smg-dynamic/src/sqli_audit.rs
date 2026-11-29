@@ -1073,22 +1073,25 @@ pub fn run_sqli_audit(cfg: &SqliAuditConfig) -> Result<SqliAuditReport> {
                 send_injectable(&client, &probe, &method, &cfg.headers)
             };
 
-            // 1. Error-based
-            for payload in ERROR_PROBES {
-                if let Ok(resp) = send_probe(payload) {
-                    probes_succeeded += 1;
-                    let haystack = format!("{}\n{}", resp.body, resp.status);
-                    if let Some((db, sig)) = scan_error_signatures(&haystack) {
-                        result.error_based = Some(TechniqueEvidence {
-                            technique: "error-based".into(),
-                            payload: payload.to_string(),
-                            evidence: sig,
-                            db: Some(db.clone()),
-                        });
-                        if !result.db_hints.contains(&db) {
-                            result.db_hints.push(db);
+            // 1. Error-based (exclude DB error signatures already present in the baseline response)
+            let base_has_db_err = scan_error_signatures(&base.body).is_some();
+            if !base_has_db_err {
+                for payload in ERROR_PROBES {
+                    if let Ok(resp) = send_probe(payload) {
+                        probes_succeeded += 1;
+                        let haystack = format!("{}\n{}", resp.body, resp.status);
+                        if let Some((db, sig)) = scan_error_signatures(&haystack) {
+                            result.error_based = Some(TechniqueEvidence {
+                                technique: "error-based".into(),
+                                payload: payload.to_string(),
+                                evidence: sig,
+                                db: Some(db.clone()),
+                            });
+                            if !result.db_hints.contains(&db) {
+                                result.db_hints.push(db);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }

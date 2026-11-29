@@ -692,24 +692,30 @@ fn active_findings_for_target(
     //    are strictly omitted from default safe DAST mode per the zero-shell-payload
     //    charter (verified by 3-Model Council CASE-001 T5).
 
-    // 6. Error-based SQLi quick probe (full engine available via `smg sqli`)
-    for payload in ["'", "' OR '1'='1"] {
-        if let Ok(resp) = send(payload)
-            && let Some((db, sig)) = crate::sqli_audit::scan_error_signatures(&resp.body)
-        {
-            dedup_insert(
-                findings,
-                DastFinding {
-                    id: "SMG-DAST-SQLI".into(),
-                    severity: "critical".into(),
-                    url: target.url_template.clone(),
-                    param: Some(target.param.clone()),
-                    payload: payload.to_string(),
-                    evidence: sig,
-                    proof: format!("database error signature ({db}) disclosed in response"),
-                },
-            );
-            break;
+    // 6. Error-based SQLi quick probe (full engine available via `smg sqli`;
+    //    skip if baseline response already discloses a DB error signature)
+    let base_has_db_err = send("smg_sqli_baseline")
+        .ok()
+        .is_some_and(|b| crate::sqli_audit::scan_error_signatures(&b.body).is_some());
+    if !base_has_db_err {
+        for payload in ["'", "' OR '1'='1"] {
+            if let Ok(resp) = send(payload)
+                && let Some((db, sig)) = crate::sqli_audit::scan_error_signatures(&resp.body)
+            {
+                dedup_insert(
+                    findings,
+                    DastFinding {
+                        id: "SMG-DAST-SQLI".into(),
+                        severity: "critical".into(),
+                        url: target.url_template.clone(),
+                        param: Some(target.param.clone()),
+                        payload: payload.to_string(),
+                        evidence: sig,
+                        proof: format!("database error signature ({db}) disclosed in response"),
+                    },
+                );
+                break;
+            }
         }
     }
 

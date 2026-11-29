@@ -495,7 +495,6 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
         true,
         pqc_groups,
     ) && sh.version == [0x03, 0x04]
-        && !sh.is_hello_retry_request
         && let Some(g) = sh.selected_group
         && matches!(g, 0x11eb..=0x11ed)
     {

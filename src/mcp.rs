@@ -685,7 +685,7 @@ fn handle_tool_call(params: &Value, allow_write: bool) -> Result<Value> {
         other => anyhow::bail!("Unknown MCP tool `{}`", other),
     };
 
-    let mut text = serde_json::to_string(&payload)?;
+    let mut text = smg_report::redact_secrets_in_text(&serde_json::to_string(&payload)?);
     const MAX_MCP_ENVELOPE_BYTES: usize = 32 * 1024;
     if text.len() > MAX_MCP_ENVELOPE_BYTES {
         let mut preview_cap = (MAX_MCP_ENVELOPE_BYTES / 2).min(text.len());

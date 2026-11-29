@@ -341,7 +341,7 @@ pub fn to_sarif_json(findings: &[LatticeFinding], verified: &[VerifiedFinding]) 
                                 "artifactLocation": { "uri": percent_encode_uri_path(&norm_hop_file) },
                                 "region": { "startLine": h.line.max(1) }
                             },
-                            "message": { "text": format!("Symbol: {}", h.symbol) }
+                            "message": { "text": redact_secrets_in_text(&format!("Symbol: {}", h.symbol)) }
                         }
                     })
                 })
