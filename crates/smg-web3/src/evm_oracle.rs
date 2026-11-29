@@ -852,9 +852,15 @@ fn replay_invariant_sequence(
     let mut cumulative_deposits = U256::ZERO;
     let mut nonces: std::collections::HashMap<Address, u64> = std::collections::HashMap::new();
     let actors = [
-        Address::from([0xA1; 20]),
-        Address::from([0xB2; 20]),
-        Address::from([0xC3; 20]),
+        Address::new([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0,
+        ]),
+        Address::new([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 1,
+        ]),
+        Address::new([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 2,
+        ]),
     ];
 
     for (step_idx, step) in trace.iter().enumerate() {
