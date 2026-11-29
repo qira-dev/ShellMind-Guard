@@ -39,6 +39,7 @@ jobs:
       - name: Run Clippy, Workspace Tests & Permanent Release Benchmark Scorecard
         env:
           SMG_ENFORCE_PRECISION_GATE: "1"
+          RUST_MIN_STACK: "16777216"
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
@@ -131,6 +132,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $size = (Get-Item "target\${{ matrix.target }}\release\smg.exe").Length
+          Write-Host "Stripped smg.exe release binary size: $size bytes"
+          if ($size -gt 54525952) {
+            Write-Error "Binary size $size bytes exceeds 52 MiB guardrail!"
+            exit 1
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\smg.exe" "dist\smg.exe"
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\${{ matrix.bin }}"

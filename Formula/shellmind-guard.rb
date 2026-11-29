@@ -13,20 +13,20 @@ class ShellmindGuard < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-aarch64.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_AARCH64_SHA256_FROM_RELEASE_SHA256SUMS"
+      sha256 "ed959c0bdad87fac7ca92cb0972fc1e614dad436a05e6d5e3be0d2ed4ba6decc"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-x86_64.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_X86_64_SHA256_FROM_RELEASE_SHA256SUMS"
+      sha256 "e42a9a36b1655e35e3b0c157b19a2cf3d28cdc42f39322e632cb7c3792559867"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-aarch64.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_AARCH64_SHA256_FROM_RELEASE_SHA256SUMS"
+      sha256 "5a79311d0f20348de1b71963d87c1cda55919b801d7bef9c2869ae52a9af4f3e"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-x86_64.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256_FROM_RELEASE_SHA256SUMS"
+      sha256 "b2b3b84ec8a07fe5aa676fd74f5441fd7a493e73d8a47b26e0e8f54b209f58d0"
     end
   end
 

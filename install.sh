@@ -92,7 +92,9 @@ if [[ "${FROM_SOURCE}" -eq 0 ]] && asset="$(detect_asset)"; then
   else
     actual="$(shasum -a 256 "${tmp_dir}/${asset}" | awk '{print $1}')"
   fi
-  if [[ "${expected,,}" != "${actual,,}" ]]; then
+  expected_lc="$(printf '%s' "${expected}" | tr '[:upper:]' '[:lower:]')"
+  actual_lc="$(printf '%s' "${actual}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${expected_lc}" != "${actual_lc}" ]]; then
     echo "[ShellMind Guard] Checksum mismatch! Aborting." >&2
     exit 1
   fi

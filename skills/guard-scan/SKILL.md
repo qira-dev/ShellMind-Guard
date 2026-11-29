@@ -8,7 +8,7 @@ Use the `shellmind-guard` MCP tools (when connected as a plugin) **or** the stan
 
 ## Mode Selection (Plugin MCP vs Standalone CLI)
 
-- **Plugin / MCP Mode:** Call `shellmind_guard_scan` (`path`, optional `layers`, `min_confidence`, `deep`) and `shellmind_guard_explain_finding` (`finding_id`, `path`). Initialize missing configs with `shellmind_guard_init`.
+- **Plugin / MCP Mode:** Call `shellmind_guard_scan` (`path`, optional `layers`, `min_confidence`, `deep`) and `shellmind_guard_explain_finding` (`finding_id`, `path`). Note: `smg mcp` runs strictly Read-Only by default; `shellmind_guard_init` requires starting the server with `--allow-write`.
 - **Standalone CLI Mode (when MCP is unavailable or runtime/live proofs are needed):**
   - Launch interactive TUI workspace (default when run in TTY): `smg` (or `smg ui . --deep`)
   - Environment & readiness check: `smg doctor .`

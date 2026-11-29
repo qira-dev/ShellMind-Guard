@@ -59,7 +59,8 @@ pub(crate) fn write_ci_workflow(root: &Path) -> Result<PathBuf> {
     let wf_dir = root.join(".github").join("workflows");
     fs::create_dir_all(&wf_dir)?;
     let wf_path = wf_dir.join("shellmind-guard.yml");
-    let content = r#"name: ShellMind Guard Security Gate
+    let content = format!(
+        r#"name: ShellMind Guard Security Gate
 
 on:
   push:
@@ -77,8 +78,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install ShellMind Guard
         run: |
-          curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.5.5/install.sh -o install.sh
-          bash install.sh --version v1.5.5
+          curl -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v{ver}/install.sh -o install.sh
+          bash install.sh --version v{ver}
           echo "$HOME/.local/bin" >> $GITHUB_PATH
       - name: Run ShellMind Guard 6-Layer Scan (SARIF)
         run: smg scan . --format sarif --sarif shellmind-guard.sarif --ci
@@ -87,7 +88,9 @@ jobs:
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: shellmind-guard.sarif
-"#;
+"#,
+        ver = env!("CARGO_PKG_VERSION")
+    );
     fs::write(&wf_path, content)?;
     Ok(wf_path)
 }
