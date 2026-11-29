@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Apache-2.0 cross-file SAST, executable OS-sandbox proofs, and Read-Only stdio MCP in one &le;16 MiB Rust binary.</strong><br>
+  <strong>Apache-2.0 cross-file SAST, executable OS-sandbox proofs, and Read-Only stdio MCP in one self-contained Rust binary.</strong><br>
   Zero cloud, zero telemetry, zero paywall — deterministic <code>1T == 16T</code> verification across 18 languages.
 </p>
 
