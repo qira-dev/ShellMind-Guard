@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.7.5] - 2026-11-29
+
+### Tri-AI Deep Audit Hardening (Batches 1–4)
+- **Security & Guardrail P1s:** Reset untrusted `.shellmind-guard.toml` `max_file_bytes`, `max_threads`, and `deep_audit` to defaults; atomic `create_new(true)` init guard; stripped path/query tokens from `SafeHttpClient` error contexts and cross-origin 3xx `Authorization`/`Cookie`/`X-Api-Key` headers; added `resolve_and_validate_live_addrs` + 5s timeout to `smg tls --starttls`; added `!ctx.peer_is_loopback` 403 guard to MITM `CONNECT` and fail-closed RFC 9112 `httparse` framing; closed both Pickle RCE bypasses (`NONE × 4096` stack stuffing + DEFLATE `method == 8` `.pt`/`.pth` ZIP entries); hardened `/tmp` staging/frontier workspaces to `0o700` and added `--clearenv` + `.git`/`.env*` masking to Windows WSL2 `bwrap`.
+- **Core Soundness (`smg-core`, `smg-graph`, Formal/SMT):** Fixed CFG must-dominance TOP (`u32::MAX`) seeding + reachability BFS + loop back-edges; included `[custom_*]` packs in `cfg_hash` (`v35-p3-postcard`) and prevented caching timed-out empty degraded summaries; fixed CHA determinism and truncated-dispatch ambiguity downgrade; fixed McCarthy Array Read-Over-Write symbolic store invalidation, `CdclSolver::dpll` out-of-range variable soundness, `WrappedInterval::from_u64_bounds` overflow masking, and `solve_lia_constraints` `checked_neg`; fixed SemVer `post`/`sp` pre-release classification and strict-weak-ordering total comparator; moved `.npmrc` to `Language::Config`, scoped `seen_lower` dedup to macOS/Windows, tightened `@generated`, added NFC parity in watch signatures, reordered WAL `0600` chmod, and bounded `load_ast_cache_bytes`.
+- **Dynamic, Web3, PQC, AI Patcher, CLI & TUI:** Fixed RFC 10024 TLS 1.3 PQC HRR detection, local `file:` Nuclei template targets, `SOLVENCY_BREACH` actor address parity, Tree-sitter syntax gate in `verify_patch_in_isolated_copy`, `--header` comma preservation, `--ci --watch` early rejection (exit 2), Android Gradle & `go.mod` `http://` detection, UDP OOB rate limiting, baseline DB error filtering in `sqli_audit`/`dast_audit`, bounded local `--schema` and Intruder wordlist reads, `eval_linker_expr` recursion cap, FIPS 205 SLH-DSA-SHAKE OIDs + CA `SMG-X509-NO-SAN` exemption, TUI Baseline v2 compatibility, and redaction across MCP, SARIF `thread_locations`, and Compact/Table/Markdown output.
+- **Packaging & CI:** Added per-target `cargo-binstall` overrides, macOS Bash 3.2 portable checksum check in `install.sh`, dynamic `env!("CARGO_PKG_VERSION")` pin in `smg init --ci`, `RUST_MIN_STACK=16777216` and Windows 52 MiB size guardrail in `release.yml`, and refined `System Architecture` diagrams in `README.md`.
+
 ## [1.6.0] - 2026-11-29
 
 ### Structural Purification & Determinism
