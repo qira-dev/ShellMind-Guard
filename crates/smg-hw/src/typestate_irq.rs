@@ -127,7 +127,9 @@ fn alloc_assign_re() -> &'static Regex {
 fn free_call_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(?:kfree|vfree|free|pvPortFree)\s*\(\s*&?\s*([A-Za-z_][A-Za-z0-9_]*)"#)
+        // Preserve full member path (`h->decode_buf`, `h->pairs`, `removed->path`) so freeing child
+        // fields before freeing `h` never triggers a false Double-Free on `h` (GAP-114).
+        Regex::new(r#"\b(?:kfree|vfree|free|pvPortFree)\s*\(\s*&?\s*([A-Za-z_][A-Za-z0-9_>.-]*)"#)
             .expect("valid free regex")
     })
 }
@@ -1183,7 +1185,19 @@ fn analyze_single_hw_function(
                 || low.starts_with("fn ")
                 || low.starts_with("pub fn ")
                 || low.starts_with("static ");
+            let rel_low_boot = rel_path.to_ascii_lowercase();
+            let is_raw_storage_driver = (rel_low_boot.contains("flashstorage")
+                || rel_low_boot.contains("eeprom")
+                || rel_low_boot.contains("drivers/char/")
+                || rel_low_boot.contains("drivers/block/")
+                || rel_low_boot.contains("drivers/mtd/")
+                || rel_low_boot.contains("nvram")
+                || rel_low_boot.contains("ps3flash"))
+                && !rel_low_boot.contains("boot")
+                && !rel_low_boot.contains("ota")
+                && !rel_low_boot.contains("fwup");
             if !is_fn_decl
+                && !is_raw_storage_driver
                 && (low.contains("flash_write(")
                     || low.contains("jump_to_image(")
                     || low.contains("boot_jump("))
@@ -1464,11 +1478,15 @@ fn analyze_single_hw_function(
                         snapshotted_ext_ptrs.insert(lv.clone());
                     }
                 }
-                if (lv.to_ascii_lowercase().contains("priv_key")
-                    || lv.to_ascii_lowercase().contains("master_key")
-                    || lv.to_ascii_lowercase().contains("aes_key")
-                    || lv.to_ascii_lowercase().contains("hmac_key")
-                    || lv.to_ascii_lowercase().contains("secret_key"))
+                let lv_low = lv.to_ascii_lowercase();
+                if (lv_low.contains("priv_key")
+                    || lv_low.contains("master_key")
+                    || lv_low.contains("aes_key")
+                    || lv_low.contains("hmac_key")
+                    || lv_low.contains("secret_key"))
+                    && !lv_low.ends_with("keyid")
+                    && !lv_low.ends_with("key_id")
+                    && !lv_low.ends_with("_id")
                     && !trimmed.starts_with("static ")
                     && !secret_key_bufs.iter().any(|(b, _)| b == &lv)
                 {
@@ -1690,11 +1708,11 @@ fn analyze_single_hw_function(
                 let bound_tok = &cap[3];
                 let bound_val = resolve_bound_token(bound_tok, ctx, &local_caps);
                 if let Some(iv) = intervals.get_mut(v) {
-                    if (op == ">=" && bound_val == Some(0) && !is_early_reject)
+                    if ((op == ">=" || op == ">") && bound_val == Some(0) && !is_early_reject)
                         || ((op == "<" || op == "<=") && bound_val == Some(0) && is_early_reject)
                     {
-                        iv.smin = iv.smin.max(0);
-                        iv.umin = 0;
+                        iv.smin = iv.smin.max(if op == ">" && !is_early_reject { 1 } else { 0 });
+                        iv.umin = if op == ">" && !is_early_reject { 1 } else { 0 };
                         if iv.smax >= 0 {
                             iv.umax = iv.umax.min(iv.smax as u64);
                         }
@@ -1735,8 +1753,13 @@ fn analyze_single_hw_function(
             null_ptrs.remove(&v);
             typestates.insert(v, (HwTypestate::Owned, ln));
         }
-        let line_returns_immediately =
-            low.contains("return") || low.contains("goto ") || low.contains("panic!(");
+        let line_returns_immediately = low.contains("return")
+            || low.contains("goto ")
+            || low.contains("panic!(")
+            || low.starts_with("continue")
+            || low.contains(" continue;")
+            || low.starts_with("break")
+            || low.contains(" break;");
         if let Some(cap) = free_call_re().captures(trimmed) {
             let ptr = &cap[1];
             if !null_ptrs.contains(ptr) {

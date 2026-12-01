@@ -816,4 +816,26 @@ int safe_c_ops(const char *s, size_t n, size_t sz, pthread_mutex_t *m) {
         "Batch I safe C concurrency/leak/memory patterns must have zero FPs: {:#?}",
         r_c.findings
     );
+
+    // GAP-139: Android unregisterReceiver() & parameterized rawQuery(base + " WHERE id = ?", args)
+    let android_safe = r#"
+package com.example.app;
+public class SyncActivity {
+    public void cleanup(android.content.Context ctx, android.content.BroadcastReceiver r) {
+        ctx.unregisterReceiver(r);
+    }
+    public Object lookup(android.database.sqlite.SQLiteDatabase db, String base, String[] args) {
+        return db.rawQuery(base + " WHERE id = ?", args);
+    }
+}
+"#;
+    let r_mob = run_inline(&[("app/src/main/java/com/example/SyncActivity.java", android_safe)]);
+    assert!(
+        !r_mob
+            .findings
+            .iter()
+            .any(|f| matches!(f.rule_id.as_str(), "SMG-MOB-IPC" | "SMG-MOB-STORAGE")),
+        "Batch J safe Android unregisterReceiver and parameterized rawQuery must have zero FPs: {:#?}",
+        r_mob.findings
+    );
 }

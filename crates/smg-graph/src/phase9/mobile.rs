@@ -680,7 +680,10 @@ fn scan_android_code(
             ));
         }
 
-        if low.contains("registerreceiver(") && !low.contains("localbroadcastmanager") {
+        if low.contains("registerreceiver(")
+            && !low.contains("unregisterreceiver(")
+            && !low.contains("localbroadcastmanager")
+        {
             let call_win = lines[idx..lines.len().min(idx + 6)]
                 .join(" ")
                 .to_ascii_lowercase();
@@ -873,7 +876,13 @@ fn scan_android_code(
                 "Avoid placing secrets on the system clipboard, or mark `ClipDescription.EXTRA_IS_SENSITIVE = true`.",
             ));
         }
+        let is_parameterized_raw_query = low.contains(".rawquery(")
+            && trimmed.contains('?')
+            && trimmed.contains(',')
+            && !low.contains(", null)")
+            && !low.contains(",null)");
         if (low.contains(".rawquery(") || low.contains(".execsql("))
+            && !is_parameterized_raw_query
             && (trimmed.contains(" + ") || has_dollar_var_interpolation(trimmed))
         {
             out.push(make_phase9_finding(

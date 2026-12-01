@@ -905,4 +905,61 @@ void UART_IRQHandler(void) {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_wave2_batch_j_hw_typestate_and_boot_regressions() {
+        let dir = std::env::temp_dir().join(format!("smg_hw_batch_j_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // GAP-114 (member-path free), GAP-135 (kfree + continue/break), GAP-136 (if size > 0, scalar *keyid)
+        let fw_c = r#"
+#include <stdint.h>
+#include <string.h>
+
+struct Holder {
+    void *decode_buf;
+    void *pairs;
+};
+
+void cleanup_holder(struct Holder *h) {
+    free(h->decode_buf);
+    free(h->pairs);
+    free(h);
+}
+
+void process_loop(struct Holder **list, int count, int size, char *dst, const char *src) {
+    uint32_t aes_keyid = 7;
+    if (size > 0) {
+        memcpy(dst, src, size);
+    }
+    for (int i = 0; i < count; i++) {
+        struct Holder *p = list[i];
+        if (!p) {
+            kfree(p);
+            continue;
+        }
+        p->pairs = NULL;
+    }
+    (void)aes_keyid;
+}
+"#;
+        // GAP-138: raw storage/EEPROM driver `ps3flash.c` / `AP_FlashStorage.cpp` must NOT trigger SMG-HW-BOOT
+        let storage_c = r#"
+void write_sector(uint32_t addr, const uint8_t *buf, uint32_t len) {
+    flash_write(addr, buf, len);
+}
+"#;
+
+        let f1 = mk_mem_file("kernel/net_core.c", Language::C, fw_c);
+        let f2 = mk_mem_file("drivers/char/ps3flash.c", Language::C, storage_c);
+        let f3 = mk_mem_file("libraries/AP_FlashStorage/AP_FlashStorage.cpp", Language::Cpp, storage_c);
+
+        let hits = scan_hardware_repo(&dir, &[f1, f2, f3], true);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            hits.is_empty(),
+            "Batch J safe firmware typestate, bounds, keyid, and raw storage patterns must have zero FPs: {hits:#?}"
+        );
+    }
 }
