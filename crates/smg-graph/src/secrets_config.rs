@@ -538,6 +538,7 @@ pub fn is_placeholder_secret(val: &str) -> bool {
         "your-",
         "your_",
         "example",
+        "invalid",
         "placeholder",
         "changeme",
         "change_me",
@@ -1052,8 +1053,12 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         }
 
         let (pack_set, pack_specs) = secret_token_pack();
+        let low_line = line.to_ascii_lowercase();
+        let is_doc_example_line = low_line.contains("// example:")
+            || low_line.contains(r#""example":"#)
+            || low_line.contains("'example':");
         let pack_matches = pack_set.matches(line);
-        if pack_matches.matched_any() {
+        if pack_matches.matched_any() && !is_doc_example_line {
             for pat_idx in pack_matches.iter() {
                 let (spec, re) = &pack_specs[pat_idx];
                 if let Some(kw) = spec.requires_keyword
@@ -1082,14 +1087,47 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         }
 
         if line.contains("-----BEGIN ") && private_key_re().is_match(line) {
-            findings.push(make_sec_finding(
-                "SMG-SEC-KEY",
-                "CRITICAL",
-                "Committed private cryptographic key block".into(),
-                rel_path,
-                ln,
-                "Remove the private key file/block from source control, rotate the keypair, and mount keys via a secret store at runtime.",
-            ));
+            let trimmed_pem = line.trim();
+            let is_doc_or_const = trimmed_pem.starts_with('*')
+                || trimmed_pem.starts_with("///")
+                || trimmed_pem.contains(".replace(");
+            let after_hdr = line
+                .split("-----")
+                .nth(2)
+                .unwrap_or("")
+                .replace("\n", "")
+                .replace("\r", "");
+            let next_lines_b64: usize = lines
+                .get(idx + 1..(idx + 4).min(lines.len()))
+                .unwrap_or(&[])
+                .iter()
+                .filter(|l| !l.contains("-----END "))
+                .map(|l| {
+                    l.trim()
+                        .trim_start_matches("//")
+                        .trim_start_matches('#')
+                        .trim_start_matches('*')
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                        .count()
+                })
+                .sum();
+            let inline_b64 = after_hdr
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                .count();
+            let is_pure_pem_file = rel_path.ends_with(".pem") || rel_path.ends_with(".key");
+            if !is_doc_or_const && (is_pure_pem_file || inline_b64 >= 24 || next_lines_b64 >= 24) {
+                findings.push(make_sec_finding(
+                    "SMG-SEC-KEY",
+                    "CRITICAL",
+                    "Committed private cryptographic key block".into(),
+                    rel_path,
+                    ln,
+                    "Remove the private key file/block from source control, rotate the keypair, and mount keys via a secret store at runtime.",
+                ));
+            }
         }
 
         if line.contains("://") && line.contains('@') {
@@ -1234,7 +1272,12 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             cors_cred_lines.push(ln);
         }
 
+        let is_non_tls_verify = rel_path.ends_with(".move")
+            || line.contains("pragma verify")
+            || line.contains("jwt.decode(")
+            || line.contains("jwt::decode(");
         if !crate::taint::is_pattern_matcher_or_doc_line(line)
+            && !is_non_tls_verify
             && (line.contains("rejectUnauthorized")
                 || line.contains("InsecureSkipVerify")
                 || line.contains("verify")
@@ -1315,13 +1358,33 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 "Replace MD5/SHA1 with Argon2id/bcrypt/scrypt for passwords or SHA-256/HMAC-SHA256 for tokens.",
             ));
         } else if weak_prng_re().is_match(line)
+            && !line.to_ascii_lowercase().contains("getfullyear")
+            && !line.to_ascii_lowercase().contains("getmonth")
+            && !line.to_ascii_lowercase().contains("getday")
+            && !line.to_ascii_lowercase().contains("delay")
+            && !line.to_ascii_lowercase().contains("jitter")
+            && !line.to_ascii_lowercase().contains("url_idx")
+            && !line.to_ascii_lowercase().contains("seed")
             && has_context_keyword(
                 &lines,
                 idx,
-                4,
+                2,
                 &[
-                    "token", "secret", "key", "password", "salt", "nonce", "otp", "csrf",
-                    "session", "auth", "reset", "api_key", "apikey", "pin",
+                    "token",
+                    "secret",
+                    "password",
+                    "salt",
+                    "nonce",
+                    "otp",
+                    "csrf",
+                    "sessionid",
+                    "session_id",
+                    "api_key",
+                    "apikey",
+                    "remembermekey",
+                    "auth_token",
+                    "reset_token",
+                    "secret_key",
                 ],
             )
         {

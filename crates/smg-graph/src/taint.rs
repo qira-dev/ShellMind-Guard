@@ -4825,16 +4825,18 @@ fn extract_frontend_calls_and_bugs_inner(
         && let Some(body) = node.child_by_field_name("body")
     {
         let mut c = body.walk();
+        let mut has_comment = false;
         let stmts: Vec<Node> = body
             .children(&mut c)
             .filter(|ch| {
-                !matches!(
-                    ch.kind(),
-                    "{" | "}" | "comment" | "line_comment" | "block_comment"
-                )
+                if matches!(ch.kind(), "comment" | "line_comment" | "block_comment") {
+                    has_comment = true;
+                    return false;
+                }
+                !matches!(ch.kind(), "{" | "}")
             })
             .collect();
-        if stmts.is_empty() {
+        if stmts.is_empty() && !has_comment {
             bugs_out.push(LocalStaticFinding {
                 rule_id: "SMG-FE-ERR".into(),
                 severity: "MEDIUM".into(),

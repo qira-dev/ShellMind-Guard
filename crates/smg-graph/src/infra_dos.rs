@@ -1083,7 +1083,7 @@ fn scan_crypto_math_patterns(rel_path: &str, content: &str, out: &mut Vec<LocalS
         {
             continue;
         }
-        if ecb_or_static_iv_re().is_match(line) {
+        if !trimmed.starts_with('<') && ecb_or_static_iv_re().is_match(line) {
             out.push(mk_finding(
                 "SMG-CRYPTO-001",
                 "HIGH",
@@ -1104,6 +1104,12 @@ fn scan_crypto_math_patterns(rel_path: &str, content: &str, out: &mut Vec<LocalS
             && !line.contains(".len(")
             && !line.contains("len(")
             && !is_benign_timing_cmp(&cap[1], &cap[2])
+            && !(cap[1].to_ascii_lowercase().ends_with("digest")
+                && (line.to_ascii_lowercase().contains("err")
+                    || cap[2]
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')))
         {
             let local_win = lines[idx.saturating_sub(4)..(idx + 3).min(lines.len())]
                 .join("\n")

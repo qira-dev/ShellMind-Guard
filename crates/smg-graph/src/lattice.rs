@@ -2578,6 +2578,10 @@ fn insert_static_finding(
     let entry_route = format!("{}:{}", sf.rel_path, sf.line);
     let dedup_rule_key = if sf.rule_id.starts_with("SMG-DEP-") {
         format!("{}#{}", sf.rule_id, cand_title)
+    } else if sf.rule_id == "SMG-CFG-CRYPTO" || sf.rule_id == "SMG-CRYPTO-001" {
+        "SMG-CRYPTO-DEDUP".to_string()
+    } else if sf.rule_id == "SMG-K8S-001" || sf.rule_id == "SMG-CFG-DOCKER" {
+        "SMG-CONTAINER-DEDUP".to_string()
     } else {
         sf.rule_id.clone()
     };

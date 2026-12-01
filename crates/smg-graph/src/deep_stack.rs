@@ -851,6 +851,9 @@ fn check_file_xxe(
     if lang == Language::Python
         && !full_low.contains("defusedxml")
         && !full_low.contains("resolve_entities=false")
+        && !full_low.contains("resolve_entities = false")
+        && !full_low.contains("no_network=true")
+        && !full_low.contains("load_dtd=false")
         && (full_low.contains("elementtree.fromstring(")
             || full_low.contains("et.fromstring(")
             || full_low.contains("lxml.etree.fromstring(")
@@ -883,7 +886,9 @@ fn check_file_xxe(
 
     if lang == Language::CSharp
         && (full_low.contains("dtdprocessing.parse")
-            || (full_low.contains("new xmldocument(") && !full_low.contains("xmlresolver = null")))
+            || (full_low.contains("new xmldocument(")
+                && (full_low.contains(".load(") || full_low.contains(".loadxml("))
+                && !full_low.contains("xmlresolver = null")))
         && !full_low.contains("dtdprocessing.prohibit")
     {
         for (i, line) in lines.iter().enumerate() {
@@ -1288,7 +1293,11 @@ fn is_unsafe_deser_line(
         Language::Java => {
             ((low.contains("objectinputstream") || low.contains(".readobject("))
                 && low.contains(".readobject(")
-                && !(block_low.contains("objectinputfilter") || block_low.contains("resolveclass")))
+                && !(block_low.contains("objectinputfilter")
+                    || block_low.contains("resolveclass")
+                    || block_low.contains("addallowedclass")
+                    || block_low.contains("addallowedpattern")
+                    || block_low.contains("setfilter(")))
                 || (low.contains("new yaml(")
                     && low.contains(".load(")
                     && !block_low.contains("safeconstructor"))

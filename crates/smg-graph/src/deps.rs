@@ -2562,12 +2562,21 @@ fn audit_generic_ecosystem_manifest(
 
     for (idx, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
-        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("<!--")
+            || trimmed.starts_with('~')
+            || trimmed.starts_with('*')
+        {
             continue;
         }
+        let low_t = trimmed.to_ascii_lowercase();
         if is_insecure_http_url(trimmed)
             && !trimmed.contains("xmlns")
             && !trimmed.contains("w3.org")
+            && !low_t.contains("apache.org/licenses")
+            && !low_t.contains("maven.apache.org")
+            && !(fname == "pom.xml" && low_t.starts_with("<url>") && !low_t.contains("repo"))
         {
             out.push(make_dep_finding(
                 "HIGH",
