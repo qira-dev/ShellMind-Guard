@@ -206,6 +206,15 @@ fn has_preceding_bounds_check(preceding_code: &str, len_expr: &str) -> bool {
             }
 
             if has_word_v {
+                // Direct bounded assignment like `size = cond ? sizeof(buf) : 1;`
+                if let Some((lhs, rhs)) = trimmed.split_once('=')
+                    && !trimmed.contains("==")
+                    && lhs.split_whitespace().last() == Some(v.as_str())
+                    && rhs.contains("sizeof(")
+                {
+                    verified = true;
+                    break;
+                }
                 let is_if_or_assert = trimmed.contains("if ")
                     || trimmed.contains("if(")
                     || trimmed.contains("assert");
@@ -603,9 +612,15 @@ fn scan_c_cpp_function(
                     .map(|m| m.as_str().trim())
                     .unwrap_or("");
                 let cleaned_expr = strip_sizeof_clauses(expr);
-                let has_arith = cleaned_expr.contains('*')
-                    || cleaned_expr.contains('+')
-                    || cleaned_expr.contains("<<");
+                let expr_nospace: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+                let is_idiomatic_strlen_plus_one = expr_nospace.starts_with("strlen(")
+                    && expr_nospace.ends_with(")+1")
+                    && !expr_nospace.contains('*')
+                    && !expr_nospace.contains("<<");
+                let has_arith = !is_idiomatic_strlen_plus_one
+                    && (cleaned_expr.contains('*')
+                        || cleaned_expr.contains('+')
+                        || cleaned_expr.contains("<<"));
                 let non_const = ident_tok_re().captures_iter(&cleaned_expr).any(|c| {
                     let tok = &c[1];
                     tok != "sizeof"
@@ -812,7 +827,15 @@ fn walk_rust_unsafe_block_lines(
                 && !enclosing_fn_code.contains(".write(")
                 && !enclosing_fn_code.contains("as_mut_ptr"));
         // Also track named `let [mut] x = MaybeUninit...::uninit(); ... x.assume_init()` without `.write(`/`.as_mut_ptr()`
+        // Skip `ReadBuf::assume_init(n)` (takes a count argument) and `assume_init()` preceded by an explicit `// SAFETY:` invariant comment.
+        let is_zero_arg_assume_init = trimmed.contains(".assume_init()");
+        let fn_rel_idx = ln.saturating_sub(fn_start_ln).min(fn_lines.len());
+        let has_safety_comment = fn_lines[fn_rel_idx.saturating_sub(3)..fn_rel_idx]
+            .iter()
+            .any(|l| l.contains("// SAFETY:") || l.contains("// safety:"));
         if !is_uninit_ub
+            && is_zero_arg_assume_init
+            && !has_safety_comment
             && let Some(recv) = trimmed.split(".assume_init(").next().map(|s| {
                 s.rsplit([' ', '=', '(', '{', ';'])
                     .next()

@@ -1201,8 +1201,15 @@ pub(crate) fn build_analyzed_symbol(
                 continue;
             }
             // For shell-free `execve(path, argv, envp)` / `CreateProcess*(app, cmd, ...)`,
-            // suppress when arg0 is a constant string literal (not NULL/nullptr/0 and not dynamic).
-            if bit == TAINT_CMD && is_safe_const_exec_call(&stmt_low) {
+            // suppress when arg0 is a constant string literal or when the statement is a logging call.
+            if bit == TAINT_CMD
+                && (is_safe_const_exec_call(&stmt_low)
+                    || stmt_low.starts_with("ngx_log_error(")
+                    || stmt_low.starts_with("log_error(")
+                    || stmt_low.starts_with("fprintf(")
+                    || stmt_low.starts_with("printf(")
+                    || stmt_low.starts_with("syslog("))
+            {
                 continue;
             }
             let uses_dyn_sql_var = dynamic_sql_vars
