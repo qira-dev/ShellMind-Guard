@@ -550,6 +550,13 @@ fn analyze_k8s_doc(
                 || low == "runasuser: 0"
                 || low == "type: unconfined"
             {
+                let helm_conditional = lines[idx.saturating_sub(2)..idx].iter().any(|l| {
+                    let lt = l.trim();
+                    lt.starts_with("{{- if ") || lt.starts_with("{{ if ")
+                });
+                if helm_conditional {
+                    continue;
+                }
                 out.push(mk_finding(
                     "SMG-K8S-001",
                     "HIGH",

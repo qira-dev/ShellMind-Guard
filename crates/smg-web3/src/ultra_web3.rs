@@ -223,6 +223,7 @@ pub fn analyze_solidity_ultra_depth(
         && !stripped.contains("_disableInitializers()")
         && !stripped.contains("VersionedInitializable")
         && !stripped.contains("lastInitializedRevision")
+        && !stripped.contains("require(_implementation() == address(0))")
         && stripped.contains("function initialize")
     {
         let init_line = lines
@@ -354,14 +355,21 @@ pub fn analyze_solidity_ultra_depth(
 
     // 5. Chainlink `latestRoundData()` missing staleness / non-positive / round completeness checks
     for (idx, line) in lines.iter().enumerate() {
-        if line.contains("latestRoundData(") {
+        let trimmed_line = line.trim();
+        if line.contains("latestRoundData(")
+            && !trimmed_line.starts_with("function ")
+            && !line.to_ascii_lowercase().contains("sequencer")
+        {
             let end = (idx + 15).min(lines.len());
             let window = lines[idx..end].join("\n");
-            let checks_stale = window.contains("updatedAt")
+            let checks_stale = (window.contains("updatedAt")
+                || window.contains("lastUpdateTimestamp"))
                 && (window.contains("block.timestamp")
                     || window.contains("MAX_DELAY")
-                    || window.contains("heartbeat"));
-            let checks_pos = window.contains("> 0") || window.contains("<= 0");
+                    || window.contains("heartbeat")
+                    || window.contains("gracePeriod"));
+            let checks_pos =
+                window.contains("> 0") || window.contains("<= 0") || window.contains("answer == 0");
             if !checks_stale || !checks_pos {
                 findings.push(mk_web3_finding(
                     "SMG-WEB3-ORACLE-STALE",
@@ -485,7 +493,11 @@ pub fn analyze_solana_pda_depth_with_ctx(
         }
 
         // 1. Anchor `init_if_needed` re-initialization attack vector
-        if trimmed.contains("init_if_needed") {
+        if trimmed.contains("init_if_needed")
+            && !trimmed.starts_with("fn ")
+            && !trimmed.starts_with("pub fn ")
+            && !trimmed.starts_with("async fn ")
+        {
             let win_end = (idx + 12).min(lines.len());
             let window = lines[idx..win_end].join("\n");
             let has_guard = window.contains("is_initialized") || window.contains("constraint =");
@@ -618,7 +630,10 @@ pub fn analyze_move_ultra_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
                 .next()
                 .unwrap_or("");
             let name_low = struct_name.to_ascii_lowercase();
-            let is_event = name_low.contains("event");
+            let prev_has_event_attr = lines[idx.saturating_sub(2)..idx]
+                .iter()
+                .any(|l| l.trim().contains("#[event]"));
+            let is_event = name_low.contains("event") || prev_has_event_attr;
             let is_sensitive_resource = !is_event
                 && (name_low.contains("coin")
                     || name_low.contains("vault")
@@ -669,13 +684,14 @@ pub fn analyze_move_ultra_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
 
         // 3. `public entry fun` mutating vault/treasury without `&signer` or Cap parameter
         if trimmed.starts_with("public entry fun ") {
+            let sig_window = lines[idx..(idx + 10).min(lines.len())].join(" ");
             let low = trimmed.to_ascii_lowercase();
             let mutates_treasury = low.contains("withdraw")
                 || low.contains("mint")
                 || low.contains("burn")
                 || low.contains("set_fee")
                 || low.contains("upgrade");
-            let params_str = trimmed
+            let params_str = sig_window
                 .split_once('(')
                 .and_then(|(_, r)| r.split_once(')'))
                 .map(|(p, _)| p)

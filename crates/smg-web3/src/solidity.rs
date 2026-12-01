@@ -166,7 +166,12 @@ fn classify_external_call(call_node: Node, src: &[u8]) -> Option<(bool, String)>
     if raw_fn.contains("delegatecall") {
         return Some((true, "delegatecall".into()));
     }
-    if full.contains(".call{") || raw_fn.ends_with(".call") || full.contains(".call(") {
+    if full.contains(".call{")
+        || raw_fn.ends_with(".call")
+        || full.contains(".call(")
+        || full.contains(".call.value(")
+        || full.contains(".call.gas(")
+    {
         return Some((true, "low_level_call".into()));
     }
     // 2300-gas Solidity `.transfer()` / `.send()` cannot reenter; only flag callback-capable token/ETH helpers
@@ -1466,7 +1471,8 @@ fn check_initializer_and_admin_access(
             || f.body_text.contains("initialized")
             || f.body_text.contains("_initializing")
             || f.body_text.contains("_disableInitializers")
-            || (f.body_text.contains("require(") && f.body_text.contains("== 0"));
+            || (f.body_text.contains("require(")
+                && (f.body_text.contains("== 0") || f.body_text.contains("== address(0)")));
         if !guarded {
             let mut conf = Confidence::Confirmed;
             let mut note = String::new();
@@ -1659,7 +1665,8 @@ fn check_initializer_and_admin_access(
             remediation: "Make `multicall` non-payable or disallow subcalls that inspect `msg.value` inside batch delegatecall loops.".into(),
         });
     }
-    if body_low.contains(".transferfrom(") && !has_auth {
+    if body_low.contains(".transferfrom(") && !has_auth && !body_low.contains("super.transferfrom(")
+    {
         for call_part in f.body_text.split(".transferFrom(").skip(1) {
             let first_arg = call_part.split(',').next().unwrap_or("").trim();
             if !first_arg.is_empty()

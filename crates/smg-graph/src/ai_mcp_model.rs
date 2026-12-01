@@ -425,7 +425,15 @@ pub fn analyze_mcp_tool_poisoning(rel_path: &str, source: &str) -> Vec<LocalStat
             false
         };
 
-        if has_unicode_tag || has_trojan_bidi || has_mcp_zw_stego {
+        let is_defensive_bidi_strip = has_trojan_bidi
+            && !has_unicode_tag
+            && !has_mcp_zw_stego
+            && (line.to_ascii_lowercase().contains("bidi")
+                || lines[idx.saturating_sub(2)..(idx + 3).min(lines.len())]
+                    .iter()
+                    .any(|l| l.to_ascii_lowercase().contains("stripbidi")));
+
+        if (has_unicode_tag || has_trojan_bidi || has_mcp_zw_stego) && !is_defensive_bidi_strip {
             findings.push(mk_ai_finding(
                 "SMG-MCP-UNICODE-STEGO",
                 "CRITICAL",
