@@ -319,6 +319,53 @@ fn find_symbol_index_for_span(symbols: &[SymbolInfo], start: usize, end: usize) 
         .map(|(idx, _)| idx)
 }
 
+/// Strips double-quoted, backtick-quoted string literals and trailing `//` line comments
+/// so lock/return patterns inside string literals (e.g. Go ruleguard rules) never trigger FPs.
+fn strip_strings_and_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_dq && !in_bt && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if in_dq {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_dq = false;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if c == '`' {
+                in_bt = false;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_dq = true;
+            out.push(' ');
+        } else if c == '`' {
+            in_bt = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Runs intra-procedural concurrency/deadlock (`SMG-ENG-DEADLOCK`) and resource-leak (`SMG-ENG-LEAK`)
 /// AST checks, and populates lock-ordering metadata on `SymbolInfo` for global deadlock solving.
 pub fn analyze_concurrency_and_leaks(
@@ -330,10 +377,14 @@ pub fn analyze_concurrency_and_leaks(
     static_findings: &mut Vec<LocalStaticFinding>,
 ) {
     let full_src = std::str::from_utf8(src).unwrap_or("");
-    let file_uses_async_mutex = full_src.contains("tokio::sync::")
-        && (full_src.contains("Mutex") || full_src.contains("RwLock"))
+    let file_uses_async_mutex = (full_src.contains("tokio::sync::")
+        && (full_src.contains("Mutex") || full_src.contains("RwLock")))
         || full_src.contains("futures::lock::")
-        || full_src.contains("async_std::sync::");
+        || full_src.contains("async_std::sync::")
+        || (lang == Language::Python
+            && (full_src.contains("asyncio.Lock")
+                || full_src.contains("anyio.Lock")
+                || full_src.contains("async with ")));
     let file_uses_sync_mutex = (full_src.contains("std::sync::")
         || full_src.contains("parking_lot::"))
         && (full_src.contains("Mutex") || full_src.contains("RwLock"));
@@ -375,13 +426,24 @@ fn analyze_function_locks(
         || f.code.contains("Unlock(")
         || f.code.contains("pthread_mutex_unlock(");
     let mut depth = 0usize;
+    let mut closure_depth: Option<usize> = None;
     let mut guards: Vec<ActiveLock> = Vec::new();
     let mut go_deferred_unlocks: HashSet<String> = HashSet::new();
     let mut branch_unlocked_for_return: HashSet<(String, usize)> = HashSet::new();
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let ln = f.line_start + idx;
-        let trimmed = raw_line.trim();
+        let raw_trimmed = raw_line.trim();
+        if raw_trimmed.is_empty()
+            || raw_trimmed.starts_with("//")
+            || raw_trimmed.starts_with("/*")
+            || raw_trimmed.starts_with('*')
+            || (lang == Language::Python && raw_trimmed.starts_with('#'))
+        {
+            continue;
+        }
+        let cleaned = strip_strings_and_comments(raw_trimmed);
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -398,6 +460,30 @@ fn analyze_function_locks(
         // Pre-apply opens if block opens on this statement (e.g. `if cond { return; }` or `{ let g = ...;`)
         let stmt_depth = depth + opens.saturating_sub(closes);
         let depth_after = (depth + opens).saturating_sub(closes);
+
+        // Track nested Go/Rust closure boundaries (`func(...) {`, `move || {`, `async move {`)
+        // so inner returns, inner locks, and inner `.await` inside closures do not alias the outer function.
+        if closure_depth.is_none() && idx > 0 && opens > closes {
+            let is_go_closure = lang == Language::Go
+                && (trimmed.contains("= func(")
+                    || trimmed.contains("return ") && trimmed.contains("func(")
+                    || trimmed.contains(", func(")
+                    || trimmed.contains("(func("));
+            let is_rust_closure = lang == Language::Rust
+                && (trimmed.contains("move ||")
+                    || trimmed.contains("|| {")
+                    || trimmed.contains("async move {"));
+            if is_go_closure || is_rust_closure {
+                closure_depth = Some(depth);
+            }
+        }
+        if let Some(cd) = closure_depth {
+            depth = depth_after;
+            if depth <= cd {
+                closure_depth = None;
+            }
+            continue;
+        }
 
         // Skip explicit non-blocking lock attempts (`try_lock`) or atomic C++ multi-lock (`scoped_lock`/`std::lock`)
         let is_safe_multilock = (trimmed.contains("scoped_lock") || trimmed.contains("std::lock("))
@@ -625,6 +711,14 @@ fn analyze_function_locks(
                 }
             }
             for cap in method_lock_re().captures_iter(trimmed) {
+                // Skip async-aware lock acquisitions (Rust `tokio::sync::Mutex::lock().await`,
+                // Python `async with lock:` / `await lock.acquire()`) — these are designed to be held across await.
+                if (lang == Language::Rust && trimmed.contains(".await"))
+                    || (lang == Language::Python
+                        && (trimmed.starts_with("async with ") || trimmed.contains("await ")))
+                {
+                    continue;
+                }
                 let guard_var = cap.get(1).map(|m| m.as_str().to_string());
                 // Skip Rust `let _ = mutex.lock()` (temporary guard dropped immediately at `;`)
                 if lang == Language::Rust && guard_var.as_deref() == Some("_") {
@@ -1109,6 +1203,26 @@ fn analyze_function_leaks(
         if var == "_" || var.len() > 40 {
             continue;
         }
+        // Skip Java `try-with-resources` (`try (OutputStream os = ...)`) which auto-closes
+        if lang == Language::Java {
+            let prev_window = lines[idx.saturating_sub(3)..=idx].join(" ");
+            if prev_window.contains("try (") || prev_window.contains("try(") {
+                continue;
+            }
+        }
+        // Skip C/C++ struct-field ownership (`traces->fd = open(...)`) or global/static ALL_CAPS handles
+        if matches!(lang, Language::C | Language::Cpp) {
+            let lhs = trimmed.split('=').next().unwrap_or("");
+            if lhs.contains("->")
+                || lhs.contains('.')
+                || (var.len() >= 4
+                    && var
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            {
+                continue;
+            }
+        }
         let acq_line = f.line_start + idx;
 
         // Check tail of function after acquisition
@@ -1135,7 +1249,9 @@ fn analyze_function_leaks(
         // Language-specific RAII / guaranteed cleanup guards -> SAFE
         if lang == Language::Go
             && (rest_low.contains(&format!("defer {}.close(", var_low))
-                || rest_low.contains(&format!("defer {}.body.close(", var_low)))
+                || rest_low.contains(&format!("defer {}.body.close(", var_low))
+                || (rest_low.contains("defer func(")
+                    && rest_low.contains(&format!("{}.close(", var_low))))
         {
             continue;
         }
@@ -1165,7 +1281,7 @@ fn analyze_function_leaks(
         }
 
         let close_idx = rest_lines.iter().position(|l| {
-            let ll = l.to_ascii_lowercase();
+            let ll = l.to_ascii_lowercase().replace(" (", "(");
             (ll.contains(&format!("fclose({})", var_low))
                 || ll.contains(&format!("close({})", var_low))
                 || ll.contains(&format!("closesocket({})", var_low))
@@ -1181,7 +1297,14 @@ fn analyze_function_leaks(
 
         // If closed at tail/happy path, check whether any early return/throw runs BEFORE close_idx!
         if let Some(cidx) = close_idx {
-            let mut in_open_err_check = false;
+            let mut in_open_err_check = (trimmed.starts_with("while ")
+                || trimmed.starts_with("while(")
+                || trimmed.starts_with("if ")
+                || trimmed.starts_with("if("))
+                && (trimmed.contains("== -1")
+                    || trimmed.contains("< 0")
+                    || trimmed.contains("== NULL")
+                    || trimmed.contains("== nullptr"));
             for (r_off, rl) in rest_lines[..cidx].iter().enumerate() {
                 let rt = rl.trim();
                 if r_off <= 3 && is_handle_null_err_guard(rt, var) {
