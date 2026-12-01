@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.8.3] - 2026-12-01
+
+### 145-Repository Real-World Corpus Fine-Tuning (Batches A–E)
+- **Hang Elimination & Scanner Hygiene (Batch A):** Resolved pathological scan timeout on `vllm/entrypoints/serve/instrumentator/static/swagger-ui-bundle.js` via `-min.js`/`-bundle.js` + content-based minified JS detection; filtered `testvectors/`, `patches/` (including unified diffs named `.c`), `benches/`, `__smoke__/`, `docs_src/`, and `testassets/`; eliminated Go/Rust closure-boundary (`func()`, `move ||`, `async move`) and Rust/Python async-mutex (`tokio::sync::Mutex::lock().await`, `asyncio.Lock`) deadlock false positives, plus Java `try-with-resources`, C struct/global ownership, `free (ptr)`, and `fd == -1` leak false positives.
+- **Config, Secrets, Crypto, Frontend & Dedup Precision (Batch B):** Hardened `SMG-CFG-TLS` against Move `pragma verify = false`, `jwt.decode(..., verify=False)`, Java `import NoopHostnameVerifier`, and C# exception strings; required real base64 key payload bytes (`>= 24`) for `SMG-SEC-KEY` and excluded OpenAPI/Swagger `"example"` placeholder tokens; hardened Python/C# XXE, `Math.random` PRNG context, Next.js `error.digest === CONSTANT`, PHP HTML prose cipher mentions, commented `catch` blocks, `pom.xml` license URLs, Java `ObjectInputFilter`, and cross-rule deduplication (`SMG-CFG-CRYPTO`/`SMG-CRYPTO-001`, `SMG-K8S-001`/`SMG-CFG-DOCKER`).
+- **Web SAST, API & Mobile Precision/Recall (Batch C):** Eliminated plain Python `dict.update(...)` mass-assignment FPs; added Python Graphene / Flask-GraphQL / Strawberry support to `SMG-API-001`; hardened OAuth PKCE (`unsupported_response_type`), Go `template.HTMLEscapeString`, PCRE possessive (`++`, `*+`) and delimiter-bounded ReDoS, PHP `file_get_contents('php://input')`, Ruby `.to_i` path sanitization, C# `HtmlEncode` + static-literal `GetAsync`, and iOS `UIWebView` / `kSecAttrAccessibleAlwaysThisDeviceOnly`.
+- **Web3 (Solidity + Solana + Move) & K8s/Bidi Hardening (Batch D):** Added Solidity 0.4.x `.call.value()` / `.call.gas()` CEI reentrancy support; hardened ERC-20 `super.transferFrom`, proxy `require(_implementation() == address(0))`, Chainlink interface & L2 sequencer feeds, Move multi-line `&signer` + `#[event]` structs, Anchor `#[test]` names, Helm conditional `{{- if }}` templates, and defensive Bidi-stripping regexes.
+- **C/C++/Rust Memory Precision (Batch E):** Eliminated `SMG-ENG-INT` FPs on idiomatic `malloc(strlen(s) + 1)`, recognized `sizeof(buf)` ternary bounds before `recv()`, suppressed `CreateProcess(` inside C log format strings, and refined Rust `ReadBuf::assume_init(n)` and `// SAFETY:` `assume_init()` checks.
+
 ## [1.7.5] - 2026-11-29
 
 ### Tri-AI Deep Audit Hardening (Batches 1–4)
