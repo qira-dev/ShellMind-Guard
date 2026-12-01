@@ -800,7 +800,9 @@ fn is_insecure_http_url(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
     if let Some(pos) = low.find("http://") {
         let rest = &low[pos + 7..];
-        return !(rest.starts_with("localhost") || rest.starts_with("127.0.0.1"));
+        return !(rest.starts_with("localhost")
+            || rest.starts_with("127.0.0.1")
+            || rest.starts_with("0.0.0.0"));
     }
     false
 }
@@ -838,6 +840,10 @@ fn find_line_for_needle(lines: &[&str], needle: &str) -> usize {
             .last()
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
     for (i, line) in lines.iter().enumerate() {
+        // Skip commented-out manifest lines (e.g. `# serde_yaml = "0.9.21"` in Cargo.toml — GAP-106).
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         let mut off = 0usize;
         while let Some(rel) = line[off..].find(needle) {
             let pos = off + rel;
@@ -1295,6 +1301,14 @@ fn audit_cargo_toml(
                     adv_entries.push((pkg.clone(), ver.clone(), ln));
                 }
                 toml::Value::Table(dep_tbl) => {
+                    // Skip `{ workspace = true }` call-sites; version is audited in workspace root Cargo.toml (GAP-118).
+                    if dep_tbl
+                        .get("workspace")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     if let Some(ver) = dep_tbl.get("version").and_then(|v| v.as_str()) {
                         if is_floating_version(ver) {
                             out.push(make_dep_finding(
@@ -1578,8 +1592,19 @@ fn audit_requirements_txt(
         }
         // Strip environment markers `; python_version < ...`
         let spec = code.split(';').next().unwrap_or(code).trim();
+        // Skip local monorepo path dependencies (`pkg @ ./subpkg`, `pkg @ file:///...` — GAP-122).
+        if let Some((_, rhs)) = spec.split_once(" @ ") {
+            let rt = rhs.trim();
+            if rt.starts_with("./")
+                || rt.starts_with("../")
+                || rt.starts_with("file://")
+                || rt.starts_with('/')
+            {
+                continue;
+            }
+        }
         let pkg_only = spec
-            .split(['=', '>', '<', '~', '!', '['])
+            .split(['=', '>', '<', '~', '!', '[', '@'])
             .next()
             .unwrap_or(spec)
             .trim();
@@ -1591,6 +1616,8 @@ fn audit_requirements_txt(
             .or_else(|| spec.split_once("~="))
             .or_else(|| spec.split_once("<="))
             .or_else(|| spec.split_once(">="))
+            .or_else(|| spec.split_once('<'))
+            .or_else(|| spec.split_once('>'))
         {
             let ver = ver_part.trim();
             if is_floating_version(ver) {
@@ -2571,7 +2598,17 @@ fn audit_generic_ecosystem_manifest(
             continue;
         }
         let low_t = trimmed.to_ascii_lowercase();
+        let is_composer_non_dep_url = fname == "composer.json"
+            && (low_t.contains("\"homepage\"")
+                || low_t.contains("\"support\"")
+                || low_t.contains("\"docs\"")
+                || low_t.contains("\"issues\"")
+                || low_t.contains("\"forum\"")
+                || low_t.contains("\"source\"")
+                || low_t.contains("php -s ")
+                || low_t.contains("artisan serve"));
         if is_insecure_http_url(trimmed)
+            && !is_composer_non_dep_url
             && !trimmed.contains("xmlns")
             && !trimmed.contains("w3.org")
             && !low_t.contains("apache.org/licenses")

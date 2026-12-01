@@ -258,6 +258,13 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
             if spec.symbol == "k8s_cap_add" && !in_capabilities_add {
                 continue;
             }
+            // React `.tsx`/`.jsx` UI modal prop `requireConfirmation = false` is not an MCP agent config (GAP-82).
+            if spec.symbol == "mcp_auto_approve"
+                && (rel_low.ends_with(".tsx") || rel_low.ends_with(".jsx"))
+                && line_low.contains("requireconfirmation")
+            {
+                continue;
+            }
             // Django `mark_safe(f'...')` where variables were explicitly escaped on preceding lines
             if spec.symbol == "django_mark_safe" {
                 let window_start = idx.saturating_sub(6);

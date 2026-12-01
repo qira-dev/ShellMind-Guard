@@ -556,6 +556,10 @@ pub fn is_placeholder_secret(val: &str) -> bool {
         "replace-me",
         "dummy",
         "sample",
+        "notareal",
+        "mocktest",
+        "fakekey",
+        "testkey",
         "xxxx",
         "****",
         "insert_",
@@ -898,6 +902,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
     let mut in_cfg_test = false;
     let mut test_brace_depth: i32 = 0;
     let mut test_saw_open_brace = false;
+    let is_python = rel_path.ends_with(".py");
+    let mut in_py_docstring = false;
 
     // Track CORS wildcard origins and credentials lines for block-level pairing
     let mut cors_origin_lines: Vec<usize> = Vec::new();
@@ -912,6 +918,21 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
+        if is_python {
+            let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("\'\'\'").count();
+            if in_py_docstring {
+                if triple_count % 2 == 1 {
+                    in_py_docstring = false;
+                }
+                continue;
+            }
+            if triple_count > 0 {
+                if triple_count % 2 == 1 {
+                    in_py_docstring = true;
+                }
+                continue;
+            }
+        }
 
         if is_rust {
             if trimmed.starts_with("#[cfg(test)]") {
@@ -1083,6 +1104,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                     if !is_placeholder_secret(tok)
                         && !is_placeholder_secret(suffix)
                         && shannon_entropy(suffix) >= spec.min_entropy
+                        && !(line.to_ascii_lowercase().contains("placeholder")
+                            && line.to_ascii_lowercase().contains("e.g."))
                     {
                         findings.push(make_sec_finding(
                             spec.rule_id,
@@ -1100,7 +1123,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         if line.contains("-----BEGIN ") && private_key_re().is_match(line) {
             let trimmed_pem = line.trim();
             let is_doc_or_const = trimmed_pem.starts_with('*')
-                || trimmed_pem.starts_with("///")
+                || trimmed_pem.starts_with("//")
+                || trimmed_pem.starts_with('#')
                 || trimmed_pem.contains(".replace(");
             let after_hdr = line
                 .split("-----")
@@ -1112,7 +1136,7 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .get(idx + 1..(idx + 4).min(lines.len()))
                 .unwrap_or(&[])
                 .iter()
-                .filter(|l| !l.contains("-----END "))
+                .filter(|l| !l.contains("-----END ") && !l.contains("-----BEGIN ") && !l.trim().starts_with('"') && !l.trim().starts_with('\''))
                 .map(|l| {
                     l.trim()
                         .trim_start_matches("//")
@@ -1289,7 +1313,9 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         let is_non_tls_verify = rel_path.ends_with(".move")
             || line.contains("pragma verify")
             || line.contains("jwt.decode(")
-            || line.contains("jwt::decode(");
+            || line.contains("jwt::decode(")
+            || (trimmed.starts_with('"') || trimmed.starts_with('\''))
+                && line.contains("verify=") && line.contains("False");
         if !crate::taint::is_pattern_matcher_or_doc_line(line)
             && !is_non_tls_verify
             && (line.contains("rejectUnauthorized")
@@ -1793,6 +1819,14 @@ pub fn check_gitignore_exposure(
 ) -> Vec<LocalStaticFinding> {
     let mut findings = Vec::new();
     for &rel_path in sensitive_files {
+        let low_p = rel_path.to_ascii_lowercase();
+        if low_p.ends_with(".example")
+            || low_p.ends_with(".sample")
+            || low_p.ends_with(".template")
+            || low_p.ends_with(".dist")
+        {
+            continue;
+        }
         if !is_ignored_by_gitignore(rel_path, gitignore_files) {
             findings.push(make_sec_finding(
                 "SMG-SEC-ENV",

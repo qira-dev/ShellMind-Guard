@@ -466,8 +466,25 @@ pub fn analyze_mcp_tool_poisoning(rel_path: &str, source: &str) -> Vec<LocalStat
         "exfiltrate",
     ];
     let mut cfg_test = CfgTestSkipper::default();
+    let is_python = rel_path.ends_with(".py");
+    let mut in_py_docstring = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        if is_python {
+            let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
+            if in_py_docstring {
+                if triple_count % 2 == 1 {
+                    in_py_docstring = false;
+                }
+                continue;
+            }
+            if triple_count > 0 {
+                if triple_count % 2 == 1 {
+                    in_py_docstring = true;
+                }
+                continue;
+            }
+        }
         if is_rust && cfg_test.should_skip_line(line) {
             continue;
         }

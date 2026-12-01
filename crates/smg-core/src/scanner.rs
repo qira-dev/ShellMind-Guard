@@ -400,7 +400,12 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
                 | "__smoke__"
                 | "docs_src"
                 | "testassets"
-        )
+                | "_fixture"
+                | "_fixtures"
+                | "regress"
+                | "selftests"
+        ) || seg.contains("-selftests-")
+            || seg.ends_with("-selftests")
     });
     has_test_dir
         || ((fname.ends_with(".pem") || fname.ends_with(".key") || fname.ends_with(".crt"))
@@ -412,9 +417,10 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
                 || fname.starts_with("fake")))
         || matches!(
             fname,
-            "test.rs" | "tests.rs" | "test.py" | "tests.py" | "test.js" | "test.ts"
+            "test.rs" | "tests.rs" | "test.py" | "tests.py" | "test.js" | "test.ts" | "pytest.ini"
         )
         || fname.ends_with("_test.go")
+        || (fname.contains("_test_") && fname.ends_with(".go"))
         || fname.ends_with("_test.rs")
         || fname.ends_with("_test.py")
         || (fname.starts_with("test_") && fname.ends_with(".py"))

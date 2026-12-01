@@ -1054,9 +1054,31 @@ fn is_benign_timing_cmp(lhs: &str, rhs: &str) -> bool {
     if BENIGN_LHS_SUFFIXES.iter().any(|suf| lhs_low.ends_with(suf)) {
         return true;
     }
+    // Non-cryptographic Ethernet MAC addresses, cache/memo keys, and public OCI container digests (GAP-74, GAP-94, GAP-117).
+    if lhs_low.contains("src_mac")
+        || lhs_low.contains("dst_mac")
+        || lhs_low.contains("eth_mac")
+        || lhs_low.contains("hw_mac")
+        || lhs_low.contains("mac_addr")
+        || lhs_low.contains("memo")
+        || lhs_low.contains("cache")
+        || lhs_low.contains("desc.digest")
+        || lhs_low.contains("layer.digest")
+        || lhs_low.contains("manifest.digest")
+        || lhs_low.contains("blob.digest")
+        || lhs_low.contains("image.digest")
+        || lhs_low.contains("config.digest")
+        || lhs_low.contains("index.digest")
+        || lhs_low.contains("artifact.digest")
+    {
+        return true;
+    }
 
     let r_trimmed = rhs.trim_end_matches([';', '{', ':']);
     let r_low = r_trimmed.to_ascii_lowercase();
+    if r_low.contains("src_mac") || r_low.contains("dst_mac") || r_low.contains("%q") || r_low.contains("%s") {
+        return true;
+    }
     if matches!(
         r_low.as_str(),
         "\"\""
@@ -1156,6 +1178,26 @@ fn scan_crypto_math_patterns(rel_path: &str, content: &str, out: &mut Vec<LocalS
             && !line.contains(".len(")
             && !line.contains("len(")
             && !is_benign_timing_cmp(&cap[1], &cap[2])
+            && !{
+                let ll = line.to_ascii_lowercase();
+                ll.contains("memo.signature")
+                    || ll.contains("cache.signature")
+                    || ll.contains("desc.digest")
+                    || ll.contains("layer.digest")
+                    || ll.contains("manifest.digest")
+                    || ll.contains("blob.digest")
+                    || ll.contains("image.digest")
+                    || ll.contains("config.digest")
+                    || ll.contains("index.digest")
+                    || ll.contains("artifact.digest")
+                    || ll.contains("src_mac")
+                    || ll.contains("dst_mac")
+                    || ll.contains("eth_mac")
+                    || ll.contains("hw_mac")
+                    || ll.contains("mac_addr")
+                    || ll.contains(".digest==%q")
+                    || ll.contains(".digest==%s")
+            }
             && !(cap[1].to_ascii_lowercase().ends_with("digest")
                 && (line.to_ascii_lowercase().contains("err")
                     || cap[2]
