@@ -725,16 +725,19 @@ fn has_nested_quantifier_redos(pat: &str) -> bool {
                     && matches!(bytes.get(i + 2), Some(b'>' | b'=' | b'!' | b'<'));
                 // A group anchored by a leading literal delimiter (e.g. `(-[a-z0-9]{2,8})*`
                 // or `([.-]\w+)*`) partitions input linearly with no overlapping iterations.
-                let body_start = if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b':')
-                {
-                    i + 3
-                } else {
-                    i + 1
-                };
+                let body_start =
+                    if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b':') {
+                        i + 3
+                    } else {
+                        i + 1
+                    };
                 let starts_with_literal_delim = match bytes.get(body_start) {
                     Some(b'-' | b'/' | b':' | b',' | b';' | b'=' | b'@') => true,
                     Some(b'\\') => {
-                        matches!(bytes.get(body_start + 1), Some(b'.' | b'-' | b'/' | b':' | b'_'))
+                        matches!(
+                            bytes.get(body_start + 1),
+                            Some(b'.' | b'-' | b'/' | b':' | b'_')
+                        )
                     }
                     Some(b'[') => {
                         if let Some(cl) = bytes[body_start + 1..].iter().position(|&c| c == b']') {
@@ -1076,7 +1079,11 @@ fn is_benign_timing_cmp(lhs: &str, rhs: &str) -> bool {
 
     let r_trimmed = rhs.trim_end_matches([';', '{', ':']);
     let r_low = r_trimmed.to_ascii_lowercase();
-    if r_low.contains("src_mac") || r_low.contains("dst_mac") || r_low.contains("%q") || r_low.contains("%s") {
+    if r_low.contains("src_mac")
+        || r_low.contains("dst_mac")
+        || r_low.contains("%q")
+        || r_low.contains("%s")
+    {
         return true;
     }
     if matches!(

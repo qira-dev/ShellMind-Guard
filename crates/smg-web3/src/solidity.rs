@@ -1116,8 +1116,7 @@ fn extract_contract(
             .collect::<String>()
             .replace("address(this).delegatecall(", "")
             .contains("delegatecall");
-    let is_proxy_like = (has_non_self_delegatecall
-        && kind == ContractKind::Contract)
+    let is_proxy_like = (has_non_self_delegatecall && kind == ContractKind::Contract)
         || name.contains("Proxy")
         || bases.iter().any(|b| b.contains("Proxy"));
 
@@ -1912,7 +1911,10 @@ fn check_math_and_oracle_inside_fn(
     }
 
     // D. Oracle Staleness & Flash-loan Manipulable Spot Reserves
-    if body.contains("latestRoundData(") && !low.contains("sequencer") && !fn_low.contains("sequencer") {
+    if body.contains("latestRoundData(")
+        && !low.contains("sequencer")
+        && !fn_low.contains("sequencer")
+    {
         let has_updated = low.contains("updatedat") || low.contains("timestamp");
         let has_pos_price = low.contains("> 0") || low.contains("<= 0") || low.contains("!= 0");
         let round_id_bound = low.contains("uint80 roundid") || low.contains("(roundid,");

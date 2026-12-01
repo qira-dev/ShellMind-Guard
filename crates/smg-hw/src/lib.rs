@@ -952,7 +952,11 @@ void write_sector(uint32_t addr, const uint8_t *buf, uint32_t len) {
 
         let f1 = mk_mem_file("kernel/net_core.c", Language::C, fw_c);
         let f2 = mk_mem_file("drivers/char/ps3flash.c", Language::C, storage_c);
-        let f3 = mk_mem_file("libraries/AP_FlashStorage/AP_FlashStorage.cpp", Language::Cpp, storage_c);
+        let f3 = mk_mem_file(
+            "libraries/AP_FlashStorage/AP_FlashStorage.cpp",
+            Language::Cpp,
+            storage_c,
+        );
 
         let hits = scan_hardware_repo(&dir, &[f1, f2, f3], true);
         let _ = fs::remove_dir_all(&dir);

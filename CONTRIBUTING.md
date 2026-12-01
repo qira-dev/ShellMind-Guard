@@ -60,7 +60,8 @@ cargo check -p shellmind-guard --no-default-features --features enterprise --loc
 
 | Area | Location | Responsibility |
 | :--- | :--- | :--- |
-| **CLI & Live Engines** | `src/lib.rs`, `src/*_audit.rs`, `src/proxy*.rs`, `src/cdp_engine.rs`, `src/mcp.rs` | 23-subcommand CLI, MCP server, OCI image scanner, TLS/STARTTLS, DAST/CDP, SQLi, IDOR, Nuclei templates, OOB listener, and MITM proxy. |
+| **CLI & MCP** | `src/lib.rs`, `src/cli.rs`, `src/commands/`, `src/mcp.rs`, `src/hooks.rs`, `src/pipeline.rs` | 23-subcommand CLI, MCP server, staged-index pre-commit hook, and scan pipeline orchestration. |
+| **Live Dynamic Engines** | `crates/smg-dynamic/src/` (`dast_audit.rs`, `sqli_audit.rs`, `tls_audit.rs`, `http_audit.rs`, `idor_audit.rs`, `templates_audit.rs`, `oob_server.rs`, `proxy.rs`, `proxy_mitm.rs`, `cdp_engine.rs`, `oci_image.rs`, `deps_sync.rs`, `live_verify.rs`, `safe_http.rs`) | Unified `SafeHttpClient`, live DAST/CDP, SQLi, IDOR, Nuclei templates, OOB listener, MITM proxy, TLS/STARTTLS + X.509/PQC, OCI image scanner, and OSV sync. |
 | **Ingestion & Cache** | `crates/smg-core` | `.shellmind-guard.toml` trust loader, `ignore::WalkParallel`, `BLAKE3` hashing, `Language` enum, SQLite WAL + FTS5 cache, and OSV `advisories.db`. |
 | **AST, Lattice & Catalog** | `crates/smg-graph` | 16 Tree-sitter grammars + `.sql` analyzer, taint/CFG/SMT (`QF_BV`/`QF_LIA`), Phase 9 memory/concurrency, AI/MCP/IaC rules, and `RULE_CATALOG`. |
 | **Cross-OS Sandbox** | `crates/smg-sandbox` | `bwrap` / macOS Seatbelt / Windows WSL2+Job isolation, 12-way Last-Byte Sync, JSON ledger state classifier, `WireDiffProxy`, and HTTP/2 `DbStateSnapshot`. |

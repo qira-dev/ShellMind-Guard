@@ -15,9 +15,15 @@ body:
       options:
         - "smg-core (Scanner / BLAKE3 / SQLite Cache / Config)"
         - "smg-graph (Tree-sitter AST / Guard-Set Lattice / Taint / Secrets / Deps)"
-        - "smg-sandbox (Bubblewrap / Concurrent Race Prover)"
-        - "smg-report (SARIF 2.1.0 / HTML Graph)"
+        - "smg-dynamic (Live DAST / SQLi / TLS / Proxy / Nuclei / OCI / IDOR)"
+        - "smg-sandbox (Bubblewrap / Seatbelt / WSL2 / Concurrent Race Prover)"
+        - "smg-hw (Embedded / Firmware / RTOS / SVD / Linker)"
+        - "smg-web3 (Solidity / revm / Solana / Move)"
+        - "smg-pqc (Post-Quantum / CBOM / X.509 / ELF)"
+        - "smg-enterprise (TEE Attestation / Merkle Audit Log)"
+        - "smg-report (SARIF 2.1.0 / CycloneDX / OpenVEX / HTML Graph)"
         - "smg-tui (ratatui Terminal UI)"
+        - "smg-ai (AST Codemods / CEGIS Patcher)"
         - "shellmind-guard mcp (JSON-RPC 2.0 Stdio MCP Server)"
     validations:
       required: true

@@ -919,7 +919,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         let ln = idx + 1;
         let trimmed = line.trim();
         if is_python {
-            let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("\'\'\'").count();
+            let triple_count =
+                trimmed.matches("\"\"\"").count() + trimmed.matches("\'\'\'").count();
             if in_py_docstring {
                 if triple_count % 2 == 1 {
                     in_py_docstring = false;
@@ -1136,7 +1137,12 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .get(idx + 1..(idx + 4).min(lines.len()))
                 .unwrap_or(&[])
                 .iter()
-                .filter(|l| !l.contains("-----END ") && !l.contains("-----BEGIN ") && !l.trim().starts_with('"') && !l.trim().starts_with('\''))
+                .filter(|l| {
+                    !l.contains("-----END ")
+                        && !l.contains("-----BEGIN ")
+                        && !l.trim().starts_with('"')
+                        && !l.trim().starts_with('\'')
+                })
                 .map(|l| {
                     l.trim()
                         .trim_start_matches("//")
@@ -1315,7 +1321,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             || line.contains("jwt.decode(")
             || line.contains("jwt::decode(")
             || (trimmed.starts_with('"') || trimmed.starts_with('\''))
-                && line.contains("verify=") && line.contains("False");
+                && line.contains("verify=")
+                && line.contains("False");
         if !crate::taint::is_pattern_matcher_or_doc_line(line)
             && !is_non_tls_verify
             && (line.contains("rejectUnauthorized")

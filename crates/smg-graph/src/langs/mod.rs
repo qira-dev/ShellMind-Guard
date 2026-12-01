@@ -1294,13 +1294,10 @@ pub(crate) fn build_analyzed_symbol(
                     let safe_joins = stmt_low.contains(".joins(:");
                     let safe_where = stmt_low.contains(".where(")
                         && (stmt.contains('?')
-                            || stmt_low
-                                .split(".where(")
-                                .nth(1)
-                                .is_some_and(|after| {
-                                    let t = after.trim_start();
-                                    !t.starts_with('"') && !t.starts_with('\'') && t.contains(':')
-                                }));
+                            || stmt_low.split(".where(").nth(1).is_some_and(|after| {
+                                let t = after.trim_start();
+                                !t.starts_with('"') && !t.starts_with('\'') && t.contains(':')
+                            }));
                     if safe_joins || safe_where {
                         continue;
                     }

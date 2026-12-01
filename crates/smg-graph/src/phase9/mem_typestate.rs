@@ -293,8 +293,8 @@ fn analyze_c_cpp_lines_window(
             continue;
         }
         // Unconditional `return`/`goto` at current depth prevents fallthrough to later `fail:`/`cleanup:` labels (GAP-107).
-        let is_uncond_return = (line.starts_with("return;") || line.starts_with("return "))
-            && !line.contains("if");
+        let is_uncond_return =
+            (line.starts_with("return;") || line.starts_with("return ")) && !line.contains("if");
         let is_goto_label = line.ends_with(':')
             && !line.contains(' ')
             && !line.contains('(')

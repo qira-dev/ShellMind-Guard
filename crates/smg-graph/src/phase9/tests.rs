@@ -829,7 +829,10 @@ public class SyncActivity {
     }
 }
 "#;
-    let r_mob = run_inline(&[("app/src/main/java/com/example/SyncActivity.java", android_safe)]);
+    let r_mob = run_inline(&[(
+        "app/src/main/java/com/example/SyncActivity.java",
+        android_safe,
+    )]);
     assert!(
         !r_mob
             .findings

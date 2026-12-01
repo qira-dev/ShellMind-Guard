@@ -647,7 +647,12 @@ fn active_findings_for_target(
     const SSTI_PROBES: &[(&str, &str, &str, &str)] = &[
         ("{{7331*1919}}", "14068189", "{{7333*1913}}", "14028029"),
         ("\x24{7331*1919}", "14068189", "\x24{7333*1913}", "14028029"),
-        ("<%= 7331*1919 %>", "14068189", "<%= 7333*1913 %>", "14028029"),
+        (
+            "<%= 7331*1919 %>",
+            "14068189",
+            "<%= 7333*1913 %>",
+            "14028029",
+        ),
     ];
     if let Ok(base_resp) = send("smg_ssti_baseline")
         && !base_resp.body.contains("14068189")
@@ -670,7 +675,8 @@ fn active_findings_for_target(
                         evidence: format!(
                             "7331*1919 evaluated to {e1} and confirmed with 7333*1913 -> {e2} (both absent from baseline)"
                         ),
-                        proof: "double-verified high-entropy arithmetic template-evaluation proof".into(),
+                        proof: "double-verified high-entropy arithmetic template-evaluation proof"
+                            .into(),
                     },
                 );
                 break;

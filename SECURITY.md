@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.4.x` | :white_check_mark: |
-| `0.4.x` | :white_check_mark: |
-| `<= 0.3.x` | :x: |
+| `1.9.x` | :white_check_mark: |
+| `1.8.x` | :white_check_mark: |
+| `<= 1.7.x` | :x: |
 
 ---
 

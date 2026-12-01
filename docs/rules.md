@@ -1,6 +1,6 @@
-# ShellMind Guard Canonical Rule Catalog (`172` Rules)
+# ShellMind Guard Canonical Rule Catalog (`177` Rules)
 
-Generated directly from `smg rules --json` (`v1.6.0`). SARIF `helpUri` links resolve to the lowercase rule anchors below.
+Generated directly from `smg rules --json` (`v1.9.8`). SARIF `helpUri` links resolve to the lowercase rule anchors below.
 
 ## ai (11 rules)
 
@@ -476,7 +476,7 @@ Generated directly from `smg rules --json` (`v1.6.0`). SARIF `helpUri` links res
 - **Severity:** `HIGH` | **Layer:** `path`
 - **Remediation:** Canonicalize (`realpath`/`path.resolve`) and enforce a base-directory prefix check or `path.basename`.
 
-## pqc (15 rules)
+## pqc (20 rules)
 
 ### <a id="smg-elf-broken-crypto"></a>`SMG-ELF-BROKEN-CRYPTO` — Compiled ELF binary links deprecated MD5, SHA-1, DES, or RC4 crypto symbols
 - **Severity:** `HIGH` | **Layer:** `pqc`
@@ -509,6 +509,26 @@ Generated directly from `smg rules --json` (`v1.6.0`). SARIF `helpUri` links res
 ### <a id="smg-pqc-shor"></a>`SMG-PQC-SHOR` — Shor-vulnerable classical public-key algorithm (`B_PQ = 0` bits)
 - **Severity:** `MEDIUM` | **Layer:** `pqc`
 - **Remediation:** Inventory affected keys via `--cbom` and plan staged migration to FIPS 204 `ML-DSA-65+` / FIPS 205 `SLH-DSA`.
+
+### <a id="smg-tls-cert-expired"></a>`SMG-TLS-CERT-EXPIRED` — Live TLS endpoint serves an expired X.509 leaf certificate
+- **Severity:** `CRITICAL` | **Layer:** `pqc`
+- **Remediation:** Renew and deploy a valid X.509 certificate immediately and automate rotation.
+
+### <a id="smg-tls-cert-hostname"></a>`SMG-TLS-CERT-HOSTNAME` — Live TLS certificate hostname mismatch (SAN/CN does not match target host)
+- **Severity:** `CRITICAL` | **Layer:** `pqc`
+- **Remediation:** Reissue the TLS certificate with the exact target hostname in the X.509 Subject Alternative Name (SAN) extension.
+
+### <a id="smg-tls-cert-invalid"></a>`SMG-TLS-CERT-INVALID` — Live TLS endpoint serves a malformed or invalid X.509 certificate
+- **Severity:** `HIGH` | **Layer:** `pqc`
+- **Remediation:** Regenerate and deploy a valid X.509v3 certificate and complete intermediate chain.
+
+### <a id="smg-tls-cert-not-yet-valid"></a>`SMG-TLS-CERT-NOT-YET-VALID` — Live TLS endpoint serves an X.509 leaf certificate not yet valid (`notBefore` in the future)
+- **Severity:** `HIGH` | **Layer:** `pqc`
+- **Remediation:** Synchronize host clocks via NTP and deploy a certificate valid for the current time window.
+
+### <a id="smg-tls-cert-untrusted"></a>`SMG-TLS-CERT-UNTRUSTED` — Live TLS endpoint serves a self-signed or untrusted-CA certificate
+- **Severity:** `HIGH` | **Layer:** `pqc`
+- **Remediation:** Install a valid certificate chain signed by a trusted CA and include all required intermediate certificates.
 
 ### <a id="smg-tls-hsts"></a>`SMG-TLS-HSTS` — HTTPS endpoint omits `Strict-Transport-Security` (HSTS) header
 - **Severity:** `MEDIUM` | **Layer:** `pqc`
@@ -753,4 +773,3 @@ Generated directly from `smg rules --json` (`v1.6.0`). SARIF `helpUri` links res
 ### <a id="smg-zip-001"></a>`SMG-ZIP-001` — Unchecked archive extraction path enables arbitrary file write (ZipSlip)
 - **Severity:** `CRITICAL` | **Layer:** `zip`
 - **Remediation:** Canonicalize every archive entry destination path, assert containment inside destination root, and bound extracted byte sizes.
-

@@ -12,9 +12,9 @@ inputs:
     required: false
     default: "."
   version:
-    description: "ShellMind Guard release tag to install (e.g. v1.8.3)"
+    description: "ShellMind Guard release tag to install (e.g. v1.9.8)"
     required: false
-    default: "v1.8.3"
+    default: "v1.9.8"
   ci:
     description: "Enable CI gate mode (non-zero exit when findings meet fail-on threshold)"
     required: false
@@ -64,7 +64,7 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$SMG_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-          echo "::error::Invalid version tag '$SMG_VERSION'. Expected semantic tag like v1.5.5." >&2
+          echo "::error::Invalid version tag '$SMG_VERSION'. Expected semantic tag like v1.9.8." >&2
           exit 2
         fi
         bash "${SMG_ACTION_PATH}/install.sh" --version "${SMG_VERSION}"

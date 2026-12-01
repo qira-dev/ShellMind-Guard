@@ -3803,7 +3803,11 @@ function render_banner() {
     echo wp_kses_post($msg);
 }
 "#;
-        let s_wp = parse_file_ast(&make_indexed("wp-content/banner.php", Language::Php, wp_php), &cfg).unwrap();
+        let s_wp = parse_file_ast(
+            &make_indexed("wp-content/banner.php", Language::Php, wp_php),
+            &cfg,
+        )
+        .unwrap();
         let r_wp = solve_guard_lattice(&[s_wp]);
         assert!(
             !r_wp.findings.iter().any(|f| f.rule_id == "SMG-XSS-001"),
@@ -3824,7 +3828,15 @@ class ApiController < ActionController::Base
   end
 end
 "#;
-        let s_rb = parse_file_ast(&make_indexed("app/controllers/api_controller.rb", Language::Ruby, rails_rb), &cfg).unwrap();
+        let s_rb = parse_file_ast(
+            &make_indexed(
+                "app/controllers/api_controller.rb",
+                Language::Ruby,
+                rails_rb,
+            ),
+            &cfg,
+        )
+        .unwrap();
         let r_rb = solve_guard_lattice(&[s_rb]);
         assert!(
             !r_rb.findings.iter().any(|f| matches!(
@@ -3843,7 +3855,11 @@ public class EmergencyController {
     }
 }
 "#;
-        let s_cs = parse_file_ast(&make_indexed("src/Api/EmergencyController.cs", Language::CSharp, cs_src), &cfg).unwrap();
+        let s_cs = parse_file_ast(
+            &make_indexed("src/Api/EmergencyController.cs", Language::CSharp, cs_src),
+            &cfg,
+        )
+        .unwrap();
         let r_cs = solve_guard_lattice(&[s_cs]);
         assert!(
             !r_cs.findings.iter().any(|f| f.rule_id == "SMG-SSRF-001"),
@@ -3882,7 +3898,11 @@ export function HydrationScript({ nonce, data }: any) {
     return <script nonce={nonce} dangerouslySetInnerHTML={{ __html: escapeHtml(JSON.stringify(data)) }} />;
 }
 "#;
-        let s_ts = parse_file_ast(&make_indexed("src/safe_web.tsx", Language::TypeScript, ts_safe), &cfg).unwrap();
+        let s_ts = parse_file_ast(
+            &make_indexed("src/safe_web.tsx", Language::TypeScript, ts_safe),
+            &cfg,
+        )
+        .unwrap();
         let r_ts = solve_guard_lattice(&[s_ts]);
         assert!(
             !r_ts.findings.iter().any(|f| matches!(
@@ -3909,10 +3929,17 @@ func handleRedirect(c Context) error {
     return c.Redirect(302, target)
 }
 "#;
-        let s_go = parse_file_ast(&make_indexed("pkg/api/paginate.go", Language::Go, go_safe), &cfg).unwrap();
+        let s_go = parse_file_ast(
+            &make_indexed("pkg/api/paginate.go", Language::Go, go_safe),
+            &cfg,
+        )
+        .unwrap();
         let r_go = solve_guard_lattice(&[s_go]);
         assert!(
-            !r_go.findings.iter().any(|f| matches!(f.rule_id.as_str(), "SMG-SSRF-001" | "SMG-SSRF-REDIRECT")),
+            !r_go
+                .findings
+                .iter()
+                .any(|f| matches!(f.rule_id.as_str(), "SMG-SSRF-001" | "SMG-SSRF-REDIRECT")),
             "Go local fetch() and sanitizeURI() must not trigger SSRF/redirect FPs: {:?}",
             r_go.findings
         );
@@ -3927,10 +3954,17 @@ public class KeyLoader {
     }
 }
 "#;
-        let s_java = parse_file_ast(&make_indexed("src/KeyLoader.java", Language::Java, java_pem), &cfg).unwrap();
+        let s_java = parse_file_ast(
+            &make_indexed("src/KeyLoader.java", Language::Java, java_pem),
+            &cfg,
+        )
+        .unwrap();
         let r_java = solve_guard_lattice(&[s_java]);
         assert!(
-            !r_java.findings.iter().any(|f| f.rule_id == "SMG-CMDI-DESER"),
+            !r_java
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "SMG-CMDI-DESER"),
             "BouncyCastle PEMParser.readObject must not trigger Java ObjectInputStream deser FP: {:?}",
             r_java.findings
         );
@@ -3961,7 +3995,11 @@ def configure_cors(app, strict):
     else:
         app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False)
 "#;
-        let s_py = parse_file_ast(&make_indexed("app/views.py", Language::Python, py_safe), &cfg).unwrap();
+        let s_py = parse_file_ast(
+            &make_indexed("app/views.py", Language::Python, py_safe),
+            &cfg,
+        )
+        .unwrap();
         let r_py = solve_guard_lattice(&[s_py]);
         assert!(
             !r_py.findings.iter().any(|f| matches!(

@@ -1092,10 +1092,7 @@ module wormhole::fee_collector {
 
     #[test]
     fn test_wave2_batch_h_web3_precision_regressions() {
-        let dir = std::env::temp_dir().join(format!(
-            "smg_wave2_batch_h_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("smg_wave2_batch_h_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("contracts")).unwrap();
         std::fs::create_dir_all(dir.join("programs/bpf_loader/src")).unwrap();
@@ -1201,7 +1198,11 @@ module sui::coin {
 "#;
 
         std::fs::write(dir.join("contracts/SafeProtocol.sol"), sol_safe).unwrap();
-        std::fs::write(dir.join("contracts/StaleOracleReader.sol"), sol_stale_oracle).unwrap();
+        std::fs::write(
+            dir.join("contracts/StaleOracleReader.sol"),
+            sol_stale_oracle,
+        )
+        .unwrap();
         std::fs::write(dir.join("programs/bpf_loader/src/lib.rs"), solana_safe).unwrap();
         std::fs::write(dir.join("sources/coin.move"), sui_move_safe).unwrap();
 

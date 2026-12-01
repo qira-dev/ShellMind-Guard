@@ -739,7 +739,8 @@ fn analyze_function_locks(
             for cap in pthread_lock_re().captures_iter(trimmed) {
                 let norm = norm_lock_name_with_owner(&cap[1], enclosing_type.as_deref());
                 if !norm.is_empty() && !is_ignored_stdio_lock(&norm) {
-                    let is_err_check_if = (trimmed.starts_with("if ") || trimmed.starts_with("if("))
+                    let is_err_check_if = (trimmed.starts_with("if ")
+                        || trimmed.starts_with("if("))
                         && (trimmed.contains("!= 0") || trimmed.contains("< 0"));
                     if is_err_check_if && opens > closes {
                         failed_lock_branch_depth = Some(depth);

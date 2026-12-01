@@ -747,7 +747,9 @@ fn validate_captured_cert_chain(
                     severity: "CRITICAL".into(),
                     title: format!("TLS certificate hostname mismatch for {host}"),
                     detail: format!("Certificate SAN/CN does not match '{host}': {cert_err:?}"),
-                    remediation: format!("Issue a certificate whose Subject Alternative Name (SAN) covers '{host}'."),
+                    remediation: format!(
+                        "Issue a certificate whose Subject Alternative Name (SAN) covers '{host}'."
+                    ),
                 });
             }
             rustls::CertificateError::UnknownIssuer => {

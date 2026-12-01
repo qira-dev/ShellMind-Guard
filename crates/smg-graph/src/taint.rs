@@ -3073,9 +3073,25 @@ fn check_call_taint_sinks(
                 || recv_low.ends_with("_re")
                 || matches!(
                     recv_low.as_str(),
-                    "re" | "db" | "tx" | "stmt" | "conn" | "pool" | "client" | "query"
-                        | "sql" | "cursor" | "session" | "redis" | "pipeline" | "multi"
-                        | "prisma" | "knex" | "mongoose" | "model" | "rule" | "route"
+                    "re" | "db"
+                        | "tx"
+                        | "stmt"
+                        | "conn"
+                        | "pool"
+                        | "client"
+                        | "query"
+                        | "sql"
+                        | "cursor"
+                        | "session"
+                        | "redis"
+                        | "pipeline"
+                        | "multi"
+                        | "prisma"
+                        | "knex"
+                        | "mongoose"
+                        | "model"
+                        | "rule"
+                        | "route"
                 );
             let is_explicit_shell_recv = matches!(
                 recv_low.as_str(),

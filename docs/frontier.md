@@ -1,4 +1,4 @@
-# Frontier Verification Domains (`v1.6.0`)
+# Frontier Verification Domains (`v1.9.8`)
 
 All 4 frontier crates are compiled in by default (and individually toggleable via Cargo features) with **zero-overhead pre-gates** on pure web/backend repositories:
 
@@ -9,7 +9,7 @@ All 4 frontier crates are compiled in by default (and individually toggleable vi
 
 ## 2. Web3 Smart Contracts (`smg-web3`, `--features web3`)
 - **Solidity / EVM:** Reentrancy, flash-loan solvency, zero-storage drain, and view-reentrancy probes backed by embedded `revm` v43.0.3 (`SMG-WEB3-REENTRANCY`, `SMG-WEB3-ORACLE`).
-- **Solana / Anchor & Move:** Field-specific CPI program-ID validation, Anchor PDA/pinned-address checks, canonical defect-family deduplication, and Sui/Aptos Move capability/ability checks (`SMG-WEB3-SOLANA`, `SMG-MOVE-ABILITY`).
+- **Solana / Anchor & Move:** Field-specific CPI program-ID validation, Anchor `Interface<'info, TokenInterface>` & PDA/pinned-address checks, canonical defect-family deduplication, and Sui/Aptos Move capability/ability checks (`SMG-WEB3-SOLANA`, `SMG-MOVE-ABILITY-LEAK`).
 
 ## 3. Post-Quantum Cryptography & CBOM (`smg-pqc`, `--features pqc`)
 - Static & binary (`.der`, `.elf`, `.so`) crypto inventory, TLS 1.3 hybrid `X25519MLKEM768` / FIPS 203/204/205 awareness, and CycloneDX CBOM JSON export (`--compliance pqc --cbom`).

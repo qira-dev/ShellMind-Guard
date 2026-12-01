@@ -417,8 +417,8 @@ pub fn analyze_solidity_ultra_depth(
             && t.contains("ERC4626")
             && !t.contains("IERC4626")
     });
-    let implements_vault_math =
-        stripped.contains("function convertToShares(") && stripped.contains("function totalAssets(");
+    let implements_vault_math = stripped.contains("function convertToShares(")
+        && stripped.contains("function totalAssets(");
     let is_erc4626 = has_concrete_contract && (inherits_erc4626 || implements_vault_math);
     if is_erc4626 {
         let has_mitigation = stripped.contains("_decimalsOffset")

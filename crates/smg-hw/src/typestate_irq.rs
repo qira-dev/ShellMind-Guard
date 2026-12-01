@@ -1711,7 +1711,9 @@ fn analyze_single_hw_function(
                     if ((op == ">=" || op == ">") && bound_val == Some(0) && !is_early_reject)
                         || ((op == "<" || op == "<=") && bound_val == Some(0) && is_early_reject)
                     {
-                        iv.smin = iv.smin.max(if op == ">" && !is_early_reject { 1 } else { 0 });
+                        iv.smin = iv
+                            .smin
+                            .max(if op == ">" && !is_early_reject { 1 } else { 0 });
                         iv.umin = if op == ">" && !is_early_reject { 1 } else { 0 };
                         if iv.smax >= 0 {
                             iv.umax = iv.umax.min(iv.smax as u64);

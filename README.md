@@ -19,7 +19,7 @@
 [![MCP Server](https://img.shields.io/badge/MCP-JSON--RPC_2.0_Stdio-purple.svg)](src/mcp.rs)
 [![SARIF](https://img.shields.io/badge/Output-SARIF_2.1.0_%7C_CycloneDX_1.5_%7C_HTML-informational.svg)](crates/smg-report)
 
-[**Architecture**](#system-architecture) · [**Verification Engine (172 Rules)**](#the-6-layer-universal-verification-engine) · [**Frontier Domains**](#frontier-verification-domains-hw--web3--pqc--enterprise) · [**Benchmarks & Ground Truth**](#verified-performance-benchmarks--ground-truth-evidence) · [**Quickstart**](#quickstart) · [**CLI Reference (23 Commands)**](#cli-command-reference) · [**AI Agent MCP**](#model-context-protocol-shellmind-guard-mcp) · [**Blueprint**](BLUEPRINT.md)
+[**Architecture**](#system-architecture) · [**Verification Engine (177 Rules)**](#the-6-layer-universal-verification-engine) · [**Frontier Domains**](#frontier-verification-domains-hw--web3--pqc--enterprise) · [**Benchmarks & Ground Truth**](#verified-performance-benchmarks--ground-truth-evidence) · [**Quickstart**](#quickstart) · [**CLI Reference (23 Commands)**](#cli-command-reference) · [**AI Agent MCP**](#model-context-protocol-shellmind-guard-mcp) · [**Blueprint**](BLUEPRINT.md)
 
 </div>
 
@@ -38,7 +38,7 @@ Conventional security tools fail on these bugs in two predictable ways:
 
 - **Two-Phase Incremental Ingestion (`BLAKE3` + `SQLite WAL`):** Fingerprints 13,000+ files at >1 GB/s, caching per-file `Tree-sitter` AST summaries in SQLite while **always re-linking the global cross-file call graph in RAM (<80 ms)** so edits to a shared middleware (`auth.ts`) immediately invalidate downstream routes (`routes.ts`).
 - **$O(V + E)$ Guard-Set Lattice Solver:** Computes fixed-point security guard intersections across all incoming call paths without exponential $O(V!)$ path enumeration—terminating in linear time even on cyclic enterprise call graphs.
-- **Universal 6-Layer + Cloud-Native Static & Taint Engine (`172` Cataloged Rules):** Covers hardcoded secrets, CORS/JWT/TLS/Dockerfile/Terraform/Kubernetes/CI-CD misconfigurations, offline lockfile advisories, cross-file SQL/Command/Path/SSRF/XSS/ZipSlip taint with sanitizer disproof, missing auth/PKCE/state-machine/transaction locks, IDOR missing ownership filters, and frontend-to-backend API/OpenAPI/GraphQL contract drift.
+- **Universal 6-Layer + Cloud-Native Static & Taint Engine (`177` Cataloged Rules):** Covers hardcoded secrets, CORS/JWT/TLS/Dockerfile/Terraform/Kubernetes/CI-CD misconfigurations, offline lockfile advisories, cross-file SQL/Command/Path/SSRF/XSS/ZipSlip taint with sanitizer disproof, missing auth/PKCE/state-machine/transaction locks, IDOR missing ownership filters, and frontend-to-backend API/OpenAPI/GraphQL contract drift.
 - **Cross-OS Isolated Exploit Prover (`smg-sandbox`):** Boots your service inside an isolated OS sandbox (**Linux `bwrap` `--unshare-all`**, **macOS `sandbox-exec` Seatbelt**, or **Windows WSL2 `bwrap` + Win32 Job Object** with optional `--sandbox-mem-mb` `RLIMIT_AS` / `--cgroup-v2`, `--sandbox-tls` loopback `rustls`, `--mock-shims`, fast `UNBOOTABLE` diagnostics, and process-group reaper) and fires barrier-synchronized **12-way Last-Byte Sync** concurrent HTTP/HTTPS bursts (`tokio::sync::Barrier` + `tokio::task::JoinSet`) corroborated by JSON ledger state-anomaly proofs, `WireDiffProxy` TCP mutation counters, and `DbStateSnapshot` conservation diffs.
 - **Isolated Frontier Verification Domains (`hw` · `web3` · `pqc` · `enterprise`):** Zero-overhead on standard Web/AppSec repos—auto-activates `smg-hw` (`Tnum`/`SparseOctagon`/CMSIS-SVD/IRQ/Linker W^X) on firmware/kernel code and `smg-web3` (`tree-sitter-solidity`, Foundry/Hardhat, in-process **`revm` v43.0.3** concrete EVM oracle, Solana Anchor, Sui/Aptos Move) on Web3 repos, plus opt-in `smg-pqc` (Shor/Grover/BHT, Mosca HNDL, CycloneDX 1.5 Static CBOM) and `smg-enterprise` (remote Nitro/TDX/SEV-SNP TEE attestation & enclave admission control).
 - **Native Model Context Protocol (`shellmind-guard mcp`) Server:** Exposes deterministic, zero-token-overhead security verification over `stdio` JSON-RPC 2.0 for **Claude Code, Cursor, AntiGravity, Windsurf, OpenCode, and Z-Code**.
@@ -147,7 +147,7 @@ ShellMind Guard keeps **static confidence tiers** (`Confidence` enum) strictly d
 
 ## The 6-Layer Universal Verification Engine
 
-Every rule ID below maps 1-to-1 to [`RULE_CATALOG`](crates/smg-graph/src/rules.rs) (`172` built-in rules, CI-enforced against drift via [`tests/readme_catalog_sync.rs`](tests/readme_catalog_sync.rs); inspect any rule offline with `smg explain <RULE_ID>`):
+Every rule ID below maps 1-to-1 to [`RULE_CATALOG`](crates/smg-graph/src/rules.rs) (`177` built-in rules, CI-enforced against drift via [`tests/readme_catalog_sync.rs`](tests/readme_catalog_sync.rs); inspect any rule offline with `smg explain <RULE_ID>`):
 
 | Layer / `--layers` Filter | Canonical `RULE_CATALOG` IDs | Severity | Category & Invariant Checked | Required Guard / Sanitizer Disproof |
 | :---: | :--- | :---: | :--- | :--- |
@@ -172,12 +172,16 @@ Built as isolated, feature-gated workspace crates (`default = ["hw", "web3", "pq
 | :--- | :--- | :---: | :--- | :--- |
 | **`smg-hw`**<br>`--layers hw` | `SMG-HW-MMIO`, `SMG-HW-BOUNDS`, `SMG-HW-TOCTOU`, `SMG-HW-IRQ`, `SMG-HW-TYPESTATE`, `SMG-HW-BOOT`, `SMG-HW-CT`, `SMG-HW-SECRETS`, `SMG-HW-STACK`, `SMG-HW-DMA`, `SMG-HW-LINKER` | `CRITICAL`<br>`HIGH`<br>`MEDIUM` | **Hardware, Firmware & Kernel Verification:** Parses `compile_commands.json`, CMSIS-SVD peripherals (`derivedFrom`, `<addressBlock>`), and GNU `.ld` linker memory regions (`SMG-HW-LINKER` W^X `rwx` & `SMG-HW-STACK` overlap/WCSD); runs width-masked `Tnum` & `WrappedInterval` ($I_w \bowtie T_w$), `i128` `SparseOctagon` ($k \le 12$), DMA cache-coherency checks (`SMG-HW-DMA`), alloc/free typestate, and cross-function ISR/ABBA lock checks. | Enforces Flash/SRAM W^X separation, bounded task+ISR stack budgets, D-Cache clean/invalidate around DMA, dominating boot signature + anti-rollback gates, `spin_lock_irqsave`, and key zeroization. |
 | **`smg-web3`**<br>`--layers web3` | `SMG-WEB3-REENTRANCY`, `SMG-WEB3-STORAGE`, `SMG-WEB3-ACCESS`, `SMG-WEB3-ROUNDING`, `SMG-WEB3-ORACLE`, `SMG-WEB3-SPOT-ORACLE`, `SMG-WEB3-ORACLE-STALE`, `SMG-WEB3-ERC4626-INFLATION`, `SMG-WEB3-UUPS-UNINIT`, `SMG-WEB3-IMPL-SELFDESTRUCT`, `SMG-WEB3-FLASHLOAN-AUTH`, `SMG-WEB3-DIAMOND-CLASH`, `SMG-WEB3-REPLAY`, `SMG-WEB3-SOLANA`, `SMG-SOL-INIT-IF-NEEDED`, `SMG-SOL-PDA-NONCANONICAL`, `SMG-SOL-ARBITRARY-CPI`, `SMG-WEB3-MOVE`, `SMG-MOVE-ABILITY-LEAK`, `SMG-MOVE-SHARED-CAP`, `SMG-MOVE-ENTRY-NO-AUTH` | `CRITICAL`<br>`HIGH` | **Web3, DeFi, Solana & Move Verification:** `tree-sitter-solidity` CST + Foundry (`out/*.json`) / Hardhat ingestion; EIP-1967/ERC-7201/EIP-2535 Diamond slot & selector algebra; 5-tuple CEI + read-only reentrancy; ERC-4626 inflation & Chainlink/AMM spot oracle checks; **in-process `revm` v43.0.3 concrete EVM bytecode oracle**; `Context<T>`-scoped Solana Anchor CPI/PDA checks; and Sui/Aptos Move ability & capability witness checks. | Upgrades verified EVM reentrancy/unauth-init exploits to **`Confidence::Proven`** via `revm`; enforces `_disableInitializers()`, TWAP/freshness checks, pinned Solana CPI program IDs, canonical PDA bumps, and Move `&AdminCap` guards. |
-| **`smg-pqc`**<br>`--compliance pqc`<br>`--cbom <FILE>`<br>`smg tls` | `SMG-PQC-HNDL`, `SMG-PQC-SHOR`, `SMG-PQC-GROVER`, `SMG-PQC-HYBRID`, `SMG-PQC-DOWNGRADE`, `SMG-PQC-PARAMS`, `SMG-X509-WEAK-SIG`, `SMG-X509-EXPIRED`, `SMG-X509-NO-SAN`, `SMG-ELF-BROKEN-CRYPTO`, `SMG-ELF-QUANTUM-VULN`, `SMG-TLS-WEAK-CIPHER`, `SMG-TLS-PQC-READY`, `SMG-TLS-HSTS`, `SMG-TLS-LEGACY` | `CRITICAL`<br>`HIGH`<br>`MEDIUM`<br>`INFO` | **Post-Quantum Crypto-Agility, X.509/ELF & Live TLS/STARTTLS:** Evaluates Shor zeroing ($B_{\text{PQ}} = 0$), Grover halving ($b/2$), BHT collision ($h/3$), and Mosca HNDL urgency $T_{\text{HNDL}} = (X_u + Y_u) - Z$; audits X.509 `.der` certs, `.elf`/`.so` crypto symbols, and live TLS/STARTTLS (`X25519MLKEM768`); and emits **CycloneDX 1.5 Static CBOM** (`runtimeUnobserved: true`). | Migrates KEX to `X25519MLKEM768` / `ML-KEM-768+`, signatures to `ML-DSA-65+` / `SLH-DSA`, symmetric ciphers to AES-256 / SHA-384+, and disables SSLv3/TLS 1.0/1.1. |
+| **`smg-pqc`**<br>`--compliance pqc`<br>`--cbom <FILE>`<br>`smg tls` | `SMG-PQC-HNDL`, `SMG-PQC-SHOR`, `SMG-PQC-GROVER`, `SMG-PQC-HYBRID`, `SMG-PQC-DOWNGRADE`, `SMG-PQC-PARAMS`, `SMG-X509-WEAK-SIG`, `SMG-X509-EXPIRED`, `SMG-X509-NO-SAN`, `SMG-ELF-BROKEN-CRYPTO`, `SMG-ELF-QUANTUM-VULN`, `SMG-TLS-WEAK-CIPHER`, `SMG-TLS-PQC-READY`, `SMG-TLS-HSTS`, `SMG-TLS-LEGACY`, `SMG-TLS-CERT-EXPIRED`, `SMG-TLS-CERT-NOT-YET-VALID`, `SMG-TLS-CERT-HOSTNAME`, `SMG-TLS-CERT-UNTRUSTED`, `SMG-TLS-CERT-INVALID` | `CRITICAL`<br>`HIGH`<br>`MEDIUM`<br>`INFO` | **Post-Quantum Crypto-Agility, X.509/ELF & Live TLS/STARTTLS:** Evaluates Shor zeroing ($B_{\text{PQ}} = 0$), Grover halving ($b/2$), BHT collision ($h/3$), and Mosca HNDL urgency $T_{\text{HNDL}} = (X_u + Y_u) - Z$; audits X.509 `.der` certs, live TLS leaf X.509 certificates (`expired`/`self-signed`/`hostname mismatch`), `.elf`/`.so` crypto symbols, and live TLS/STARTTLS (`X25519MLKEM768`); and emits **CycloneDX 1.5 Static CBOM** (`runtimeUnobserved: true`). | Migrates KEX to `X25519MLKEM768` / `ML-KEM-768+`, signatures to `ML-DSA-65+` / `SLH-DSA`, symmetric ciphers to AES-256 / SHA-384+, renews invalid/expired X.509 certs, and disables SSLv3/TLS 1.0/1.1. |
 | **`smg-enterprise`**<br>`smg enterprise ...`<br>`smg verify-attestation` | `status`, `verify-attestation`, `verify-license`, `remote-scan` *(CLI subcommands, not static rules)* | Fail-Closed | **Confidential Compute TEE Attestation, Merkle Audit Log & Remote Enclave Auth:** Hardware TEE quote verification (`Intel TDX v4`, `AMD SEV-SNP`, `AWS Nitro COSE_Sign1`), append-only BLAKE3 `MerkleAuditLog` ($O(\log N)$ inclusion proofs), and Ed25519 + binary-BLAKE3 token verification for remote TEE enclave servers. | Fails closed on debug-enabled enclaves (`TD_ATTR_DEBUG`/`DEBUG`), unpinned PCR0/MRTD measurements, expired/unverified enclave tokens, or non-HTTPS remote endpoints. |
 | **AI / LLM / MCP & Model Security**<br>`--layers ai`<br>`--deep-audit` | `SMG-AI-001`, `SMG-AI-INDIRECT-PROMPT-INJ`, `SMG-AI-LLM-TO-TOOL-RCE`, `SMG-MCP-TOOL-POISONING`, `SMG-MCP-UNICODE-STEGO`, `SMG-MCP-UNSAFE-STDIO`, `SMG-AI-TORCH-PICKLE`, `SMG-AI-PICKLE-RCE`, `SMG-AI-PICKLE-MALICIOUS-OPCODE`, `SMG-AI-CHAT-TEMPLATE-SSTI`, `SMG-AI-REMOTE-CODE` | `CRITICAL`<br>`HIGH` | **AI Agent, MCP & ML Supply-Chain Engine:** Indirect Prompt Injection taint graph (`RAG/Web/Email -> Prompt -> LLM -> Tool/Exec`), MCP tool-poisoning & Trojan-Source Bidi / Unicode Tag steganography (`U+200B`, `U+202A..U+202E`, `U+2066..U+2069`, `U+E0000..U+E007F`), pure-Rust binary Pickle opcode inspection (`.pkl`/`.pt`/`.pth` + 64 KiB ZIP EOCD), and Jinja2 `chat_template` SSTI inspection. | Enforces data spotlighting/sanitizers, pinned MCP tool schemas, `weights_only=True` / `safetensors`, and sandboxed Jinja2 environments. |
 
 > **Why does an Apache-2.0 open-source repository include `smg enterprise verify-license`?**  
-> **Zero local features are license-gated.** Every static rule (`172/172`), frontier crate (`hw`, `web3`, `pqc`), sandbox prover, DAST/SQLi/MITM proxy tool, CBOM/OpenVEX exporter, TUI, and MCP server runs 100% locally and unencumbered under Apache-2.0 with **no license check, no telemetry, and no network call**. The Ed25519 token verifier in [`crates/smg-enterprise/src/license.rs`](crates/smg-enterprise/src/license.rs) is a **server-side admission-control primitive** for organizations operating their own multi-tenant **remote Confidential Compute TEE Enclave (`smg enterprise remote-scan`)**, allowing the enclave host (where code cannot be modified by untrusted callers) to verify caller authorization and client binary `BLAKE3` measurements before allocating enclave compute.
+> **Zero local features are license-gated.** Every static rule (`177/177`), frontier crate (`hw`, `web3`, `pqc`), sandbox prover, DAST/SQLi/MITM proxy tool, CBOM/OpenVEX exporter, TUI, and MCP server runs 100% locally and unencumbered under Apache-2.0 with **no license check, no telemetry, and no network call**. The Ed25519 token verifier in [`crates/smg-enterprise/src/license.rs`](crates/smg-enterprise/src/license.rs) is a **server-side admission-control primitive** for organizations operating their own multi-tenant **remote Confidential Compute TEE Enclave (`smg enterprise remote-scan`)**, allowing the enclave host (where code cannot be modified by untrusted callers) to verify caller authorization and client binary `BLAKE3` measurements before allocating enclave compute.
+
+### New in `v1.9.8` — 300+ Production Repo Audit (Wave 2: 165 New Targets, 82 Root-Cause Gaps Resolved)
+- **Live TLS X.509 Validation & DAST Precision (`smg-dynamic`):** Added pure-Rust `rustls` + `rustls-native-certs` leaf X.509 certificate validation (`SMG-TLS-CERT-EXPIRED`, `SMG-TLS-CERT-NOT-YET-VALID`, `SMG-TLS-CERT-HOSTNAME`, `SMG-TLS-CERT-UNTRUSTED`, `SMG-TLS-CERT-INVALID` — live-verified on BadSSL & Cloudflare RFC 10024 `X25519MLKEM768`), upgraded `SMG-DAST-SSTI` to double-verified 8-digit arithmetic probes (`${7331*1919}` / `${7333*1913}`), deduplicated site-wide passive headers per origin, and added `/api/openapi.json` & `/ui/openapi.json` discovery.
+- **High-Volume Web, Web3, Systems, Firmware & Hygiene Precision (`smg-graph`, `smg-web3`, `smg-hw`, `smg-core`):** Resolved 82 deduplicated Wave-2 gaps across WordPress PHP XSS, Rails `null_session`/ActiveRecord/`DB.exec`, JS/TS `RegExp.exec()`/React nonce scripts/linear ReDoS, Go/Python/C#/Java SAST, Solidity/Solana `token_interface`/Sui Move `has key, store` capabilities, Go/Rust/C++/Python/Dart concurrency & handle-leak isolation, C/C++ UAF/double-free & firmware full-member `free(h->field)` / `kfree` + `continue` typestate, Android mobile, and secrets/crypto/AI/deps docstring & fixture hygiene, while enforcing `512 KB` monolithic AST/HW caps.
 
 ### New in `v1.5.5` — 10-Repo Real-World Scalability Breakthrough (>100x Faster `smg-hw`), Precision & Security Hardening
 - **72k-File Embedded & Monorepo Scalability (`zephyr` `>24m47s` → `2m21s`, `smg-hw` `14.94s`):** Eliminated eager `#define` macro map cloning per function and per branch in `smg-hw` (`typestate_irq.rs`, lazy `lookup_const_define`, deterministic sorted `compile_unit_suffix_index`, `65,536`-entry define cap), replaced the $O(N^2)$ ABBA lock-pair loop with an $O(P)$ hash index, upgraded `compute_wcsd_for_target` to depth-valid memoization (`min_valid_depth` + `500k` step budget) with file-scoped resolution and single-pass Tree-sitter reuse, wired `cfg.scan.max_threads` into `smg-hw`, filtered non-embedded `.ld` scripts and generic desktop tokens (`compile_commands.json`/`read_volatile`/`mmio`), added $O(N)$ pre-gates in `ai_mcp_model.rs` and $O(1)$ bounds tracking in `memory.rs`, and introduced `--profile-phases` / `SMG_PROFILE_PHASES=1` timing telemetry.
@@ -226,7 +230,7 @@ Built as isolated, feature-gated workspace crates (`default = ["hw", "web3", "pq
 
 ## Verified Performance Benchmarks & Ground-Truth Evidence
 
-Measured on a 4-Core Linux workstation (Ubuntu Wayland, 15 GiB RAM, NVMe SSD, 12 MB stripped release binary):
+Measured on a 4-Core Linux workstation (Ubuntu Wayland, 15 GiB RAM, NVMe SSD, `45 MB` stripped release binary covering 17 embedded Tree-sitter C grammars, bundled SQLite, and `revm`; CI enforces `<= 52 MiB`):
 
 | Workload | Scope | Cold Scan | Warm Cached Scan | Notes |
 | :--- | :--- | :---: | :---: | :--- |
@@ -297,16 +301,16 @@ Cold full-repository static scans (`smg scan <repo> --json`) measured on a 4-Cor
 
 ### 1. One-Command Install (Tag-Pinned + SHA256-Verified)
 
-Both installer scripts are pinned to an immutable release tag (`v1.5.5`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
+Both installer scripts are pinned to an immutable release tag (`v1.9.8`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
 
 **Linux & macOS:**
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.5.5/install.sh | bash -s -- --version v1.5.5
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.9.8/install.sh | bash -s -- --version v1.9.8
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.5.5/install.ps1))) -Version v1.5.5
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.9.8/install.ps1))) -Version v1.9.8
 ```
 
 ### 1b. GitHub Action (One-Line CI & SARIF Security Tab)
@@ -326,7 +330,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: qira-dev/ShellMind-Guard@v1.5.5
+      - uses: qira-dev/ShellMind-Guard@v1.9.8
         with:
           path: .
           ci: true
@@ -405,7 +409,7 @@ smg scan /path/to/your/repo --compliance pqc --cbom cbom.cdx.json --ci
 smg scan /path/to/your/repo --write-baseline .smg-baseline.json
 smg scan /path/to/your/repo --baseline .smg-baseline.json --exclude-rule SMG-CFG-CORS --ci
 
-# Inspect all 172 built-in guard rules or explain vulnerable vs fixed code patterns
+# Inspect all 177 built-in guard rules or explain vulnerable vs fixed code patterns
 smg rules --layer race
 smg explain SMG-RACE-001
 
@@ -503,7 +507,7 @@ All **23 built-in subcommands** exposed by `smg` / `shellmind-guard` ([`src/lib.
 | | `smg index [PATH] [--json]` | Run parallel `ignore` walker + `BLAKE3` hashing + SQLite WAL delta index synchronization. |
 | | `smg scan [PATH] [FLAGS]` | Run full multi-layer static + frontier scan with optional `--boot-cmd` sandbox proof, SARIF, VEX & CBOM. |
 | | `smg replay <ID> [PATH]` | Re-execute an isolated sandbox PoC for a finding ID (`--patch`, `--patch-file`, `--apply-check`). |
-| | `smg rules [--layer <L>] [--json]` | Browse all `172` built-in rules in `RULE_CATALOG` filtered by layer. |
+| | `smg rules [--layer <L>] [--json]` | Browse all `177` built-in rules in `RULE_CATALOG` filtered by layer. |
 | | `smg explain <ID> [--path <P>]` | Show vulnerable vs fixed code examples for a rule ID or exact source witness hops for a finding ID. |
 | **Agent, Git & Environment** | `smg mcp` | Start newline-delimited `stdio` JSON-RPC 2.0 MCP server for AI coding agents. |
 | | `smg hook install\|uninstall\|status` | Manage standalone staged-index Git `pre-commit` secret & config guard hook. |
@@ -632,32 +636,28 @@ ShellMind-Guard/
 ├── src/
 │   ├── bin/smg.rs                 # Short primary CLI (`smg`; launches TUI directly on interactive TTY)
 │   ├── main.rs                    # Compatibility alias binary (`shellmind-guard`)
-│   ├── lib.rs                     # Unified 23-subcommand CLI (`init`, `index`, `scan`, `replay`, `ui`, `rules`, `explain`,
-│   │                              # `completions`, `mcp`, `hook`, `deps`, `image`, `tls`, `verify-attestation`, `idor`,
-│   │                              # `templates`, `sqli`, `dast`, `proxy`, `oob`, `http-audit`, `enterprise`, `doctor`)
-│   ├── rules_catalog.rs           # Re-export of `smg_graph::RULE_CATALOG` (172 rules) + shell completion generator
-│   ├── mcp.rs                     # Stdio JSON-RPC 2.0 Model Context Protocol server (`<= 32 KiB` bounded responses)
-│   ├── deps_sync.rs               # Opt-in OSV `/v1/querybatch` + `--from-file` offline advisory sync
-│   ├── oci_image.rs               # OCI/Docker `.tar`/`.tar.gz` & rootfs OS (`dpkg`/`apk`) + app CVE scanner (`smg image`)
-│   ├── tls_audit.rs               # Live TLS/STARTTLS cipher, X.509 & hybrid PQC key-share auditor (`smg tls`)
-│   ├── live_verify.rs             # Opt-in read-only credential liveness & DNS-pinned endpoint verifier (`--verify-live`)
-│   ├── http_audit.rs              # Passive HTTP posture + offline OpenAPI/GraphQL schema linter (`smg http-audit`)
-│   ├── dast_audit.rs              # ZAP-class web crawler & non-destructive active DAST prover (`smg dast`)
-│   ├── cdp_engine.rs              # Headless Chrome DevTools Protocol SPA crawler & DOM-XSS tracker (`--spa`)
-│   ├── sqli_audit.rs              # sqlmap-class JSON/GraphQL/multipart boolean & time-differential SQLi prover (`smg sqli`)
-│   ├── idor_audit.rs              # 2-tenant (`User A` vs `User B`) BOLA/IDOR/BFLA regression verifier (`smg idor`)
-│   ├── templates_audit.rs         # Nuclei-compatible multi-protocol (`http`/`ssl`/`ws`/`headless`/`file`/`flow`) engine
-│   ├── oob_server.rs              # Self-hosted loopback HTTP + UDP out-of-band callback listener (`smg oob serve`)
-│   ├── proxy.rs                   # Localhost HTTP/HTTPS inspection proxy, Repeater & Intruder (`smg proxy`)
-│   └── proxy_mitm.rs              # Opt-in local ECDSA P-256 Root CA & dynamic leaf cert signer (`--mitm-ca`)
+│   ├── lib.rs                     # Unified 23-subcommand CLI entrypoint & module exports
+│   ├── cli.rs                     # Clap CLI argument definitions across all 23 subcommands
+│   ├── commands/                  # Subcommand dispatch handlers (`scan`, `replay`, `ui`, `init`, live engines, etc.)
+│   ├── pipeline.rs                # Multi-phase static, frontier & sandbox scan orchestration
+│   ├── render.rs                  # Terminal, table, compact, markdown, JSON & SARIF output formatting
+│   ├── baseline.rs                # Baseline diffing & suppression management
+│   ├── hooks.rs                   # Staged-index Git pre-commit & Claude Code hook runner
+│   ├── rules_catalog.rs           # Re-export of `smg_graph::RULE_CATALOG` (177 rules) + shell completion generator
+│   └── mcp.rs                     # Stdio JSON-RPC 2.0 Model Context Protocol server (`<= 32 KiB` bounded responses)
 ├── tests/
 │   └── readme_catalog_sync.rs     # CI drift gate verifying `RULE_CATALOG` <-> emitted rules <-> `README.md` parity
 ├── crates/
 │   ├── smg-core/                  # .shellmind-guard.toml config, ignore::WalkParallel + BLAKE3 scanner,
 │   │                              # 19-language/DSL enum, SQLite WAL + FTS5 store & local `advisories.db` index
 │   ├── smg-graph/                 # Parallel Tree-sitter AST across 16 core languages + `.sql` DDL analyzer,
-│   │                              # domain routing (`web`/`system_engine`/`mobile`/cloud/AI), `RULE_CATALOG` (172 rules),
+│   │                              # domain routing (`web`/`system_engine`/`mobile`/cloud/AI), `RULE_CATALOG` (177 rules),
 │   │                              # Phase 9/10 cross-file field/closure taint, SMT (`QF_BV`/`QF_LIA`) & O(V+E) Lattice
+│   ├── smg-dynamic/               # Unified `SafeHttpClient`, live DAST/CDP (`dast_audit.rs`, `cdp_engine.rs`),
+│   │                              # SQLi (`sqli_audit.rs`), IDOR (`idor_audit.rs`), Nuclei (`templates_audit.rs`),
+│   │                              # OOB (`oob_server.rs`), MITM Proxy (`proxy.rs`, `proxy_mitm.rs`), TLS/X.509/PQC
+│   │                              # (`tls_audit.rs`), passive HTTP/OpenAPI/GraphQL (`http_audit.rs`), OCI (`oci_image.rs`),
+│   │                              # OSV sync (`deps_sync.rs`) & opt-in live verifier (`live_verify.rs`)
 │   ├── smg-sandbox/               # Linux Bubblewrap (`--unshare-all`) + macOS Seatbelt + Windows WSL2/Job Object,
 │   │                              # Last-Byte Sync + ledger/wire/DB race oracles, rustls TLS loopback & `--deep` fuzzing
 │   ├── smg-report/                # SARIF 2.1.0, CycloneDX 1.5 VEX, OpenVEX v0.2.0 & HTML/SVG witness graph exporter
