@@ -280,24 +280,38 @@ fn analyze_c_cpp_lines_window(
         if brace_depth == 0 && opens > 0 {
             ptr_states.clear();
             buf_sizes.clear();
+            ptr_aliases = crate::formal::PointerAliasUnionFind::default();
+            tracked_vars.clear();
         }
         let prev_depth = brace_depth;
         brace_depth = (brace_depth + opens - closes).max(0);
         if brace_depth == 0 {
             ptr_states.clear();
             buf_sizes.clear();
+            ptr_aliases = crate::formal::PointerAliasUnionFind::default();
+            tracked_vars.clear();
             continue;
         }
+        // Unconditional `return`/`goto` at current depth prevents fallthrough to later `fail:`/`cleanup:` labels (GAP-107).
+        let is_uncond_return = (line.starts_with("return;") || line.starts_with("return "))
+            && !line.contains("if");
+        let is_goto_label = line.ends_with(':')
+            && !line.contains(' ')
+            && !line.contains('(')
+            && !line.starts_with("default");
         if brace_depth < prev_depth
+            || is_uncond_return
+            || is_goto_label
             || line.starts_with("else")
             || line.starts_with("} else")
             || line.starts_with("case ")
             || line.starts_with("default:")
-            || (line.ends_with(':') && !line.contains(' ') && !line.contains('('))
         {
             ptr_states.retain(|_, st| !matches!(st, PtrState::Freed(_, d) if *d > brace_depth));
             buf_sizes.retain(|_, (_, d)| *d <= brace_depth);
-            if line.starts_with("else")
+            if is_uncond_return
+                || is_goto_label
+                || line.starts_with("else")
                 || line.starts_with("} else")
                 || line.starts_with("case ")
                 || line.starts_with("default:")
@@ -470,6 +484,26 @@ fn analyze_c_cpp_lines_window(
                             ),
                         });
                     }
+                    ptr_states.insert(var, PtrState::Live);
+                    continue;
+                }
+                // Skip C/C++ local pointer variable declarations (`char *path;`, `const char *p = ...;`) (GAP-113).
+                let is_ptr_decl = line.ends_with(';')
+                    && (line.starts_with("char ")
+                        || line.starts_with("const ")
+                        || line.starts_with("void ")
+                        || line.starts_with("int ")
+                        || line.starts_with("unsigned ")
+                        || line.starts_with("signed ")
+                        || line.starts_with("long ")
+                        || line.starts_with("short ")
+                        || line.starts_with("static ")
+                        || line.starts_with("struct ")
+                        || line.starts_with("size_t ")
+                        || line.starts_with("uint")
+                        || line.starts_with("FILE "))
+                    && line.contains(&format!("*{}", var));
+                if is_ptr_decl {
                     ptr_states.insert(var, PtrState::Live);
                     continue;
                 }

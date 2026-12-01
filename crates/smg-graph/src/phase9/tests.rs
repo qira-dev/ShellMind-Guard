@@ -638,3 +638,182 @@ func (c *Core) StepTwo() {
             .is_empty()
     );
 }
+
+#[test]
+fn test_wave2_batch_i_concurrency_leak_and_memory_regressions() {
+    // GAP-92 + GAP-95 + GAP-96 + GAP-134: Go closures, slices.DeleteFunc, if-open err return, struct transfer
+    let go_safe = r#"package svc
+
+import (
+    "database/sql"
+    "os"
+    "slices"
+    "sync"
+    "time"
+)
+
+type Auditor struct {
+    mu sync.Mutex
+    DB *sql.DB
+}
+
+func NewAuditor(dsn string) (*Auditor, error) {
+    db, err := sql.Open("sqlite3", dsn)
+    if err != nil {
+        return nil, err
+    }
+    return &Auditor{
+        DB: db,
+    }, nil
+}
+
+func (a *Auditor) Cleanup(items []int) error {
+    a.mu.Lock()
+    defer a.mu.Unlock()
+    items = slices.DeleteFunc(items, func(x int) bool {
+        return x == 0
+    })
+    go func() {
+        a.mu.Lock()
+        defer a.mu.Unlock()
+    }()
+    time.AfterFunc(time.Second, func() {
+        a.mu.Lock()
+        defer a.mu.Unlock()
+    })
+    if f, err := os.OpenFile("a.txt", os.O_RDONLY, 0); err != nil {
+        return err
+    } else {
+        f.Close()
+    }
+    return nil
+}
+"#;
+    let r_go = run_inline(&[("pkg/svc/auditor.go", go_safe)]);
+    assert!(
+        !r_go
+            .findings
+            .iter()
+            .any(|f| matches!(f.rule_id.as_str(), "SMG-ENG-DEADLOCK" | "SMG-ENG-LEAK")),
+        "Batch I safe Go concurrency/leak patterns must have zero FPs: {:#?}",
+        r_go.findings
+    );
+
+    // GAP-111 + GAP-112: C++ weak_ptr::lock() and socket().method() getter
+    let cpp_safe = r#"
+#include <memory>
+struct Peer {
+    std::weak_ptr<int> wp;
+    int check() {
+        if (auto sp = wp.lock()) {
+            return *sp;
+        }
+        auto s = obj.socket().native_handle();
+        return s;
+    }
+};
+"#;
+    let r_cpp = run_inline(&[("src/peer.cpp", cpp_safe)]);
+    assert!(
+        !r_cpp
+            .findings
+            .iter()
+            .any(|f| matches!(f.rule_id.as_str(), "SMG-ENG-DEADLOCK" | "SMG-ENG-LEAK")),
+        "Batch I safe C++ weak_ptr::lock() and socket() getter must have zero FPs: {:#?}",
+        r_cpp.findings
+    );
+
+    // GAP-116 + GAP-125: Rust `u16::try_from(device.lock())` and temporary `if self.x.read()` / `*lock()`
+    let rs_safe = r#"
+use std::sync::{Mutex, RwLock};
+pub struct Dev { mu: Mutex<u32>, rw: RwLock<Vec<u8>> }
+impl Dev {
+    pub async fn run(&self) -> u16 {
+        if self.rw.read().unwrap().is_empty() {
+            let v = *self.mu.lock().unwrap();
+            let _ = v;
+        }
+        let id = u16::try_from(*self.mu.lock().unwrap()).unwrap_or(0);
+        tokio::task::yield_now().await;
+        id
+    }
+}
+"#;
+    let r_rs = run_inline(&[("src/dev.rs", rs_safe)]);
+    assert!(
+        !r_rs
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "SMG-ENG-DEADLOCK"),
+        "Batch I safe Rust temp guard and try_from(lock) must have zero FPs: {:#?}",
+        r_rs.findings
+    );
+
+    // GAP-127: Python `asyncio.Lock()` constructor
+    let py_safe = r#"
+import asyncio
+class Worker:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+    async def work(self):
+        self._lock2 = asyncio.Lock()
+        await asyncio.sleep(0.1)
+"#;
+    let r_py = run_inline(&[("app/worker.py", py_safe)]);
+    assert!(
+        !r_py
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "SMG-ENG-DEADLOCK"),
+        "Python asyncio.Lock() constructor must not trigger SMG-ENG-DEADLOCK: {:#?}",
+        r_py.findings
+    );
+
+    // GAP-107 + GAP-108 + GAP-109 + GAP-112 + GAP-113 + GAP-121 + GAP-132: C memory, leaks, pthread error return
+    let c_safe = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+int safe_c_ops(const char *s, size_t n, size_t sz, pthread_mutex_t *m) {
+    if (pthread_mutex_lock(m) != 0) {
+        return -1;
+    }
+    int fd = open("/tmp/x", 0);
+    if (fd == -1) {
+        pthread_mutex_unlock(m);
+        return -1;
+    }
+    _cleanup_close_ int auto_fd = open("/tmp/y", 0);
+    char *copy = malloc(strlen(s) + 1);
+    if (!copy) {
+        close(fd);
+        pthread_mutex_unlock(m);
+        return -1;
+    }
+    if (!size_multiply_overflow(n, sz)) {
+        void *arr = malloc(n * sz);
+        free(arr);
+    }
+    printf(_("Hello world\n"));
+    int idx = 0;
+    if (sscanf(s, "blk.%d.", &idx) == 1) { log_msg("%s", s); }
+    free(copy);
+    char *path;
+    path = NULL;
+    close(fd);
+    pthread_mutex_unlock(m);
+    return 0;
+}
+"#;
+    let r_c = run_inline(&[("src/ops.c", c_safe)]);
+    assert!(
+        !r_c.findings.iter().any(|f| matches!(
+            f.rule_id.as_str(),
+            "SMG-ENG-DEADLOCK" | "SMG-ENG-LEAK" | "SMG-MEM-BOUNDS" | "SMG-ENG-INT"
+        )),
+        "Batch I safe C concurrency/leak/memory patterns must have zero FPs: {:#?}",
+        r_c.findings
+    );
+}

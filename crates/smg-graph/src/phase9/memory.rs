@@ -24,7 +24,7 @@ fn c_bounded_copy_re() -> &'static Regex {
 fn c_scanf_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(?:f?scanf|sscanf)\s*\([^;]*?"[^"]*(?:%s|%\[\^)""#)
+        Regex::new(r#"\b(?:f?scanf|sscanf)\s*\([^;)]*?"[^"]*(?:%s|%\[\^)""#)
             .expect("valid scanf regex")
     })
 }
@@ -375,6 +375,11 @@ fn has_overflow_guard(preceding_code: &str, arith_expr: &str) -> bool {
     let low = preceding_code.to_ascii_lowercase();
     if low.contains("__builtin_mul_overflow")
         || low.contains("__builtin_add_overflow")
+        || low.contains("size_multiply_overflow")
+        || low.contains("mul_overflow")
+        || low.contains("add_overflow")
+        || low.contains("ckd_mul")
+        || low.contains("ckd_add")
         || low.contains("size_max")
         || low.contains("uint_max")
         || low.contains("int_max")
@@ -503,6 +508,12 @@ fn scan_c_cpp_function(
                     && args.len() == fmt_idx + 1
                     && !fmt_arg.starts_with('"')
                     && !fmt_arg.starts_with('\'')
+                    && !fmt_arg.starts_with("_(\"")
+                    && !fmt_arg.starts_with("N_(\"")
+                    && !fmt_arg.starts_with("Q_(\"")
+                    && !fmt_arg.starts_with("gettext(\"")
+                    && !fmt_arg.starts_with("dgettext(")
+                    && !fmt_arg.starts_with("ngettext(")
                     && !fmt_arg.chars().all(|c| c.is_ascii_uppercase() || c == '_')
                 {
                     out.push(make_phase9_finding(
@@ -612,9 +623,15 @@ fn scan_c_cpp_function(
                     .map(|m| m.as_str().trim())
                     .unwrap_or("");
                 let cleaned_expr = strip_sizeof_clauses(expr);
-                let expr_nospace: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
-                let is_idiomatic_strlen_plus_one = expr_nospace.starts_with("strlen(")
-                    && expr_nospace.ends_with(")+1")
+                let expr_nospace: String = expr
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .trim_end_matches(')')
+                    .to_string();
+                let is_idiomatic_strlen_plus_one = (expr_nospace.starts_with("strlen(")
+                    || expr_nospace.starts_with("(strlen("))
+                    && (expr_nospace.ends_with(")+1") || expr_nospace.ends_with(")+2"))
                     && !expr_nospace.contains('*')
                     && !expr_nospace.contains("<<");
                 let has_arith = !is_idiomatic_strlen_plus_one

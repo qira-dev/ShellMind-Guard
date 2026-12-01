@@ -161,7 +161,19 @@ fn js_handle_assign_re() -> &'static Regex {
 }
 
 fn norm_lock_name(raw: &str) -> String {
-    let cleaned = raw
+    // If regex captured an enclosing call like `u16::try_from(device` (unbalanced `(`),
+    // strip everything up to and including the last `(` so the actual lock receiver is extracted (GAP-116).
+    let raw_trimmed = raw.trim();
+    let unbalanced_open = raw_trimmed.matches('(').count() > raw_trimmed.matches(')').count();
+    let after_open = if unbalanced_open {
+        raw_trimmed
+            .rsplit_once('(')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(raw_trimmed)
+    } else {
+        raw_trimmed
+    };
+    let cleaned = after_open
         .trim()
         .trim_start_matches('&')
         .trim_start_matches('*')
@@ -395,16 +407,19 @@ pub fn analyze_concurrency_and_leaks(
 
     for f in spans {
         let sym_idx = find_symbol_index_for_span(symbols, f.line_start, f.line_end);
-        analyze_function_locks(
-            rel_path,
-            lang,
-            &f,
-            file_uses_async_mutex,
-            file_uses_sync_mutex,
-            file_uses_rwlock,
-            sym_idx.map(|i| &mut symbols[i]),
-            static_findings,
-        );
+        // Dart uses single-threaded isolates without OS mutexes (`unawaited(Service.lock())` — GAP-140).
+        if lang != Language::Dart {
+            analyze_function_locks(
+                rel_path,
+                lang,
+                &f,
+                file_uses_async_mutex,
+                file_uses_sync_mutex,
+                file_uses_rwlock,
+                sym_idx.map(|i| &mut symbols[i]),
+                static_findings,
+            );
+        }
         analyze_function_leaks(rel_path, lang, &f, static_findings);
     }
 }
@@ -427,6 +442,9 @@ fn analyze_function_locks(
         || f.code.contains("pthread_mutex_unlock(");
     let mut depth = 0usize;
     let mut closure_depth: Option<usize> = None;
+    let mut failed_lock_branch_depth: Option<usize> = None;
+    let is_cpp_header = matches!(lang, Language::C | Language::Cpp)
+        && (rel_path.ends_with(".h") || rel_path.ends_with(".hpp") || rel_path.ends_with(".hh"));
     let mut guards: Vec<ActiveLock> = Vec::new();
     let mut go_deferred_unlocks: HashSet<String> = HashSet::new();
     let mut branch_unlocked_for_return: HashSet<(String, usize)> = HashSet::new();
@@ -461,14 +479,27 @@ fn analyze_function_locks(
         let stmt_depth = depth + opens.saturating_sub(closes);
         let depth_after = (depth + opens).saturating_sub(closes);
 
-        // Track nested Go/Rust closure boundaries (`func(...) {`, `move || {`, `async move {`)
-        // so inner returns, inner locks, and inner `.await` inside closures do not alias the outer function.
+        // Isolate sibling inline member methods inside C++ `.h`/`.hpp` class bodies (GAP-137).
+        if is_cpp_header
+            && idx > 0
+            && depth == 1
+            && opens > 0
+            && trimmed.contains('(')
+            && !trimmed.starts_with("if")
+            && !trimmed.starts_with("for")
+            && !trimmed.starts_with("while")
+            && !trimmed.starts_with("switch")
+            && !trimmed.starts_with("else")
+            && !trimmed.starts_with("catch")
+        {
+            guards.clear();
+            branch_unlocked_for_return.clear();
+        }
+
+        // Track nested Go/Rust closure boundaries (`func(...) {`, `go func(...) {`, `move || {`, `async move {`)
+        // so inner returns, inner locks, and inner `.await` inside closures do not alias the outer function (GAP-92, GAP-95).
         if closure_depth.is_none() && idx > 0 && opens > closes {
-            let is_go_closure = lang == Language::Go
-                && (trimmed.contains("= func(")
-                    || trimmed.contains("return ") && trimmed.contains("func(")
-                    || trimmed.contains(", func(")
-                    || trimmed.contains("(func("));
+            let is_go_closure = lang == Language::Go && trimmed.contains("func(");
             let is_rust_closure = lang == Language::Rust
                 && (trimmed.contains("move ||")
                     || trimmed.contains("|| {")
@@ -481,6 +512,14 @@ fn analyze_function_locks(
             depth = depth_after;
             if depth <= cd {
                 closure_depth = None;
+            }
+            continue;
+        }
+        // Skip statements inside `if (pthread_mutex_lock(&m) != 0) { return; }` failure branch (GAP-132).
+        if let Some(fd) = failed_lock_branch_depth {
+            depth = depth_after;
+            if depth <= fd {
+                failed_lock_branch_depth = None;
             }
             continue;
         }
@@ -700,11 +739,16 @@ fn analyze_function_locks(
             for cap in pthread_lock_re().captures_iter(trimmed) {
                 let norm = norm_lock_name_with_owner(&cap[1], enclosing_type.as_deref());
                 if !norm.is_empty() && !is_ignored_stdio_lock(&norm) {
+                    let is_err_check_if = (trimmed.starts_with("if ") || trimmed.starts_with("if("))
+                        && (trimmed.contains("!= 0") || trimmed.contains("< 0"));
+                    if is_err_check_if && opens > closes {
+                        failed_lock_branch_depth = Some(depth);
+                    }
                     newly_acquired.push(ActiveLock {
                         norm_name: norm,
                         guard_var: None,
                         line: ln,
-                        scope_depth: stmt_depth,
+                        scope_depth: if is_err_check_if { depth } else { stmt_depth },
                         is_manual_unlock: true,
                         is_shared_read: false,
                     });
@@ -719,10 +763,37 @@ fn analyze_function_locks(
                 {
                     continue;
                 }
+                let raw_recv = &cap[2];
+                let method_name = &cap[3];
+                // Python `asyncio.Lock()` / `threading.Lock()` / `threading.RLock()` are constructors, not acquisitions (GAP-127).
+                if lang == Language::Python && matches!(method_name, "Lock" | "RLock") {
+                    continue;
+                }
+                // C++ `std::mutex::lock()` returns void; any `.lock()` whose return value is used is `std::weak_ptr::lock()` (GAP-111).
+                if lang == Language::Cpp
+                    && method_name == "lock"
+                    && (trimmed.contains('=')
+                        || trimmed.starts_with("if ")
+                        || trimmed.starts_with("if(")
+                        || trimmed.starts_with("return ")
+                        || trimmed.contains("->"))
+                {
+                    continue;
+                }
                 let guard_var = cap.get(1).map(|m| m.as_str().to_string());
-                // Skip Rust `let _ = mutex.lock()` (temporary guard dropped immediately at `;`)
-                if lang == Language::Rust && guard_var.as_deref() == Some("_") {
-                    let norm = norm_lock_name_with_owner(&cap[2], enclosing_type.as_deref());
+                // Skip Rust temporary lock guards dropped at statement/condition end:
+                // `let _ = mu.lock()`, `if self.x.read().unwrap().is_empty()`, `*mu.lock().unwrap()`, `let v = *mu.lock().unwrap();` (GAP-125).
+                let is_rust_temp_guard = lang == Language::Rust
+                    && (guard_var.is_none()
+                        || guard_var.as_deref() == Some("_")
+                        || trimmed.contains(&format!("*{}", raw_recv))
+                        || trimmed.contains("= *")
+                        || trimmed.ends_with(".len();")
+                        || trimmed.ends_with(".is_empty();")
+                        || trimmed.ends_with(".clone();")
+                        || trimmed.ends_with(".copied();"));
+                if is_rust_temp_guard {
+                    let norm = norm_lock_name_with_owner(raw_recv, enclosing_type.as_deref());
                     if !norm.is_empty()
                         && !is_ignored_stdio_lock(&norm)
                         && let Some(sym) = sym_opt.as_deref_mut()
@@ -732,8 +803,6 @@ fn analyze_function_locks(
                     continue;
                 }
                 // Avoid matching unlock/deadlock/block calls or non-lock stream `.read()`/`.write()` accidentally
-                let raw_recv = &cap[2];
-                let method_name = &cap[3];
                 if raw_recv.ends_with(".unlock")
                     || !is_plausible_lock_method(method_name, raw_recv, file_uses_rwlock)
                 {
@@ -1132,6 +1201,9 @@ fn is_handle_null_err_guard(line: &str, var: &str) -> bool {
         || low.contains(&format!("{} < 0", vlow))
         || low.contains(&format!("{} <= -1", vlow))
         || low.contains(&format!("{} == -1", vlow))
+        || low.contains(&format!("{} == pginvalid_socket", vlow))
+        || low.contains(&format!("{} == invalid_socket", vlow))
+        || low.contains(&format!("{} == invalid_handle_value", vlow))
         || low.contains(&format!("{} == none", vlow))
         || low.contains("err != nil")
         || low.contains("err != null"))
@@ -1147,6 +1219,12 @@ fn extract_raw_handle_var(lang: Language, trimmed: &str) -> Option<&str> {
             || trimmed.contains("shared_ptr")
             || trimmed.contains("make_unique")
             || trimmed.contains("make_shared")
+            || trimmed.contains("_cleanup_")
+            || trimmed.contains("cleanup(")
+            || trimmed.contains(".socket(")
+            || trimmed.contains("->socket(")
+            || trimmed.contains("::socket(")
+            || trimmed.contains("socket().")
         {
             return None;
         }
@@ -1231,18 +1309,28 @@ fn analyze_function_leaks(
         let rest_low = rest_joined.to_ascii_lowercase();
         let var_low = var.to_ascii_lowercase();
 
-        // Ownership transfer check: returning handle or storing it in struct/field -> SAFE
-        if rest_lines.iter().any(|l| {
-            let lt = l.trim();
-            (lt.starts_with("return ")
-                && lt
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|tok| tok == var))
-                || lt.contains(&format!("->{} =", var))
-                || lt.contains(&format!("= {};", var))
-                || lt.contains(&format!("this.{} =", var))
-                || lt.contains(&format!("self.{} =", var))
-        }) {
+        // Ownership transfer check: returning handle or storing it in struct/field -> SAFE (GAP-134)
+        let go_struct_field_transfer = lang == Language::Go
+            && rest_low.contains("return ")
+            && rest_lines.iter().any(|l| {
+                let lt = l.trim();
+                lt.contains(&format!(": {},", var))
+                    || lt.contains(&format!(": {}}}", var))
+                    || lt.ends_with(&format!(": {}", var))
+            });
+        if go_struct_field_transfer
+            || rest_lines.iter().any(|l| {
+                let lt = l.trim();
+                (lt.starts_with("return ")
+                    && lt
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|tok| tok == var))
+                    || lt.contains(&format!("->{} =", var))
+                    || lt.contains(&format!("= {};", var))
+                    || lt.contains(&format!("this.{} =", var))
+                    || lt.contains(&format!("self.{} =", var))
+            })
+        {
             continue;
         }
 
@@ -1304,17 +1392,24 @@ fn analyze_function_leaks(
                 && (trimmed.contains("== -1")
                     || trimmed.contains("< 0")
                     || trimmed.contains("== NULL")
-                    || trimmed.contains("== nullptr"));
+                    || trimmed.contains("== nullptr")
+                    || trimmed.contains("PGINVALID_SOCKET")
+                    || trimmed.contains("INVALID_SOCKET")
+                    || trimmed.contains("err != nil"));
             for (r_off, rl) in rest_lines[..cidx].iter().enumerate() {
                 let rt = rl.trim();
-                if r_off <= 3 && is_handle_null_err_guard(rt, var) {
+                if r_off <= 8 && is_handle_null_err_guard(rt, var) {
                     continue;
                 }
-                if r_off <= 3
+                if r_off <= 8
                     && (rt.contains(&format!("!{}", var))
                         || rt.contains(&format!("{} == NULL", var))
                         || rt.contains(&format!("{} == nullptr", var))
                         || rt.contains(&format!("{} < 0", var))
+                        || rt.contains(&format!("{} == -1", var))
+                        || rt.contains("PGINVALID_SOCKET")
+                        || rt.contains("INVALID_SOCKET")
+                        || rt.contains("INVALID_HANDLE_VALUE")
                         || rt.contains("err != nil"))
                 {
                     in_open_err_check = true;
