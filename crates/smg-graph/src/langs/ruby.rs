@@ -73,6 +73,9 @@ const PROFILE: LangProfile = LangProfile {
     path_sanitizers: &[
         "file.basename",
         "file.expand_path",
+        ".to_i",
+        "integer(",
+        "float(",
         "cleanpath",
         "sanitize_filename",
     ],

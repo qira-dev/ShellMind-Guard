@@ -907,8 +907,19 @@ fn is_static_string_only_call(stmt: &str) -> bool {
     let Some(open) = stmt.find('(') else {
         return false;
     };
-    let before = stmt[..open].trim();
-    if before.contains(char::is_whitespace) || before.contains('$') || before.contains('[') {
+    let before_raw = stmt[..open].trim();
+    let rhs_expr = before_raw
+        .rsplit_once('=')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(before_raw);
+    let before = rhs_expr
+        .strip_prefix("await ")
+        .map(|s| s.trim())
+        .unwrap_or(rhs_expr);
+    if before.contains(char::is_whitespace)
+        || before.as_bytes().contains(&b'\x24')
+        || before.contains('[')
+    {
         return false;
     }
     let args = &stmt[open + 1..];
@@ -1180,6 +1191,13 @@ pub(crate) fn build_analyzed_symbol(
                 continue;
             }
             if is_static_string_only_call(stmt) {
+                continue;
+            }
+            // PHP `file_get_contents('php://input')` reads the constant HTTP request body stream, not a user-controlled path
+            if bit == TAINT_PATH
+                && (stmt_low.contains("file_get_contents('php://input'")
+                    || stmt_low.contains("file_get_contents(\"php://input\""))
+            {
                 continue;
             }
             // For shell-free `execve(path, argv, envp)` / `CreateProcess*(app, cmd, ...)`,

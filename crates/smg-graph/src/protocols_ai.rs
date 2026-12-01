@@ -189,17 +189,21 @@ fn scan_graphql_ws_grpc(
     low_full: &str,
     out: &mut Vec<LocalStaticFinding>,
 ) {
-    // 1. GraphQL Server setup checks
+    // 1. GraphQL Server setup checks (JS/TS Apollo/Yoga + Python Graphene/Strawberry/Ariadne/Flask-GraphQL)
     let is_gql_server = low_full.contains("apolloserver")
         || low_full.contains("createyoga(")
         || low_full.contains("graphqlhttp(")
         || low_full.contains("buildschema(")
-        || low_full.contains("makeexecutableschema");
+        || low_full.contains("makeexecutableschema")
+        || low_full.contains("graphene.schema(")
+        || low_full.contains("graphqlview.as_view(")
+        || low_full.contains("strawberry.schema(");
 
     if is_gql_server {
         for (idx, line) in lines.iter().enumerate() {
             let low = line.to_ascii_lowercase();
-            if low.contains("introspection:") && low.contains("true") {
+            if (low.contains("introspection:") || low.contains("graphiql=")) && low.contains("true")
+            {
                 let win_low = block_window(lines, idx, 3, 3).to_ascii_lowercase();
                 let gated_env = win_low.contains("node_env")
                     || win_low.contains("is_dev")
@@ -220,7 +224,7 @@ fn scan_graphql_ws_grpc(
                             SinkKind::Misconfiguration,
                             GuardKind::ConfigPolicy,
                             Confidence::Heuristic,
-                            "Disable `introspection` in production (`introspection: process.env.NODE_ENV !== 'production'`).",
+                            "Disable `introspection` / `graphiql` in production (`introspection: process.env.NODE_ENV !== 'production'`).",
                         ),
                     );
                 }
@@ -229,6 +233,9 @@ fn scan_graphql_ws_grpc(
             if low.contains("new apolloserver(")
                 || low.contains("createyoga(")
                 || low.contains("graphqlhttp(")
+                || low.contains("graphene.schema(")
+                || low.contains("graphqlview.as_view(")
+                || low.contains("strawberry.schema(")
             {
                 let win_low = block_window(lines, idx, 6, 12).to_ascii_lowercase();
                 let has_depth_guard = win_low.contains("depthlimit")
@@ -563,7 +570,11 @@ fn scan_oauth_pkce_state_redirect(
         let low = line.to_ascii_lowercase();
         // OAuth2 Authorization URL construction without `state` or `code_challenge` (PKCE)
         if low.contains("response_type")
-            && low.contains("code")
+            && !low.contains("unsupported_response_type")
+            && (low.contains("\"code\"")
+                || low.contains("'code'")
+                || low.contains("=code")
+                || low.contains(".code"))
             && (low.contains("authorize")
                 || low.contains("client_id")
                 || block_window(lines, idx, 4, 4)

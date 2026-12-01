@@ -945,7 +945,9 @@ fn scan_swift_mobile(
                 ));
             }
         }
-        if trimmed.contains("kSecAttrAccessibleAlways") {
+        if trimmed.contains("kSecAttrAccessibleAlways")
+            || trimmed.contains("kSecAttrAccessibleAlwaysThisDeviceOnly")
+        {
             out.push(make_phase9_finding(
                 "SMG-MOB-STORAGE",
                 "HIGH",
@@ -957,6 +959,20 @@ fn scan_swift_mobile(
                 GuardKind::MobilePolicy,
                 Confidence::Confirmed,
                 "Use `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` or `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.",
+            ));
+        }
+        if trimmed.contains("UIWebView") && !trimmed.starts_with("//") {
+            out.push(make_phase9_finding(
+                "SMG-MOB-IPC",
+                "HIGH",
+                "Deprecated `UIWebView` lacks WKWebView out-of-process sandboxing and modern security controls".into(),
+                rel_path,
+                ln,
+                "UIWebView",
+                SinkKind::MobileSecurity,
+                GuardKind::MobilePolicy,
+                Confidence::Confirmed,
+                "Migrate from deprecated `UIWebView` to `WKWebView` with strict navigation policy and disabled file URL access.",
             ));
         }
         if low.contains("allowfileaccessfromfileurls") && low.contains("true") {

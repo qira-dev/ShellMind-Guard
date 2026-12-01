@@ -720,28 +720,47 @@ fn has_nested_quantifier_redos(pat: &str) -> bool {
             }
             b')' => {
                 let (inner_has_quant, is_non_bt) = stack.pop().unwrap_or((false, false));
-                let next_is_unbounded_quant = match bytes.get(i + 1) {
-                    Some(b'+' | b'*') => true,
-                    Some(b'{') => bytes[i + 1..]
-                        .iter()
-                        .position(|&c| c == b'}')
-                        .and_then(|cl| std::str::from_utf8(&bytes[i + 2..i + 1 + cl]).ok())
-                        .is_some_and(|inner| {
-                            inner.split_once(',').is_some_and(|(_, max_s)| {
-                                max_s.trim().is_empty()
-                                    || max_s.trim().parse::<usize>().is_ok_and(|n| n > 3)
-                            })
-                        }),
-                    _ => false,
+                // PCRE possessive quantifiers (`++`, `*+`) disable backtracking completely
+                let next_is_possessive = matches!(bytes.get(i + 1), Some(b'+' | b'*'))
+                    && bytes.get(i + 2) == Some(&b'+');
+                // Delimiter-bounded negated class like `(\[[^\]]+\])+` has a unique deterministic parse
+                let is_delim_bounded = i >= 6
+                    && bytes[..i].ends_with(b"\\]")
+                    && bytes[..i].windows(3).any(|w| w == b"[^\\");
+                let next_is_unbounded_quant = if next_is_possessive || is_delim_bounded {
+                    false
+                } else {
+                    match bytes.get(i + 1) {
+                        Some(b'+' | b'*') => true,
+                        Some(b'{') => bytes[i + 1..]
+                            .iter()
+                            .position(|&c| c == b'}')
+                            .and_then(|cl| std::str::from_utf8(&bytes[i + 2..i + 1 + cl]).ok())
+                            .is_some_and(|inner| {
+                                inner.split_once(',').is_some_and(|(_, max_s)| {
+                                    max_s.trim().is_empty()
+                                        || max_s.trim().parse::<usize>().is_ok_and(|n| n > 3)
+                                })
+                            }),
+                        _ => false,
+                    }
                 };
                 if !is_non_bt && inner_has_quant && next_is_unbounded_quant {
                     return true;
                 }
-                if inner_has_quant && let Some(top) = stack.last_mut() {
+                if inner_has_quant
+                    && !next_is_possessive
+                    && let Some(top) = stack.last_mut()
+                {
                     top.0 = true;
                 }
             }
             b'+' | b'*' => {
+                // Skip PCRE possessive `++` / `*+`
+                if bytes.get(i + 1) == Some(&b'+') {
+                    i += 2;
+                    continue;
+                }
                 if let Some(top) = stack.last_mut() {
                     top.0 = true;
                 }

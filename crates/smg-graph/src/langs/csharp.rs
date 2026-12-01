@@ -62,6 +62,7 @@ pub(crate) const PROFILE: LangProfile = LangProfile {
         "htmlencoder.",
         "httputility.htmlencode(",
         "webutility.htmlencode(",
+        "htmlencode(",
     ],
     ownership_markers: &["user.identity", "claimtypes.nameidentifier"],
     db_write_sinks: &[

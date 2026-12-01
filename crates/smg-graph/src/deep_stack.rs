@@ -1172,6 +1172,34 @@ fn is_mass_assignment_line(
     {
         return true;
     }
+    // Skip plain Python dict `.update(...)` on non-ORM variables (`extra_params.update(...)`, `headers.update(...)`)
+    if let Some(pos) = low.find(".update(") {
+        let recv = low[..pos]
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if matches!(
+            recv,
+            "params"
+                | "extra_params"
+                | "kwargs"
+                | "options"
+                | "headers"
+                | "config"
+                | "metadata"
+                | "context"
+                | "dict"
+                | "data"
+                | "result"
+                | "payload"
+                | "env"
+        ) || recv.ends_with("_params")
+            || recv.ends_with("_dict")
+            || recv.ends_with("_map")
+        {
+            return false;
+        }
+    }
     for marker in [
         ".create(",
         ".create!(",
