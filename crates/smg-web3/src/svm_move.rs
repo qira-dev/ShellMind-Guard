@@ -572,6 +572,8 @@ fn inspect_solana_instruction_fn(
         if (line.contains("invoke(")
             || line.contains("invoke_signed(")
             || line.contains("CpiContext::new("))
+            && !line.contains("native_invoke(")
+            && !line.contains("native_invoke_signed(")
             && !smg_graph::taint::is_pattern_matcher_or_doc_line(line)
             && !line.contains("\"invoke(\"")
             && !line.contains("\"invoke_signed(\"")
@@ -585,6 +587,12 @@ fn inspect_solana_instruction_fn(
                 cpi_targets_validated_program_field(&cpi_window, &active_validated_fields);
             if !field_validated
                 && !cpi_window.contains("Program<'info")
+                && !cpi_window.contains("Interface<'info")
+                && !cpi_window.contains("TokenInterface")
+                && !cpi_window.contains("token_interface::")
+                && !cpi_window.contains("system_instruction::")
+                && !cpi_window.contains("spl_token::instruction::")
+                && !cpi_window.contains("spl_associated_token_account::instruction::")
                 && !cpi_window.contains("check_program_account")
                 && !cpi_window.contains("::ID")
                 && !cpi_window.contains("::id()")
@@ -772,14 +780,15 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
                 });
             }
 
-            // 2. Capability struct (`*Cap`, `*AdminCap`, `*OwnerCap`) must NOT have `copy` or unrestricted `store`
+            // 2. Capability struct (`*Cap`, `*AdminCap`, `*OwnerCap`) must NOT have `copy`
+            // (Sui Move `has key, store` without `copy` is the standard transferable object capability pattern — GAP-105).
             let is_cap = sname.ends_with("Cap") || sname_low.ends_with("_cap");
-            if is_cap && (abilities.contains(&"copy") || abilities.contains(&"store")) {
+            if is_cap && abilities.contains(&"copy") {
                 findings.push(LocalStaticFinding {
                     rule_id: "SMG-WEB3-MOVE".into(),
-                    severity: "HIGH".into(),
+                    severity: "CRITICAL".into(),
                     title: format!(
-                        "Move capability struct `{sname}` declares `copy`/`store` ability — privilege object can be duplicated or freely transferred via `public_transfer`"
+                        "Move capability struct `{sname}` declares `copy` ability — privilege object can be duplicated arbitrarily"
                     ),
                     rel_path: rel_path.into(),
                     line: idx + 1,
@@ -787,7 +796,7 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
                     sink_kind: SinkKind::AuthMutation,
                     missing_guard: GuardKind::Auth,
                     confidence: Confidence::Confirmed,
-                    remediation: "Restrict admin/treasury capabilities to `has key` only (omit `copy` and `store`) and gate transfers through explicit module-owned rotation functions.".into(),
+                    remediation: "Remove `copy` from Move capability structs (`has key` or `has key, store`) so capabilities remain linear unique objects.".into(),
                 });
             }
         }

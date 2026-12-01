@@ -359,7 +359,7 @@ pub fn scan_web3_repo_with_options(
             "SMG-MOVE-ABILITY-LEAK" => "MOVE_ABILITY",
             "SMG-WEB3-MOVE"
                 if f.title.contains("declares `drop`/`copy`")
-                    || f.title.contains("declares `copy`/`store`") =>
+                    || f.title.contains("declares `copy`") =>
             {
                 "MOVE_ABILITY"
             }
@@ -367,6 +367,8 @@ pub fn scan_web3_repo_with_options(
             "SMG-WEB3-MOVE" if f.title.starts_with("Unprotected Move privileged function") => {
                 "MOVE_ENTRY_AUTH"
             }
+            "SMG-WEB3-ORACLE-STALE" => "CHAINLINK_ORACLE",
+            "SMG-WEB3-ORACLE" if f.title.contains("latestRoundData") => "CHAINLINK_ORACLE",
             other => other,
         }
     }
@@ -375,6 +377,7 @@ pub fn scan_web3_repo_with_options(
             ("SOL_CPI", "SMG-SOL-ARBITRARY-CPI") => 2,
             ("SOL_PDA", "SMG-SOL-PDA-NONCANONICAL") => 2,
             ("MOVE_ABILITY" | "MOVE_ENTRY_AUTH", "SMG-WEB3-MOVE") => 2,
+            ("CHAINLINK_ORACLE", "SMG-WEB3-ORACLE-STALE") => 2,
             _ => 1,
         }
     }
@@ -390,8 +393,18 @@ pub fn scan_web3_repo_with_options(
     for mut f in all_findings {
         f.rel_path = smg_core::normalize_rel_path_posix_nfc(&f.rel_path);
         let family = web3_dedup_family(&f).to_string();
-        let key = (family.clone(), f.rel_path.clone(), f.line);
-        if let Some(&idx) = best_by_key.get(&key) {
+        let existing_idx = if family == "CHAINLINK_ORACLE" {
+            // Pair `SMG-WEB3-ORACLE` (fn header line) and `SMG-WEB3-ORACLE-STALE` (latestRoundData call line) in the same function (GAP-102).
+            deduped.iter().position(|prev| {
+                web3_dedup_family(prev) == "CHAINLINK_ORACLE"
+                    && prev.rel_path == f.rel_path
+                    && prev.line.abs_diff(f.line) <= 25
+            })
+        } else {
+            let key = (family.clone(), f.rel_path.clone(), f.line);
+            best_by_key.get(&key).copied()
+        };
+        if let Some(idx) = existing_idx {
             let new_key = (
                 severity_rank(&f.severity),
                 conf_rank(f.confidence),
@@ -406,6 +419,7 @@ pub fn scan_web3_repo_with_options(
                 deduped[idx] = f;
             }
         } else {
+            let key = (family.clone(), f.rel_path.clone(), f.line);
             best_by_key.insert(key, deduped.len());
             deduped.push(f);
         }
@@ -958,7 +972,7 @@ pub fn withdraw(ctx: Context<WithdrawAccounts>) -> Result<()> {
         let move_src = r#"
 module defi::pool {
     public struct FlashLoanReceipt has drop { amount: u64 }
-    public struct AdminCap has key, store { id: u64 }
+    public struct AdminCap has key, copy { id: u64 }
     public struct SafeCap has key { id: u64 }
     public struct SafeReceipt { amount: u64 }
 }
@@ -1073,6 +1087,185 @@ module wormhole::fee_collector {
             entry_hits.len(),
             1,
             "Unprotected Move entry must emit exactly 1 deduplicated finding: {entry_hits:#?}"
+        );
+    }
+
+    #[test]
+    fn test_wave2_batch_h_web3_precision_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "smg_wave2_batch_h_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("contracts")).unwrap();
+        std::fs::create_dir_all(dir.join("programs/bpf_loader/src")).unwrap();
+        std::fs::create_dir_all(dir.join("sources")).unwrap();
+
+        // GAP-98 + GAP-99 + GAP-100 + GAP-101 + GAP-102 + GAP-103 (Solidity)
+        let sol_safe = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.25;
+import "../interfaces/IERC4626.sol";
+
+abstract contract CometInterface {
+    function pause(bool supplyPaused) virtual external;
+}
+
+contract SafeProtocol is Initializable {
+    address public deployer;
+    uint256 public version;
+    uint256 public slot0;
+
+    function initialize() external proxied initializer {
+        if (msg.sender != deployer) revert InvalidInitializer();
+        if (version != 0) revert AlreadyInitialized();
+        version = 1;
+    }
+
+    function transferOwnership(address newOwner) public override {
+        Ownable2StepUpgradeable.transferOwnership(newOwner);
+    }
+
+    function pause() external {
+        _assertOnlyGuardian();
+    }
+
+    function multicall(bytes[] calldata data) external returns (bytes[] memory results) {
+        for (uint256 i = 0; i < data.length; i++) {
+            (bool ok, bytes memory res) = address(this).delegatecall(data[i]);
+            require(ok);
+            results[i] = res;
+        }
+    }
+
+    function mint(uint256 mintAmount) external returns (uint256) {
+        return mintInternal(mintAmount);
+    }
+
+    function validateSequencerUp(AggregatorV3Interface sequencerUptimeFeed) external view {
+        (, int256 answer,,,) = sequencerUptimeFeed.latestRoundData();
+        require(answer == 0, "Sequencer down");
+    }
+
+    function readVaultPrice(IERC4626 vault) external view returns (uint256) {
+        return vault.convertToAssets(1e18);
+    }
+}
+
+contract OptimismMintableERC721Factory {
+    address public bridge;
+}
+contract OptimismMintableERC721 {
+    uint256 public totalSupply;
+}
+"#;
+        // Also verify Chainlink oracle dedup on genuinely stale feed (must emit 1 finding, not 2)
+        let sol_stale_oracle = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+contract StaleOracleReader {
+    function getPrice(AggregatorV3Interface feed) external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        return answer;
+    }
+}
+"#;
+        // GAP-104: Solana validator `native_invoke_signed`, `system_instruction::transfer`, and Anchor `token_interface::transfer_checked`
+        let solana_safe = r#"
+use anchor_lang::prelude::*;
+use anchor_spl::token_interface::{self, TokenInterface, TransferChecked};
+use solana_program::system_instruction;
+
+pub fn runtime_transfer(invoke_context: &mut InvokeContext) {
+    let ix = system_instruction::transfer(&from, &to, 100);
+    invoke_context.native_invoke_signed(ix, &[]).unwrap();
+}
+
+pub fn drift_transfer<'info>(
+    token_program: Interface<'info, TokenInterface>,
+    cpi_accounts: TransferChecked<'info>,
+) -> Result<()> {
+    let cpi_ctx = CpiContext::new(token_program.to_account_info(), cpi_accounts);
+    token_interface::transfer_checked(cpi_ctx, 100, 6)
+}
+"#;
+        // GAP-105: Sui Move `has key, store` transferable capabilities (TreasuryCap, DenyCap)
+        let sui_move_safe = r#"
+module sui::coin {
+    public struct TreasuryCap<phantom T> has key, store {
+        id: UID,
+        total_supply: u64,
+    }
+    public struct DenyCap<phantom T> has key, store {
+        id: UID,
+    }
+}
+"#;
+
+        std::fs::write(dir.join("contracts/SafeProtocol.sol"), sol_safe).unwrap();
+        std::fs::write(dir.join("contracts/StaleOracleReader.sol"), sol_stale_oracle).unwrap();
+        std::fs::write(dir.join("programs/bpf_loader/src/lib.rs"), solana_safe).unwrap();
+        std::fs::write(dir.join("sources/coin.move"), sui_move_safe).unwrap();
+
+        let files = vec![
+            IndexedFile {
+                rel_path: "contracts/SafeProtocol.sol".into(),
+                abs_path: dir.join("contracts/SafeProtocol.sol"),
+                language: Language::Solidity,
+                size_bytes: sol_safe.len() as u64,
+                blake3_hash: String::new(),
+                mtime_ns: 0,
+                cached_bytes: Some(sol_safe.as_bytes().to_vec()),
+            },
+            IndexedFile {
+                rel_path: "contracts/StaleOracleReader.sol".into(),
+                abs_path: dir.join("contracts/StaleOracleReader.sol"),
+                language: Language::Solidity,
+                size_bytes: sol_stale_oracle.len() as u64,
+                blake3_hash: String::new(),
+                mtime_ns: 0,
+                cached_bytes: Some(sol_stale_oracle.as_bytes().to_vec()),
+            },
+            IndexedFile {
+                rel_path: "programs/bpf_loader/src/lib.rs".into(),
+                abs_path: dir.join("programs/bpf_loader/src/lib.rs"),
+                language: Language::Rust,
+                size_bytes: solana_safe.len() as u64,
+                blake3_hash: String::new(),
+                mtime_ns: 0,
+                cached_bytes: Some(solana_safe.as_bytes().to_vec()),
+            },
+            IndexedFile {
+                rel_path: "sources/coin.move".into(),
+                abs_path: dir.join("sources/coin.move"),
+                language: Language::Move,
+                size_bytes: sui_move_safe.len() as u64,
+                blake3_hash: String::new(),
+                mtime_ns: 0,
+                cached_bytes: Some(sui_move_safe.as_bytes().to_vec()),
+            },
+        ];
+
+        let hits = scan_web3_repo(&dir, &files, true);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Zero FPs on SafeProtocol.sol, Solana runtime/token_interface, and Sui Move `has key, store` caps
+        let safe_fps: Vec<_> = hits
+            .iter()
+            .filter(|h| h.rel_path != "contracts/StaleOracleReader.sol")
+            .collect();
+        assert!(
+            safe_fps.is_empty(),
+            "Batch H safe Solidity/Solana/Move patterns must produce zero FPs: {safe_fps:#?}"
+        );
+
+        // Exactly 1 deduplicated finding on StaleOracleReader.sol (GAP-102)
+        let oracle_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| h.rel_path == "contracts/StaleOracleReader.sol")
+            .collect();
+        assert_eq!(
+            oracle_hits.len(),
+            1,
+            "Stale Chainlink oracle must emit exactly 1 deduplicated finding: {oracle_hits:#?}"
         );
     }
 }

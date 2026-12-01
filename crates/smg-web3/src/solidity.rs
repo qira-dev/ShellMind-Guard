@@ -431,7 +431,13 @@ fn walk_fn_body_depth(
             if let Some((callback_risk, kind)) = classify_external_call(node, src) {
                 if kind == "delegatecall" {
                     let full = node_txt(node, src);
-                    if !has_auth_guard_in_fn {
+                    // Exempt standard self-multicall `address(this).delegatecall(...)` (GAP-99)
+                    let is_self_multicall = full
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .contains("address(this).delegatecall(");
+                    if !has_auth_guard_in_fn && !is_self_multicall {
                         unsafe_dcall.push((line, full.to_string()));
                     }
                 }
@@ -534,6 +540,20 @@ fn has_caller_auth_tokens(text: &str) -> bool {
     let low = stripped.to_ascii_lowercase();
     if low.contains("_checkowner")
         || low.contains("_checkrole")
+        || low.contains("_checkadmin")
+        || low.contains("_checkguardian")
+        || low.contains("_assertonly")
+        || low.contains("assertonly")
+        || low.contains("_requireonly")
+        || low.contains("_onlyowner")
+        || low.contains("_onlyadmin")
+        || low.contains("ownable2stepupgradeable.")
+        || low.contains("ownableupgradeable.")
+        || low.contains("ownable.")
+        || low.contains("super.transferownership(")
+        || low.contains("super.pause(")
+        || low.contains("super.unpause(")
+        || low.contains("super.upgradeto")
         || low.contains("hasrole(")
         || low.contains("onlyowner")
         || low.contains("onlyrole")
@@ -1089,7 +1109,14 @@ fn extract_contract(
         f.ops = expanded;
     }
 
-    let is_proxy_like = (stripped_contract.contains("delegatecall")
+    let has_non_self_delegatecall = stripped_contract.contains("delegatecall")
+        && stripped_contract
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace("address(this).delegatecall(", "")
+            .contains("delegatecall");
+    let is_proxy_like = (has_non_self_delegatecall
         && kind == ContractKind::Contract)
         || name.contains("Proxy")
         || bases.iter().any(|b| b.contains("Proxy"));
@@ -1461,7 +1488,7 @@ fn check_initializer_and_admin_access(
     rel_path: &str,
     findings: &mut Vec<LocalStaticFinding>,
 ) {
-    if is_view_or_pure {
+    if is_view_or_pure || f.body_text.trim().is_empty() {
         return;
     }
     let low = f.name.to_ascii_lowercase();
@@ -1469,6 +1496,8 @@ fn check_initializer_and_admin_access(
     if is_initializer {
         let guarded = has_auth
             || f.body_text.contains("initialized")
+            || f.body_text.contains("AlreadyInitialized")
+            || f.body_text.contains("InvalidInitialization")
             || f.body_text.contains("_initializing")
             || f.body_text.contains("_disableInitializers")
             || (f.body_text.contains("require(")
@@ -1522,10 +1551,22 @@ fn check_initializer_and_admin_access(
         }
     }
 
+    let body_low_mint = f.body_text.to_ascii_lowercase();
+    let cname_low = c.name.to_ascii_lowercase();
     let is_amm_lp_mint = low == "mint"
-        && (f.body_text.to_ascii_lowercase().contains("mintcallback")
-            || c.name.to_ascii_lowercase().contains("pool")
-            || c.name.to_ascii_lowercase().contains("pair"));
+        && (body_low_mint.contains("mintcallback")
+            || body_low_mint.contains("mintinternal(")
+            || body_low_mint.contains("dotransferin(")
+            || body_low_mint.contains("transferfrom(")
+            || body_low_mint.contains("safetransferfrom(")
+            || body_low_mint.contains("_deposit(")
+            || body_low_mint.contains("netsy")
+            || body_low_mint.contains("netpt")
+            || cname_low.contains("pool")
+            || cname_low.contains("pair")
+            || cname_low.contains("market")
+            || cname_low.contains("cerc20")
+            || cname_low.contains("ctoken"));
     let is_privileged_name = (matches!(
         low.as_str(),
         "setowner"
@@ -1871,7 +1912,7 @@ fn check_math_and_oracle_inside_fn(
     }
 
     // D. Oracle Staleness & Flash-loan Manipulable Spot Reserves
-    if body.contains("latestRoundData(") {
+    if body.contains("latestRoundData(") && !low.contains("sequencer") && !fn_low.contains("sequencer") {
         let has_updated = low.contains("updatedat") || low.contains("timestamp");
         let has_pos_price = low.contains("> 0") || low.contains("<= 0") || low.contains("!= 0");
         let round_id_bound = low.contains("uint80 roundid") || low.contains("(roundid,");

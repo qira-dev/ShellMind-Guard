@@ -226,23 +226,36 @@ pub fn analyze_solidity_ultra_depth(
         && !stripped.contains("require(_implementation() == address(0))")
         && stripped.contains("function initialize")
     {
-        let init_line = lines
+        let init_idx = lines
             .iter()
             .position(|l| l.contains("function initialize"))
-            .map(|i| i + 1)
-            .unwrap_or(1);
-        findings.push(mk_web3_finding(
-            "SMG-WEB3-UUPS-UNINIT",
-            "CRITICAL",
-            "Upgradeable implementation defines `initialize()` without `_disableInitializers()` in constructor (uninitialized implementation takeover)".into(),
-            rel_path,
-            init_line,
-            "initialize",
-            SinkKind::AuthMutation,
-            GuardKind::Auth,
-            Confidence::Confirmed,
-            "Add `constructor() { _disableInitializers(); }` to lock the implementation contract against direct initialization.",
-        ));
+            .unwrap_or(0);
+        let init_line = init_idx + 1;
+        let init_end = (init_idx + 15).min(lines.len());
+        let init_win_low = lines[init_idx..init_end].join("\n").to_ascii_lowercase();
+        let has_init_caller_or_proxy_guard = init_win_low.contains("proxied")
+            || init_win_low.contains("onlydelegated")
+            || init_win_low.contains("onlydelegatecall")
+            || (init_win_low.contains("only") && init_win_low.contains("factory"))
+            || init_win_low.contains("onlyowner")
+            || init_win_low.contains("onlyadmin")
+            || init_win_low.contains("onlygovernance")
+            || init_win_low.contains("invalidinitializer")
+            || (init_win_low.contains("msg.sender") && init_win_low.contains("deployer"));
+        if !has_init_caller_or_proxy_guard {
+            findings.push(mk_web3_finding(
+                "SMG-WEB3-UUPS-UNINIT",
+                "CRITICAL",
+                "Upgradeable implementation defines `initialize()` without `_disableInitializers()` in constructor (uninitialized implementation takeover)".into(),
+                rel_path,
+                init_line,
+                "initialize",
+                SinkKind::AuthMutation,
+                GuardKind::Auth,
+                Confidence::Confirmed,
+                "Add `constructor() { _disableInitializers(); }` to lock the implementation contract against direct initialization.",
+            ));
+        }
     }
 
     // 2. Implementation contract containing `selfdestruct` or unguarded `delegatecall`
@@ -356,9 +369,11 @@ pub fn analyze_solidity_ultra_depth(
     // 5. Chainlink `latestRoundData()` missing staleness / non-positive / round completeness checks
     for (idx, line) in lines.iter().enumerate() {
         let trimmed_line = line.trim();
+        let prev_start = idx.saturating_sub(4);
+        let prev_win_low = lines[prev_start..=idx].join("\n").to_ascii_lowercase();
         if line.contains("latestRoundData(")
             && !trimmed_line.starts_with("function ")
-            && !line.to_ascii_lowercase().contains("sequencer")
+            && !prev_win_low.contains("sequencer")
         {
             let end = (idx + 15).min(lines.len());
             let window = lines[idx..end].join("\n");
@@ -395,9 +410,16 @@ pub fn analyze_solidity_ultra_depth(
     } else {
         lines.iter().any(|l| l.trim().starts_with("contract "))
     };
-    let is_erc4626 = has_concrete_contract
-        && (stripped.contains("ERC4626")
-            || (stripped.contains("convertToShares") && stripped.contains("totalAssets")));
+    let inherits_erc4626 = lines.iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("contract ")
+            && t.contains(" is ")
+            && t.contains("ERC4626")
+            && !t.contains("IERC4626")
+    });
+    let implements_vault_math =
+        stripped.contains("function convertToShares(") && stripped.contains("function totalAssets(");
+    let is_erc4626 = has_concrete_contract && (inherits_erc4626 || implements_vault_math);
     if is_erc4626 {
         let has_mitigation = stripped.contains("_decimalsOffset")
             || stripped.contains("MINIMUM_LIQUIDITY")
@@ -540,6 +562,8 @@ pub fn analyze_solana_pda_depth_with_ctx(
 
         // 3. Arbitrary CPI via `invoke` / `invoke_signed` without verifying target program_id
         if (trimmed.contains("invoke(") || trimmed.contains("invoke_signed("))
+            && !trimmed.contains("native_invoke(")
+            && !trimmed.contains("native_invoke_signed(")
             && !trimmed.starts_with("fn ")
         {
             let win_start = idx.saturating_sub(15);
@@ -551,7 +575,13 @@ pub fn analyze_solana_pda_depth_with_ctx(
             ) || window.contains("program_id ==")
                 || window.contains("key == &spl_token")
                 || window.contains("key == &system_program")
+                || window.contains("system_instruction::")
+                || window.contains("spl_token::instruction::")
+                || window.contains("spl_associated_token_account::instruction::")
+                || window.contains("token_interface::")
+                || window.contains("TokenInterface")
                 || window.contains("Program<'info,")
+                || window.contains("Interface<'info,")
                 || window.contains("check_program_account")
                 || window.contains("::ID")
                 || window.contains("::id()")

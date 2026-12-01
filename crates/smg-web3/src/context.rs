@@ -372,6 +372,12 @@ fn are_proxy_and_impl_paired(
     impl_path: &str,
     total_proxies: usize,
 ) -> bool {
+    // Factory contracts deploy child contracts; they are NOT delegatecall proxies for their child tokens (GAP-103).
+    if proxy_name.to_ascii_lowercase().ends_with("factory")
+        || impl_name.to_ascii_lowercase().ends_with("factory")
+    {
+        return false;
+    }
     if proxy_path == impl_path {
         return true;
     }
