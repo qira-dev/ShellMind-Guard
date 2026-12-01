@@ -13,20 +13,20 @@ class ShellmindGuard < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-aarch64.tar.gz"
-      sha256 "d0d8280dd8cfc2637861e7cc94ff49abc49a298100f2860eb3af8c629b708ab8"
+      sha256 "2b447d07f45e869067c35a05f65d20eac6425e845b9041879fd53289f169f238"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-x86_64.tar.gz"
-      sha256 "15e64246dc0d7d1abfc128386d5dc42d0af5862810646f3151789b24ef80adbd"
+      sha256 "e5dc2404ff8d330a16044fd7b73b0314cb23c192e8ae640095ef9d54fb84e5f3"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-aarch64.tar.gz"
-      sha256 "8899c6dc467a967b4e1b134b631ee8773de28ff769db7afe7f2b9cab1c58c482"
+      sha256 "b56ccd041088fddae9b6e2c67d08b98652c1c12eaa0e27afd2eadb27d437d0f0"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-x86_64.tar.gz"
-      sha256 "d0dd915d10bdce187918899504cc60b4d83be29506ac97ab9accde7bc3edb684"
+      sha256 "26442dfc3fac9684f45db3f8b622281c74c288657fc763c6ca5129b8fa09d629"
     end
   end
 
