@@ -1879,6 +1879,8 @@ pub fn solve_guard_lattice_with_slice_mode(
             && let Some((entry_name, mut witness)) = reconstruct_witness(&graph, &idor_parents, idx)
             && !is_public_route(&entry_name, public_routes)
             && !is_admin_route(&entry_name)
+            && !sym.name.to_ascii_lowercase().starts_with("admin")
+            && !sym.name.to_ascii_lowercase().contains("admin_")
         {
             if let Some(last) = witness.last_mut()
                 && let Some(ln) = sym.db_crud_line
@@ -2158,6 +2160,27 @@ pub fn solve_guard_lattice_with_slice_mode(
     }
 
     let mut deduped: Vec<LatticeFinding> = best_by_key.into_values().collect();
+    // Deduplicate identical intra-procedural redirect findings at the same `(rule_id, file, line)`
+    // emitted under both a nested route and its enclosing factory function (GAP-70).
+    let mut best_redirect_by_loc: HashMap<(String, usize), usize> = HashMap::new();
+    let mut keep_mask = vec![true; deduped.len()];
+    for (i, f) in deduped.iter().enumerate() {
+        if f.rule_id == "SMG-SSRF-REDIRECT" && !f.file.is_empty() && f.line > 0 {
+            let loc = (f.file.clone(), f.line);
+            if let Some(&prev_idx) = best_redirect_by_loc.get(&loc) {
+                if finding_priority(f) > finding_priority(&deduped[prev_idx]) {
+                    keep_mask[prev_idx] = false;
+                    best_redirect_by_loc.insert(loc, i);
+                } else {
+                    keep_mask[i] = false;
+                }
+            } else {
+                best_redirect_by_loc.insert(loc, i);
+            }
+        }
+    }
+    let mut keep_iter = keep_mask.into_iter();
+    deduped.retain(|_| keep_iter.next().unwrap_or(true));
     // Phase 12B (`P12-04`): Reverse-seeded CVE-only VEX reachability solver.
     // Only build `PackageImportIndex` and route-reachable symbol set when at least one `SMG-DEP-*`
     // advisory finding exists — wasting 0 work on clean lockfile dependencies.
@@ -3765,6 +3788,188 @@ paths:
                 .any(|f| f.sink_kind == SinkKind::CommandInjection),
             "Must report sink reachability cleanly through dense cycle: {:?}",
             res.findings
+        );
+    }
+
+    #[test]
+    fn test_wave2_batch_g_web_sast_precision_regressions() {
+        let cfg = ShellMindGuardConfig::default();
+
+        // GAP-85: WordPress `esc_html` / `esc_url` / `wp_kses_post` sanitize PHP XSS
+        let wp_php = r#"<?php
+function render_banner() {
+    $msg = $_GET['msg'];
+    echo esc_html($msg);
+    echo wp_kses_post($msg);
+}
+"#;
+        let s_wp = parse_file_ast(&make_indexed("wp-content/banner.php", Language::Php, wp_php), &cfg).unwrap();
+        let r_wp = solve_guard_lattice(&[s_wp]);
+        assert!(
+            !r_wp.findings.iter().any(|f| f.rule_id == "SMG-XSS-001"),
+            "WordPress esc_html/wp_kses_post must suppress PHP XSS FP: {:?}",
+            r_wp.findings
+        );
+
+        // GAP-86 + GAP-87 + GAP-88: Rails `null_session`, parameterized `.where`, symbol `.joins`, `DB.exec`, `Marshal.load(Marshal.dump)`
+        let rails_rb = r#"
+class ApiController < ActionController::Base
+  protect_from_forgery with: :null_session
+
+  def index
+    @items = Theme.joins(:parent_themes).where("name = ?", params[:q])
+    DB.exec("SELECT * FROM users WHERE id = :id", id: params[:id])
+    copy = Marshal.load(Marshal.dump(params[:cfg]))
+    render json: copy
+  end
+end
+"#;
+        let s_rb = parse_file_ast(&make_indexed("app/controllers/api_controller.rb", Language::Ruby, rails_rb), &cfg).unwrap();
+        let r_rb = solve_guard_lattice(&[s_rb]);
+        assert!(
+            !r_rb.findings.iter().any(|f| matches!(
+                f.rule_id.as_str(),
+                "SMG-CSRF-001" | "SMG-SQLI-001" | "SMG-CMDI-001" | "SMG-CMDI-DESER"
+            )),
+            "Safe Rails null_session, ActiveRecord, DB.exec, and Marshal.dump deep-copy must have zero FPs: {:?}",
+            r_rb.findings
+        );
+
+        // GAP-89: C# domain service `.GetAsync(Guid id)` must NOT trigger SSRF
+        let cs_src = r#"
+public class EmergencyController {
+    public async Task<object> Get(Guid id) {
+        return await _emergencyAccessService.GetAsync(id);
+    }
+}
+"#;
+        let s_cs = parse_file_ast(&make_indexed("src/Api/EmergencyController.cs", Language::CSharp, cs_src), &cfg).unwrap();
+        let r_cs = solve_guard_lattice(&[s_cs]);
+        assert!(
+            !r_cs.findings.iter().any(|f| f.rule_id == "SMG-SSRF-001"),
+            "C# service.GetAsync(Guid) must not trigger SSRF: {:?}",
+            r_cs.findings
+        );
+
+        // GAP-63 + GAP-64 + GAP-65 + GAP-67 + GAP-68 + GAP-69 + GAP-73 + GAP-80 (TS/TSX)
+        let ts_safe = r#"
+const CREDENTIALS_REGEXP = /^Basic (.+)$/;
+const LOCALE_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/;
+const HOST_RE = /^\w+([.-]\w+)*$/;
+const oauthClientConfig = {
+    client_id: "app-1",
+    response_types: ["code"],
+};
+export function parseHeader(req: any) {
+    const m = CREDENTIALS_REGEXP.exec(req.headers.authorization);
+    return m;
+}
+export function deleteItems(req: any, service: any) {
+    if (!Array.isArray(req.body)) throw new Error("bad");
+    return service.deleteMany(req.body);
+}
+export function fetchAccessRoles(knex: any) {
+    return knex.select("*").from("roles").where({ admin: true });
+}
+export function createCredentialAdapter(opts: any) {
+    const balance = opts.loadBalance;
+    return { update: () => balance };
+}
+export function withdrawMyChannelJoinRequest(req: any, db: any) {
+    return db.update({ status: "withdrawn" });
+}
+export function HydrationScript({ nonce, data }: any) {
+    return <script nonce={nonce} dangerouslySetInnerHTML={{ __html: escapeHtml(JSON.stringify(data)) }} />;
+}
+"#;
+        let s_ts = parse_file_ast(&make_indexed("src/safe_web.tsx", Language::TypeScript, ts_safe), &cfg).unwrap();
+        let r_ts = solve_guard_lattice(&[s_ts]);
+        assert!(
+            !r_ts.findings.iter().any(|f| matches!(
+                f.rule_id.as_str(),
+                "SMG-CMDI-001"
+                    | "SMG-XSS-001"
+                    | "SMG-DOS-001"
+                    | "SMG-SQLI-NOSQL"
+                    | "SMG-AUTH-PKCE"
+                    | "SMG-AUTH-001"
+                    | "SMG-RACE-001"
+            )),
+            "Batch G safe TS/TSX patterns must have zero FPs: {:?}",
+            r_ts.findings
+        );
+
+        // GAP-76 + GAP-79: Go `fetch(offset, limit)` callback & `sanitizeURI` redirect sanitizer
+        let go_safe = r#"package api
+func paginate(offset int, limit int, fetch func(int, int) []string) []string {
+    return fetch(offset, limit)
+}
+func handleRedirect(c Context) error {
+    target := sanitizeURI(c.QueryParam("next"))
+    return c.Redirect(302, target)
+}
+"#;
+        let s_go = parse_file_ast(&make_indexed("pkg/api/paginate.go", Language::Go, go_safe), &cfg).unwrap();
+        let r_go = solve_guard_lattice(&[s_go]);
+        assert!(
+            !r_go.findings.iter().any(|f| matches!(f.rule_id.as_str(), "SMG-SSRF-001" | "SMG-SSRF-REDIRECT")),
+            "Go local fetch() and sanitizeURI() must not trigger SSRF/redirect FPs: {:?}",
+            r_go.findings
+        );
+
+        // GAP-83 + GAP-133: Java BouncyCastle `PEMParser.readObject()`
+        let java_pem = r#"
+import org.bouncycastle.openssl.PEMParser;
+public class KeyLoader {
+    public Object load(Reader r) throws Exception {
+        PEMParser pemParser = new PEMParser(r);
+        return pemParser.readObject();
+    }
+}
+"#;
+        let s_java = parse_file_ast(&make_indexed("src/KeyLoader.java", Language::Java, java_pem), &cfg).unwrap();
+        let r_java = solve_guard_lattice(&[s_java]);
+        assert!(
+            !r_java.findings.iter().any(|f| f.rule_id == "SMG-CMDI-DESER"),
+            "BouncyCastle PEMParser.readObject must not trigger Java ObjectInputStream deser FP: {:?}",
+            r_java.findings
+        );
+
+        // GAP-84 + GAP-124 + GAP-126 + GAP-129: Python Django `escape` + `mark_safe`, Flask `send_file(io.BytesIO)`, SQLAlchemy `sa.select`, FastAPI CORS `allow_credentials=False`
+        let py_safe = r#"
+import io
+import sqlalchemy as sa
+from django.utils.html import escape
+from django.utils.safestring import mark_safe
+from flask import send_file, request
+
+def render_label(request):
+    safe_val = escape(request.GET.get("name", ""))
+    return mark_safe(f"<span>{safe_val}</span>")
+
+def export_csv():
+    buf = io.BytesIO(request.data)
+    return send_file(buf, mimetype="text/csv")
+
+def find_user(session):
+    uid = request.args.get("id")
+    return session.execute(sa.select(User).where(User.id == uid))
+
+def configure_cors(app, strict):
+    if strict:
+        app.add_middleware(CORSMiddleware, allow_origins=["https://example.com"], allow_credentials=True)
+    else:
+        app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False)
+"#;
+        let s_py = parse_file_ast(&make_indexed("app/views.py", Language::Python, py_safe), &cfg).unwrap();
+        let r_py = solve_guard_lattice(&[s_py]);
+        assert!(
+            !r_py.findings.iter().any(|f| matches!(
+                f.rule_id.as_str(),
+                "SMG-XSS-001" | "SMG-PATH-001" | "SMG-SQLI-001" | "SMG-CFG-CORS"
+            )),
+            "Batch G safe Python patterns must have zero FPs: {:?}",
+            r_py.findings
         );
     }
 

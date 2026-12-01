@@ -290,7 +290,7 @@ fn handle_top_call(
     {
         ctx.file_middleware_guards.insert(GuardKind::Auth);
     }
-    if low_call.contains("protect_from_forgery") && !low_call.contains("null_session") {
+    if low_call.contains("protect_from_forgery") {
         ctx.file_middleware_guards.insert(GuardKind::CsrfProtection);
     }
 
@@ -539,11 +539,9 @@ fn collect_controller_filters(body: Node, src: &[u8], out: &mut ControllerFilter
                 }
             }
             "protect_from_forgery" => {
-                if low.contains("null_session") {
-                    out.csrf_exempt_global = true;
-                } else {
-                    out.csrf_global = true;
-                }
+                // Both `:exception` and `:null_session` are standard Rails CSRF mitigations
+                // (`:null_session` empties the session on invalid token for API controllers).
+                out.csrf_global = true;
             }
             _ => {}
         }

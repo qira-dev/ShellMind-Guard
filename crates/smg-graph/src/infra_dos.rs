@@ -723,7 +723,33 @@ fn has_nested_quantifier_redos(pat: &str) -> bool {
                 // Atomic `(?>...)` and lookaround groups avoid backtracking amplification
                 let is_non_bt = bytes.get(i + 1) == Some(&b'?')
                     && matches!(bytes.get(i + 2), Some(b'>' | b'=' | b'!' | b'<'));
-                stack.push((false, is_non_bt));
+                // A group anchored by a leading literal delimiter (e.g. `(-[a-z0-9]{2,8})*`
+                // or `([.-]\w+)*`) partitions input linearly with no overlapping iterations.
+                let body_start = if bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) == Some(&b':')
+                {
+                    i + 3
+                } else {
+                    i + 1
+                };
+                let starts_with_literal_delim = match bytes.get(body_start) {
+                    Some(b'-' | b'/' | b':' | b',' | b';' | b'=' | b'@') => true,
+                    Some(b'\\') => {
+                        matches!(bytes.get(body_start + 1), Some(b'.' | b'-' | b'/' | b':' | b'_'))
+                    }
+                    Some(b'[') => {
+                        if let Some(cl) = bytes[body_start + 1..].iter().position(|&c| c == b']') {
+                            let cls = &bytes[body_start + 1..body_start + 1 + cl];
+                            !cls.is_empty()
+                                && cls.iter().all(|&c| {
+                                    matches!(c, b'.' | b'-' | b'_' | b'/' | b':' | b',' | b'\\')
+                                })
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                stack.push((false, is_non_bt || starts_with_literal_delim));
             }
             b')' => {
                 let (inner_has_quant, is_non_bt) = stack.pop().unwrap_or((false, false));

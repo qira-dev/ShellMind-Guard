@@ -258,6 +258,21 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
             if spec.symbol == "k8s_cap_add" && !in_capabilities_add {
                 continue;
             }
+            // Django `mark_safe(f'...')` where variables were explicitly escaped on preceding lines
+            if spec.symbol == "django_mark_safe" {
+                let window_start = idx.saturating_sub(6);
+                let escaped_nearby = lines[window_start..=idx].iter().any(|l| {
+                    let ll = l.to_ascii_lowercase();
+                    ll.contains("escape(")
+                        || ll.contains("conditional_escape(")
+                        || ll.contains("html.escape(")
+                        || ll.contains("format_html(")
+                        || ll.contains("bleach.clean(")
+                });
+                if escaped_nearby {
+                    continue;
+                }
+            }
             if spec.line_exempt_any.iter().any(|ex| line_low.contains(ex)) {
                 continue;
             }

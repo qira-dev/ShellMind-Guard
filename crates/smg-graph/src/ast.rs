@@ -1102,10 +1102,31 @@ pub(crate) fn classify_sink(name: &str, body: &str) -> Option<SinkKind> {
     {
         return Some(SinkKind::PaymentMutation);
     }
-    if (low_body.contains("balance")
-        || low_name.contains("balance")
-        || low_name.contains("withdraw")
-        || low_name.contains("debit"))
+    let is_non_financial_withdraw = low_name.contains("withdraw")
+        && (low_name.contains("request")
+            || low_name.contains("invite")
+            || low_name.contains("application")
+            || low_name.contains("consent")
+            || low_name.contains("join")
+            || low_name.contains("channel")
+            || low_name.contains("membership")
+            || low_name.contains("proposal")
+            || low_name.contains("vote")
+            || low_name.contains("approval"))
+        && !low_body.contains("balance")
+        && !low_body.contains("wallet")
+        && !low_body.contains("funds")
+        && !low_body.contains("ledger");
+    let is_credential_helper = (low_name.contains("credential") || low_name.contains("adapter"))
+        && !low_name.contains("balance")
+        && !low_name.contains("wallet")
+        && !low_name.contains("payment");
+    if !is_non_financial_withdraw
+        && !is_credential_helper
+        && (low_body.contains("balance")
+            || low_name.contains("balance")
+            || low_name.contains("withdraw")
+            || low_name.contains("debit"))
         && (low_body.contains("update")
             || low_body.contains("-=")
             || low_body.contains("+=")
@@ -1132,7 +1153,26 @@ pub(crate) fn classify_sink(name: &str, body: &str) -> Option<SinkKind> {
     {
         return Some(SinkKind::SqlWrite);
     }
-    if low_name.contains("role") && (low_body.contains("admin") || low_body.contains("update")) {
+    let is_readonly_role_query = low_name.starts_with("fetch")
+        || low_name.starts_with("get")
+        || low_name.starts_with("list")
+        || low_name.starts_with("find")
+        || low_name.starts_with("load")
+        || low_name.starts_with("read")
+        || low_name.starts_with("query")
+        || low_name.starts_with("check")
+        || low_name.starts_with("has")
+        || low_name.starts_with("is");
+    let body_mutates_role = low_body.contains("update")
+        || low_body.contains("insert")
+        || low_body.contains("delete")
+        || low_body.contains(".save(")
+        || low_body.contains("grant")
+        || low_body.contains("revoke")
+        || low_body.contains("assign");
+    if low_name.contains("role")
+        && (body_mutates_role || (!is_readonly_role_query && low_body.contains("admin")))
+    {
         return Some(SinkKind::AuthMutation);
     }
     None

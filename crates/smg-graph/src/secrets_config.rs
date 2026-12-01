@@ -445,6 +445,16 @@ fn cors_credentials_true_re() -> &'static Regex {
     })
 }
 
+fn cors_credentials_false_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:credentials\s*[:=]\s*false|supports_credentials\s*[:=]\s*false|allow_credentials\s*[:=]\s*false|AllowCredentials\s*:\s*false)"#,
+        )
+        .expect("valid cors credentials false regex")
+    })
+}
+
 fn tls_disabled_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -892,6 +902,7 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
     // Track CORS wildcard origins and credentials lines for block-level pairing
     let mut cors_origin_lines: Vec<usize> = Vec::new();
     let mut cors_cred_lines: Vec<usize> = Vec::new();
+    let mut cors_cred_false_lines: Vec<usize> = Vec::new();
 
     // Track Dockerfile FROM / USER instructions
     let mut docker_from_line: Option<usize> = None;
@@ -1271,6 +1282,9 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         if cors_credentials_true_re().is_match(line) {
             cors_cred_lines.push(ln);
         }
+        if cors_credentials_false_re().is_match(line) {
+            cors_cred_false_lines.push(ln);
+        }
 
         let is_non_tls_verify = rel_path.ends_with(".move")
             || line.contains("pragma verify")
@@ -1444,11 +1458,20 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         }
     }
 
-    // Emit SMG-CFG-CORS for `origin: "*"` paired with `credentials: true` within 15 lines
+    // Emit SMG-CFG-CORS for `origin: "*"` paired with `credentials: true` within 15 lines,
+    // unless a closer `credentials: false` / `allow_credentials=False` explicitly governs that block (GAP-129).
     for &orig_ln in &cors_origin_lines {
-        if cors_cred_lines
+        let nearest_true = cors_cred_lines
             .iter()
-            .any(|&cred_ln| orig_ln.abs_diff(cred_ln) <= 15)
+            .map(|&cl| orig_ln.abs_diff(cl))
+            .filter(|&d| d <= 15)
+            .min();
+        let nearest_false = cors_cred_false_lines
+            .iter()
+            .map(|&fl| orig_ln.abs_diff(fl))
+            .min();
+        if let Some(td) = nearest_true
+            && nearest_false.is_none_or(|fd| td < fd)
         {
             findings.push(make_cfg_finding(
                 "SMG-CFG-CORS",

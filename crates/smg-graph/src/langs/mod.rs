@@ -663,9 +663,21 @@ pub(crate) fn classify_sink_with_profile(
     {
         return Some(SinkKind::PaymentMutation);
     }
-    if (low_name.contains("withdraw")
-        || low_name.contains("debit")
-        || low_name.contains("transfer"))
+    let is_non_financial_withdraw = low_name.contains("withdraw")
+        && (low_name.contains("request")
+            || low_name.contains("invite")
+            || low_name.contains("application")
+            || low_name.contains("consent")
+            || low_name.contains("join")
+            || low_name.contains("channel")
+            || low_name.contains("membership"))
+        && !low_body.contains("balance")
+        && !low_body.contains("wallet")
+        && !low_body.contains("funds");
+    if !is_non_financial_withdraw
+        && (low_name.contains("withdraw")
+            || low_name.contains("debit")
+            || low_name.contains("transfer"))
         && (low_body.contains("balance")
             || low_body.contains("save")
             || low_body.contains("update"))
@@ -1231,6 +1243,68 @@ pub(crate) fn build_analyzed_symbol(
                     || stmt_low.starts_with("syslog("))
             {
                 continue;
+            }
+            // Ruby `DB.exec(...)` / `conn.exec(...)` is a database query, not OS `Kernel.exec(...)`.
+            if bit == TAINT_CMD
+                && profile.id_prefix == "rb"
+                && !stmt_low.contains("kernel.exec")
+                && !stmt_low.contains("system(")
+                && !stmt_low.contains("system ")
+                && !stmt_low.contains("open3.")
+                && !stmt_low.contains("io.popen")
+                && !stmt_low.contains("process.spawn")
+                && !stmt_low.contains("eval(")
+                && (stmt_low.contains(".exec(") || stmt_low.contains(".exec "))
+            {
+                continue;
+            }
+            // C# `.GetAsync(id)` / `.SendAsync(...)` on domain services or repositories is not HTTP SSRF.
+            if bit == TAINT_SSRF
+                && profile.id_prefix == "cs"
+                && !stmt_low.contains("webrequest.create(")
+                && !stmt_low.contains("httpclient.")
+            {
+                let mut is_http_receiver = false;
+                for marker in [".getasync(", ".sendasync("] {
+                    if let Some(pos) = stmt_low.find(marker) {
+                        let recv = stmt_low[..pos]
+                            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        if (recv.contains("http") || recv.ends_with("client"))
+                            && !recv.contains("service")
+                            && !recv.contains("repo")
+                            && !recv.contains("store")
+                            && !recv.contains("manager")
+                            && !recv.contains("cache")
+                        {
+                            is_http_receiver = true;
+                        }
+                    }
+                }
+                if !is_http_receiver {
+                    continue;
+                }
+            }
+            // Ruby ActiveRecord symbol-only `.joins(:assoc)` and hash/parameterized `.where(...)`
+            if bit == TAINT_SQL && profile.id_prefix == "rb" {
+                let no_interp = !stmt.contains("#{") && !stmt.contains('+');
+                if no_interp && (stmt_low.contains(".joins(:") || stmt_low.contains(".where(")) {
+                    // Symbol-only joins or parameterized `.where("... ?", val)` / hash `.where(col: val)`
+                    let safe_joins = stmt_low.contains(".joins(:");
+                    let safe_where = stmt_low.contains(".where(")
+                        && (stmt.contains('?')
+                            || stmt_low
+                                .split(".where(")
+                                .nth(1)
+                                .is_some_and(|after| {
+                                    let t = after.trim_start();
+                                    !t.starts_with('"') && !t.starts_with('\'') && t.contains(':')
+                                }));
+                    if safe_joins || safe_where {
+                        continue;
+                    }
+                }
             }
             let uses_dyn_sql_var = dynamic_sql_vars
                 .iter()

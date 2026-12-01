@@ -361,7 +361,16 @@ fn scan_frontend_ast_inner(
     if kind == "jsx_attribute" {
         let txt = node_text(node, src);
         if txt.starts_with("dangerouslySetInnerHTML") {
-            let has_san = crate::scope::is_safe_jsx_html_attribute(txt, scope);
+            let txt_low = txt.to_ascii_lowercase();
+            let is_nonce_script = node.parent().is_some_and(|p| {
+                let pt = node_text(p, src);
+                pt.starts_with("<script") && pt.contains("nonce=")
+            });
+            let has_san = crate::scope::is_safe_jsx_html_attribute(txt, scope)
+                || txt_low.contains("escapehtml(")
+                || txt_low.contains("escapescript(")
+                || txt_low.contains("htmlescape(")
+                || is_nonce_script;
             let is_static_lit = is_static_dangerously_html(txt);
             if !has_san && !is_static_lit && !existing_xss_lines.contains(&line) {
                 out.push(make_deep_finding(
@@ -613,6 +622,8 @@ fn scan_backend_and_db_deep(
                 || l_low.contains(".permit(")
                 || l_low.contains("validatedata")
                 || l_low.contains("pydantic")
+                || l_low.contains("array.isarray(req.body)")
+                || l_low.contains("array.isarray(req.query)")
         };
         let line_has_proto_guard = |l_low: &str| -> bool {
             l_low.contains("object.hasown")
@@ -630,6 +641,13 @@ fn scan_backend_and_db_deep(
             l_low.contains("allowed_hosts")
                 || l_low.contains("allowedhosts")
                 || l_low.contains("url_has_allowed_host_and_scheme")
+                || l_low.contains("sanitizeuri(")
+                || l_low.contains("sanitize_uri(")
+                || l_low.contains("sanitizeredirect(")
+                || l_low.contains("sanitizeurl(")
+                || l_low.contains("validateredirect(")
+                || l_low.contains("issafeurl(")
+                || l_low.contains("is_safe_url(")
                 || ((l_low.contains("startswith(\"/\")") || l_low.contains("startswith('/')"))
                     && (l_low.contains("\"//\"") || l_low.contains("'//'")))
         };
@@ -1319,8 +1337,14 @@ fn is_unsafe_deser_line(
                 && !low.contains("allowed_classes")
         }
         Language::Java => {
+            let is_crypto_asn1_pem_reader = (low.contains("pemparser")
+                || low.contains("asn1")
+                || block_low.contains("pemparser")
+                || block_low.contains("asn1inputstream"))
+                && !block_low.contains("objectinputstream");
             ((low.contains("objectinputstream") || low.contains(".readobject("))
                 && low.contains(".readobject(")
+                && !is_crypto_asn1_pem_reader
                 && !(block_low.contains("objectinputfilter")
                     || block_low.contains("resolveclass")
                     || block_low.contains("addallowedclass")
@@ -1339,6 +1363,7 @@ fn is_unsafe_deser_line(
         }
         Language::Ruby => {
             (low.contains("marshal.load(") || low.contains("yaml.load("))
+                && !low.contains("marshal.dump(")
                 && (low.contains("params[") || has_taint)
         }
         _ => false,

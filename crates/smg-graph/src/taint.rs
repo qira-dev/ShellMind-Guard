@@ -1043,6 +1043,8 @@ fn expr_has_path_sanitizer(expr: &str) -> bool {
         "path.basename(",
         "os.path.basename(",
         ".file_name(",
+        "BytesIO(",
+        "StringIO(",
     ];
     PATH_SAN.iter().any(|s| expr.contains(s)) || is_universal_sanitizer(expr)
 }
@@ -1088,6 +1090,10 @@ fn expr_has_cmd_sanitizer(expr: &str) -> bool {
         || is_universal_sanitizer(expr)
 }
 
+fn src_contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 fn expr_has_xss_sanitizer(expr: &str) -> bool {
     const XSS_SAN: &[&str] = &[
         "DOMPurify.sanitize(",
@@ -1095,7 +1101,12 @@ fn expr_has_xss_sanitizer(expr: &str) -> bool {
         "sanitize_html(",
         "escapeHtml(",
         "escape_html(",
+        "escapeScript(",
+        "htmlescape(",
         "html.escape(",
+        "conditional_escape(",
+        "django.utils.html.escape(",
+        "format_html(",
         "markupsafe.escape(",
         "bleach.clean(",
         "html.EscapeString(",
@@ -1103,7 +1114,28 @@ fn expr_has_xss_sanitizer(expr: &str) -> bool {
         "ammonia::clean(",
         "validator.escape(",
     ];
-    XSS_SAN.iter().any(|s| expr.contains(s)) || is_universal_sanitizer(expr)
+    let has_django_escape = expr.starts_with("escape(")
+        || expr.contains(" escape(")
+        || expr.contains("(escape(")
+        || expr.contains("=escape(")
+        || expr.contains("{escape(");
+    XSS_SAN.iter().any(|s| expr.contains(s)) || has_django_escape || is_universal_sanitizer(expr)
+}
+
+fn expr_has_sqlalchemy_builder(expr: &str) -> bool {
+    const SA_BUILDERS: &[&str] = &[
+        "sa.select(",
+        "sa.insert(",
+        "sa.update(",
+        "sa.delete(",
+        "sqlalchemy.select(",
+        "sqlalchemy.insert(",
+        "sqlalchemy.update(",
+        "sqlalchemy.delete(",
+    ];
+    SA_BUILDERS.iter().any(|b| expr.contains(b))
+        && !expr.contains("text(f\"")
+        && !expr.contains("text(f'")
 }
 
 fn sanitizer_clear_mask(expr: &str) -> u8 {
@@ -1111,6 +1143,9 @@ fn sanitizer_clear_mask(expr: &str) -> u8 {
         return TAINT_ALL;
     }
     let mut clear = 0u8;
+    if expr_has_sqlalchemy_builder(expr) {
+        clear |= TAINT_SQL;
+    }
     if expr_has_cmd_sanitizer(expr) {
         clear |= TAINT_CMD;
     }
@@ -1446,6 +1481,9 @@ pub(crate) fn is_call_sanitizer_for(ftxt: &str, full_txt: &str, sink_mask: u8) -
     }
     let short = ftxt.rsplit('.').next().unwrap_or(ftxt);
     let short = short.rsplit("::").next().unwrap_or(short);
+    if (sink_mask & TAINT_SQL != 0) && expr_has_sqlalchemy_builder(&format!("{}(", ftxt)) {
+        return true;
+    }
     if (sink_mask & TAINT_CMD != 0)
         && (ftxt == "shlex.quote"
             || short == "shellEscape"
@@ -1454,8 +1492,10 @@ pub(crate) fn is_call_sanitizer_for(ftxt: &str, full_txt: &str, sink_mask: u8) -
         return true;
     }
     if (sink_mask & TAINT_PATH != 0)
-        && matches!(ftxt, "filepath.Base" | "path.basename" | "os.path.basename")
-        || ((sink_mask & TAINT_PATH != 0) && short == "file_name")
+        && (matches!(
+            ftxt,
+            "filepath.Base" | "path.basename" | "os.path.basename" | "io.BytesIO" | "io.StringIO"
+        ) || matches!(short, "file_name" | "BytesIO" | "StringIO"))
     {
         return true;
     }
@@ -2520,11 +2560,23 @@ fn check_call_taint_sinks(
     let k = node.kind();
 
     // React JSX `dangerouslySetInnerHTML={{ __html: untrusted }}` (SMG-XSS-001)
+    let jsx_attr_txt = if k == "jsx_attribute" {
+        node_text(node, src)
+    } else {
+        ""
+    };
+    let is_nonce_script_hydration = k == "jsx_attribute"
+        && node.parent().is_some_and(|p| {
+            let pt = node_text(p, src);
+            pt.starts_with("<script") && pt.contains("nonce=")
+        });
     if k == "jsx_attribute"
         && !fn_guards.contains(&GuardKind::XssSanitizer)
-        && node_text(node, src)
+        && jsx_attr_txt
             .trim_start()
             .starts_with("dangerouslySetInnerHTML")
+        && !is_nonce_script_hydration
+        && !expr_has_xss_sanitizer(jsx_attr_txt)
         && let Some((tkind, _)) = ast_sink_status(node, src, TAINT_XSS, env)
     {
         let hit = LocalStaticFinding {
@@ -2944,7 +2996,17 @@ fn check_call_taint_sinks(
                         | "raw_string_literal"
                 ) && !arg0_txt.starts_with("f\"")
                     && !arg0_txt.starts_with("f'");
+                let is_sqlalchemy_core_expr = lang == Language::Python
+                    && (expr_has_sqlalchemy_builder(arg0_txt)
+                        || arg0_txt.starts_with("select(")
+                        || arg0_txt.starts_with("insert(")
+                        || arg0_txt.starts_with("update(")
+                        || arg0_txt.starts_with("delete(")
+                        || (arg0_txt.contains(".values(") && !arg0_txt.contains("text(f")))
+                    && !arg0_txt.contains("text(f\"")
+                    && !arg0_txt.contains("text(f'");
                 if !is_plain_string_lit
+                    && !is_sqlalchemy_core_expr
                     && !is_pure_safe_literal_expr(arg0, src, env)
                     && let Some((tkind, _)) = ast_sink_status(arg0, src, TAINT_SQL, env)
                 {
@@ -2993,21 +3055,62 @@ fn check_call_taint_sinks(
             ftxt,
             "eval" | "Function" | "vm.runInNewContext" | "vm.runInThisContext"
         );
+        let is_js_shell_dot_exec = if ftxt.ends_with(".exec") {
+            let recv = ftxt.trim_end_matches(".exec");
+            let recv_last = recv.rsplit('.').next().unwrap_or(recv);
+            let recv_low = recv_last.to_ascii_lowercase();
+            let is_all_caps_const = recv_last.len() >= 2
+                && recv_last
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            let is_non_shell_recv = recv.starts_with('/')
+                || is_all_caps_const
+                || recv_low.contains("regex")
+                || recv_low.contains("regexp")
+                || recv_low.contains("pattern")
+                || recv_low.contains("match")
+                || recv_low.contains("expr")
+                || recv_low.ends_with("_re")
+                || matches!(
+                    recv_low.as_str(),
+                    "re" | "db" | "tx" | "stmt" | "conn" | "pool" | "client" | "query"
+                        | "sql" | "cursor" | "session" | "redis" | "pipeline" | "multi"
+                        | "prisma" | "knex" | "mongoose" | "model" | "rule" | "route"
+                );
+            let is_explicit_shell_recv = matches!(
+                recv_low.as_str(),
+                "child_process" | "childprocess" | "cp" | "shell" | "shelljs" | "execa" | "proc"
+            );
+            if matches!(lang, Language::JavaScript | Language::TypeScript) {
+                !is_non_shell_recv
+                    && (is_explicit_shell_recv
+                        || src_contains_ascii(src, b"child_process")
+                        || src_contains_ascii(src, b"shelljs")
+                        || src_contains_ascii(src, b"execa"))
+            } else {
+                !is_non_shell_recv
+            }
+        } else {
+            false
+        };
+        let is_bare_js_exec = ftxt == "exec"
+            && (!matches!(lang, Language::JavaScript | Language::TypeScript)
+                || src_contains_ascii(src, b"child_process")
+                || src_contains_ascii(src, b"shelljs")
+                || src_contains_ascii(src, b"execa")
+                || !args_txt.to_ascii_lowercase().contains("select ")
+                    && !args_txt.to_ascii_lowercase().contains("insert ")
+                    && !args_txt.to_ascii_lowercase().contains("update ")
+                    && !args_txt.to_ascii_lowercase().contains("delete ")
+                    && !args_txt.to_ascii_lowercase().contains("create table"));
         let is_shell_exec = is_dynamic_code_eval
+            || is_bare_js_exec
             || matches!(
                 ftxt,
-                "exec" | "execSync" | "child_process.exec" | "child_process.execSync"
+                "execSync" | "child_process.exec" | "child_process.execSync"
             )
             || ftxt.ends_with(".execSync")
-            || (ftxt.ends_with(".exec")
-                && !ftxt.starts_with('/')
-                && !ftxt.contains("RegExp")
-                && !ftxt.starts_with("db.")
-                && !ftxt.starts_with("tx.")
-                && !ftxt.starts_with("stmt.")
-                && !ftxt.starts_with("re.")
-                && !ftxt.starts_with("regex.")
-                && !ftxt.starts_with("pattern."))
+            || is_js_shell_dot_exec
             || ((short == "spawn" || short == "spawnSync" || short == "execFile")
                 && args_txt.contains("shell")
                 && args_txt.contains("true"))
@@ -3095,7 +3198,11 @@ fn check_call_taint_sinks(
                 | "send_file"
         ) || (lang == Language::Python && ftxt == "open");
 
+        let is_in_memory_send_file = (ftxt == "send_file" || ftxt.ends_with(".send_file"))
+            && (args_txt.contains("BytesIO(") || args_txt.contains("StringIO("));
+
         if is_fs_sink
+            && !is_in_memory_send_file
             && !fn_guards.contains(&GuardKind::PathSanitizer)
             && let Some(an) = args_node
             && let Some((tkind, _)) = ast_sink_status(an, src, TAINT_PATH, env)
@@ -3129,41 +3236,45 @@ fn check_call_taint_sinks(
             }
         }
 
-        // 3. SSRF (SMG-SSRF-001)
-        let is_http_sink = matches!(
-            ftxt,
-            "fetch"
-                | "axios"
-                | "axios.get"
-                | "axios.post"
-                | "axios.put"
-                | "axios.delete"
-                | "axios.request"
-                | "got"
-                | "got.get"
-                | "got.post"
-                | "got.put"
-                | "got.delete"
-                | "needle"
-                | "needle.get"
-                | "needle.post"
-                | "needle.put"
-                | "needle.delete"
-                | "needle.request"
-                | "superagent.get"
-                | "superagent.post"
-                | "superagent.put"
-                | "superagent.delete"
-                | "http.Get"
-                | "http.Post"
-                | "http.NewRequest"
-                | "requests.get"
-                | "requests.post"
-                | "requests.request"
-                | "httpx.get"
-                | "urllib.request.urlopen"
-                | "reqwest::get"
-        );
+        // 3. SSRF (SMG-SSRF-001) — scoped by language so Go `fetch(offset, limit)` never collides with JS `fetch(url)`
+        let is_http_sink = match lang {
+            Language::JavaScript | Language::TypeScript => matches!(
+                ftxt,
+                "fetch"
+                    | "axios"
+                    | "axios.get"
+                    | "axios.post"
+                    | "axios.put"
+                    | "axios.delete"
+                    | "axios.request"
+                    | "got"
+                    | "got.get"
+                    | "got.post"
+                    | "got.put"
+                    | "got.delete"
+                    | "needle"
+                    | "needle.get"
+                    | "needle.post"
+                    | "needle.put"
+                    | "needle.delete"
+                    | "needle.request"
+                    | "superagent.get"
+                    | "superagent.post"
+                    | "superagent.put"
+                    | "superagent.delete"
+            ),
+            Language::Go => matches!(ftxt, "http.Get" | "http.Post" | "http.NewRequest"),
+            Language::Python => matches!(
+                ftxt,
+                "requests.get"
+                    | "requests.post"
+                    | "requests.request"
+                    | "httpx.get"
+                    | "urllib.request.urlopen"
+            ),
+            Language::Rust => ftxt == "reqwest::get",
+            _ => false,
+        };
         let trimmed_args = args_txt.trim_start_matches('(').trim();
         let is_relative_api_url = trimmed_args.starts_with("\"/")
             || trimmed_args.starts_with("'/")

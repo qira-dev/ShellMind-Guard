@@ -569,8 +569,20 @@ fn scan_oauth_pkce_state_redirect(
     for (idx, line) in lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
         // OAuth2 Authorization URL construction without `state` or `code_challenge` (PKCE)
+        let trimmed_low = low.trim_start();
+        let is_server_validation_or_metadata = low.contains("response_types")
+            || low.contains("unsupported_response_type")
+            || trimmed_low.starts_with("if ")
+            || trimmed_low.starts_with("if(")
+            || trimmed_low.starts_with("elif ")
+            || trimmed_low.starts_with("case ")
+            || trimmed_low.starts_with("assert ")
+            || low.contains("response_type !=")
+            || low.contains("response_type !==")
+            || low.contains("response_type ==")
+            || low.contains("response_type ===");
         if low.contains("response_type")
-            && !low.contains("unsupported_response_type")
+            && !is_server_validation_or_metadata
             && (low.contains("\"code\"")
                 || low.contains("'code'")
                 || low.contains("=code")
@@ -581,7 +593,7 @@ fn scan_oauth_pkce_state_redirect(
                     .to_ascii_lowercase()
                     .contains("client_id"))
         {
-            let win_low = block_window(lines, idx, 6, 8).to_ascii_lowercase();
+            let win_low = block_window(lines, idx, 6, 14).to_ascii_lowercase();
             let has_state = win_low.contains("state:")
                 || win_low.contains("state=")
                 || win_low.contains("'state'");
@@ -758,6 +770,7 @@ fn scan_workflow_state_machine(rel_path: &str, lines: &[&str], out: &mut Vec<Loc
             || win_low.contains(".status !==")
             || win_low.contains("and status =")
             || win_low.contains("and status in")
+            || (win_low.contains("where:") && (win_low.contains("status:") || win_low.contains("state:")))
             || win_low.contains("allowed_transitions")
             || win_low.contains("cantransition")
             || win_low.contains("order.paid")
