@@ -1225,8 +1225,8 @@ fn analyze_function_leaks(
         }
         let acq_line = f.line_start + idx;
 
-        // Check tail of function after acquisition
-        let rest_lines = &lines[idx + 1..];
+        // Check tail of function after acquisition (bounded to 400 lines to prevent O(N^2) on huge C files — Wave-2 GAP-131)
+        let rest_lines = &lines[idx + 1..(idx + 1 + 400).min(lines.len())];
         let rest_joined = rest_lines.join("\n");
         let rest_low = rest_joined.to_ascii_lowercase();
         let var_low = var.to_ascii_lowercase();

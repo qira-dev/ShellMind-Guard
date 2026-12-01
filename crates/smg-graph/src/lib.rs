@@ -189,12 +189,24 @@ pub fn analyze_codebase_cached(
     cfg: &ShellMindGuardConfig,
     store: &mut StateStore,
 ) -> Result<GraphAnalysisResult> {
+    let t0 = std::time::Instant::now();
     let all_summaries = load_or_parse_summaries_cached(files, cfg, store)?;
-    Ok(solve_guard_lattice_with_options(
+    let parse_ms = t0.elapsed().as_millis();
+    let t1 = std::time::Instant::now();
+    let res = solve_guard_lattice_with_options(
         &all_summaries,
         &cfg.guards.public_routes,
         cfg.scan.deep_audit,
-    ))
+    );
+    if std::env::var_os("SMG_PROFILE_PHASES").is_some() {
+        eprintln!(
+            "[SMG-GRAPH] files={} parse={}ms lattice={}ms",
+            all_summaries.len(),
+            parse_ms,
+            t1.elapsed().as_millis()
+        );
+    }
+    Ok(res)
 }
 
 /// `--changed-since <git-ref>` affected-subgraph analyzer: solves ONLY touched files +

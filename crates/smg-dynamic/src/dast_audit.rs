@@ -642,13 +642,22 @@ fn active_findings_for_target(
         }
     }
 
-    // 3. SSTI math proof (require successful baseline free of "49" to avoid false positives)
+    // 3. SSTI math proof (high-entropy 8-digit product + independent second-probe confirmation
+    //    to eliminate random hex CSRF token / timestamp collisions like "49" — Wave-2 GAP-144)
+    const SSTI_PROBES: &[(&str, &str, &str, &str)] = &[
+        ("{{7331*1919}}", "14068189", "{{7333*1913}}", "14028029"),
+        ("\x24{7331*1919}", "14068189", "\x24{7333*1913}", "14028029"),
+        ("<%= 7331*1919 %>", "14068189", "<%= 7333*1913 %>", "14028029"),
+    ];
     if let Ok(base_resp) = send("smg_ssti_baseline")
-        && !base_resp.body.contains("49")
+        && !base_resp.body.contains("14068189")
+        && !base_resp.body.contains("14028029")
     {
-        for payload in ["{{7*7}}", "\x24{7*7}", "<%= 7*7 %>"] {
-            if let Ok(resp) = send(payload)
-                && resp.body.contains("49")
+        for &(p1, e1, p2, e2) in SSTI_PROBES {
+            if let Ok(resp1) = send(p1)
+                && resp1.body.contains(e1)
+                && let Ok(resp2) = send(p2)
+                && resp2.body.contains(e2)
             {
                 dedup_insert(
                     findings,
@@ -657,9 +666,11 @@ fn active_findings_for_target(
                         severity: "critical".into(),
                         url: target.url_template.clone(),
                         param: Some(target.param.clone()),
-                        payload: payload.to_string(),
-                        evidence: "7*7 evaluated to 49 in response (absent from baseline)".into(),
-                        proof: "deterministic arithmetic template-evaluation proof".into(),
+                        payload: p1.to_string(),
+                        evidence: format!(
+                            "7331*1919 evaluated to {e1} and confirmed with 7333*1913 -> {e2} (both absent from baseline)"
+                        ),
+                        proof: "double-verified high-entropy arithmetic template-evaluation proof".into(),
                     },
                 );
                 break;
@@ -732,6 +743,8 @@ const OPENAPI_PATHS: &[&str] = &[
     "/v3/api-docs",
     "/api-docs",
     "/swagger/v1/swagger.json",
+    "/api/openapi.json",
+    "/ui/openapi.json",
 ];
 
 const GRAPHQL_INTROSPECTION_QUERY: &str =
@@ -946,8 +959,30 @@ pub fn run_dast_audit(cfg: &DastConfig) -> Result<DastReport> {
         pages.push(page);
     }
 
+    // Deduplicate site-wide passive header findings per (origin, rule_id) (Wave-2 GAP-142);
+    // keep per-URL findings for endpoint-specific issues (COOKIE, CORS, CACHE).
+    let mut seen_site_passive: HashSet<String> = HashSet::new();
     for page in &pages {
-        findings.extend(passive_header_findings(page));
+        for f in passive_header_findings(page) {
+            let is_site_wide = matches!(
+                f.id.as_str(),
+                "SMG-DAST-CSP"
+                    | "SMG-DAST-HSTS"
+                    | "SMG-DAST-CLICKJACK"
+                    | "SMG-DAST-NOSNIFF"
+                    | "SMG-DAST-REFERRER"
+                    | "SMG-DAST-PERMS"
+                    | "SMG-DAST-SERVER-LEAK"
+                    | "SMG-DAST-POWERED"
+            );
+            if is_site_wide {
+                if seen_site_passive.insert(f.id.clone()) {
+                    findings.push(f);
+                }
+            } else {
+                dedup_insert(&mut findings, f);
+            }
+        }
     }
 
     // ---- Build active targets ----
@@ -1184,10 +1219,24 @@ mod tests {
                             .find_map(|kv| kv.strip_prefix("tpl="))
                             .unwrap_or(""),
                     );
-                    if value == "{{7*7}}" {
-                        body = "computed: 49".into();
+                    if value == "{{7331*1919}}" {
+                        body = "computed: 14068189".into();
+                    } else if value == "{{7333*1913}}" {
+                        body = "computed: 14028029".into();
                     } else {
                         body = format!("template {value}");
+                    }
+                } else if path.starts_with("/ssti-csrf?") {
+                    let value = pct_decode(
+                        query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("tpl="))
+                            .unwrap_or(""),
+                    );
+                    if value == "smg_ssti_baseline" {
+                        body = "<input name='user_token' value='deadbeef0011'>".into();
+                    } else {
+                        body = "<input name='user_token' value='dead49beef99'>".into();
                     }
                 } else if path.starts_with("/lfi?") {
                     let value = pct_decode(

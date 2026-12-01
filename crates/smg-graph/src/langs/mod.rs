@@ -432,7 +432,12 @@ fn ast_node_always_exits(node: Node, src: &[u8], depth: usize) -> bool {
         }
         return false;
     }
-    // Leaf / call statement check (e.g. `abort(403)`, `exit(1)`, `head :unauthorized`)
+    // Leaf / call statement check (e.g. `abort(403)`, `exit(1)`, `head :unauthorized`).
+    // Skip huge non-leaf compound nodes (loops/switches) to avoid O(D*N) comment stripping (Wave-2 GAP-131).
+    let span_len = node.end_byte().saturating_sub(node.start_byte());
+    if span_len > 384 {
+        return false;
+    }
     let raw = strip_comments(node_text(node, src));
     let low = raw.trim().to_ascii_lowercase();
     low.starts_with("return ")
@@ -1005,14 +1010,16 @@ pub(crate) fn build_analyzed_symbol(
         route_path.clone(),
     );
 
-    sym.has_cookie_session_auth = has_cookie_session_expr(&fn_code);
-    sym.has_bearer_header_auth = has_bearer_header_expr(&fn_code);
-    sym.csrf_exempt = has_csrf_exempt_expr(&combined_guard_text);
-    if has_resource_id_expr(&fn_code, route_path.as_deref())
-        || params_text.contains("@PathVariable")
-        || params_text.contains("[FromRoute]")
-    {
-        sym.has_resource_id = true;
+    if profile.id_prefix != "cpp" || route_path.is_some() {
+        sym.has_cookie_session_auth = has_cookie_session_expr(&fn_code);
+        sym.has_bearer_header_auth = has_bearer_header_expr(&fn_code);
+        sym.csrf_exempt = has_csrf_exempt_expr(&combined_guard_text);
+        if has_resource_id_expr(&fn_code, route_path.as_deref())
+            || params_text.contains("@PathVariable")
+            || params_text.contains("[FromRoute]")
+        {
+            sym.has_resource_id = true;
+        }
     }
     if contains_any_ci(&body_low, profile.db_crud_markers) || sink_kind == Some(SinkKind::SqlWrite)
     {
@@ -1059,6 +1066,19 @@ pub(crate) fn build_analyzed_symbol(
 
     if contains_any_ci(&fn_code.to_ascii_lowercase(), profile.taint_sources) {
         sym.has_taint_source = true;
+    }
+
+    // Fast-path (Wave-2 GAP-131): for C/C++ functions with zero sinks and zero taint sources,
+    // skip the line-by-line web taint propagation loop (cross-file web callers in Java/PHP/Ruby/C# still run in full).
+    if profile.id_prefix == "cpp" && !sym.has_taint_source && tainted_vars.is_empty() {
+        let has_any_sink = contains_any_ci(&body_low, profile.sql_sinks)
+            || contains_any_ci(&body_low, profile.cmd_sinks)
+            || contains_any_ci(&body_low, profile.path_sinks)
+            || contains_any_ci(&body_low, profile.ssrf_sinks)
+            || contains_any_ci(&body_low, profile.xss_sinks);
+        if !has_any_sink {
+            return sym;
+        }
     }
 
     let lines: Vec<&str> = body_code.lines().collect();

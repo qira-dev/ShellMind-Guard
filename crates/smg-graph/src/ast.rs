@@ -621,6 +621,27 @@ pub fn parse_file_ast_with_hash(
         ));
     }
 
+    // Monolithic source files (> 512 KB, e.g. 15K-40K LOC generated/crypto C files like wolfSSL asn.c)
+    // still receive full linear secret/config/crypto/rule-pack scanning above, while gracefully skipping
+    // heavy multi-pass AST/scope/phase9 extraction to prevent multi-second per-file CPU blowup (Wave-2 GAP-131).
+    const MAX_AST_SOURCE_BYTES: usize = 512 * 1024;
+    if source.len() > MAX_AST_SOURCE_BYTES {
+        let domain_hints =
+            crate::phase9::detect_domain_hints(file.language, &file.rel_path, source, &[]);
+        return Some((
+            actual_hash,
+            FileAstSummary {
+                rel_path: file.rel_path.clone(),
+                static_findings,
+                gitignore_lines,
+                is_sensitive_env_or_pem: is_sensitive,
+                domain_hints,
+                parse_degraded: true,
+                ..Default::default()
+            },
+        ));
+    }
+
     let mut parser = Parser::new();
     if !configure_parser_language(&mut parser, file.language, &file.rel_path) {
         return None;

@@ -205,12 +205,19 @@ pub fn scan_hardware_repo_with_threads(
     let mut has_svd_regions = false;
 
     if !target_files.is_empty() {
+        const MAX_HW_SOURCE_BYTES: usize = 512 * 1024;
         let borrowed_texts: Vec<(&IndexedFile, std::borrow::Cow<'_, str>)> = target_files
             .iter()
             .filter_map(|&f| {
                 let text = if let Some(b) = f.cached_bytes.as_deref() {
+                    if b.len() > MAX_HW_SOURCE_BYTES {
+                        return None;
+                    }
                     String::from_utf8_lossy(b)
                 } else if let Ok(s) = fs::read_to_string(&f.abs_path) {
+                    if s.len() > MAX_HW_SOURCE_BYTES {
+                        return None;
+                    }
                     std::borrow::Cow::Owned(s)
                 } else {
                     return None;

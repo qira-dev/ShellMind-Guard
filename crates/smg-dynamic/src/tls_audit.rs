@@ -371,7 +371,9 @@ pub fn cipher_suite_name(code: u16) -> String {
         0x000a => "TLS_RSA_WITH_3DES_EDE_CBC_SHA".into(),
         0x0004 => "TLS_RSA_WITH_RC4_128_MD5".into(),
         0x0005 => "TLS_RSA_WITH_RC4_128_SHA".into(),
+        0xc008 => "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA".into(),
         0xc011 => "TLS_ECDHE_RSA_WITH_RC4_128_SHA".into(),
+        0xc012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA".into(),
         other => format!("0x{other:04x}"),
     }
 }
@@ -511,7 +513,9 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
         });
     }
 
-    let (hsts_header, cert_chain_len) = inspect_https_headers_and_certs(&addr, &host);
+    let (hsts_header, cert_chain_len, cert_findings) =
+        inspect_https_headers_and_certs(&addr, &host);
+    findings.extend(cert_findings);
     let hsts_disabled_or_missing = match hsts_header.as_deref() {
         None => true,
         Some(hv) => hv
@@ -558,12 +562,13 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
 #[derive(Debug)]
 struct CertCollectorVerifier {
     chain_len: std::sync::Mutex<usize>,
+    captured_chain: std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'static>>>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for CertCollectorVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
@@ -571,6 +576,13 @@ impl rustls::client::danger::ServerCertVerifier for CertCollectorVerifier {
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         if let Ok(mut g) = self.chain_len.lock() {
             *g = 1 + intermediates.len();
+        }
+        if let Ok(mut c) = self.captured_chain.lock() {
+            c.clear();
+            c.push(end_entity.clone().into_owned());
+            for inter in intermediates {
+                c.push(inter.clone().into_owned());
+            }
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -613,6 +625,7 @@ pub fn audit_upgraded_starttls_stream(
     let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
     let collector = Arc::new(CertCollectorVerifier {
         chain_len: std::sync::Mutex::new(0),
+        captured_chain: std::sync::Mutex::new(Vec::new()),
     });
     let cfg = rustls::ClientConfig::builder()
         .dangerous()
@@ -679,23 +692,108 @@ pub fn audit_upgraded_starttls_stream(
     })
 }
 
-fn inspect_https_headers_and_certs(addr: &SocketAddr, host: &str) -> (Option<String>, usize) {
+fn validate_captured_cert_chain(
+    chain: &[rustls::pki_types::CertificateDer<'static>],
+    host: &str,
+) -> Vec<TlsFinding> {
+    let mut findings = Vec::new();
+    let Some((leaf, intermediates)) = chain.split_first() else {
+        return findings;
+    };
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
+        return findings;
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return findings;
+    }
+    let Ok(verifier) = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build()
+    else {
+        return findings;
+    };
+    use rustls::client::danger::ServerCertVerifier;
+    let now = rustls::pki_types::UnixTime::now();
+    if let Err(rustls::Error::InvalidCertificate(cert_err)) =
+        verifier.verify_server_cert(leaf, intermediates, &server_name, &[], now)
+    {
+        match cert_err {
+            rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. } => {
+                findings.push(TlsFinding {
+                    id: "SMG-TLS-CERT-EXPIRED".into(),
+                    severity: "CRITICAL".into(),
+                    title: format!("Expired X.509 TLS certificate served by {host}"),
+                    detail: format!("Leaf certificate failed validity-period check: {cert_err:?}"),
+                    remediation: "Renew and deploy a valid certificate from a trusted CA (e.g. ACME/Let's Encrypt).".into(),
+                });
+            }
+            rustls::CertificateError::NotValidYet
+            | rustls::CertificateError::NotValidYetContext { .. } => {
+                findings.push(TlsFinding {
+                    id: "SMG-TLS-CERT-NOT-YET-VALID".into(),
+                    severity: "HIGH".into(),
+                    title: format!("Not-yet-valid X.509 TLS certificate served by {host}"),
+                    detail: format!("Leaf certificate notBefore is in the future: {cert_err:?}"),
+                    remediation: "Verify server clock synchronization and reissue certificate with a valid notBefore timestamp.".into(),
+                });
+            }
+            rustls::CertificateError::NotValidForName
+            | rustls::CertificateError::NotValidForNameContext { .. } => {
+                findings.push(TlsFinding {
+                    id: "SMG-TLS-CERT-HOSTNAME".into(),
+                    severity: "CRITICAL".into(),
+                    title: format!("TLS certificate hostname mismatch for {host}"),
+                    detail: format!("Certificate SAN/CN does not match '{host}': {cert_err:?}"),
+                    remediation: format!("Issue a certificate whose Subject Alternative Name (SAN) covers '{host}'."),
+                });
+            }
+            rustls::CertificateError::UnknownIssuer => {
+                findings.push(TlsFinding {
+                    id: "SMG-TLS-CERT-UNTRUSTED".into(),
+                    severity: "HIGH".into(),
+                    title: format!("Self-signed or untrusted-CA TLS certificate served by {host}"),
+                    detail: "Certificate chain could not be verified against system trusted roots (UnknownIssuer).".into(),
+                    remediation: "Deploy a certificate signed by a publicly trusted CA and include full intermediate chain.".into(),
+                });
+            }
+            other => {
+                findings.push(TlsFinding {
+                    id: "SMG-TLS-CERT-INVALID".into(),
+                    severity: "HIGH".into(),
+                    title: format!("Invalid X.509 TLS certificate served by {host}"),
+                    detail: format!("Certificate verification failed: {other:?}"),
+                    remediation: "Replace with a standards-compliant X.509 certificate signed by a trusted CA.".into(),
+                });
+            }
+        }
+    }
+    findings
+}
+
+fn inspect_https_headers_and_certs(
+    addr: &SocketAddr,
+    host: &str,
+) -> (Option<String>, usize, Vec<TlsFinding>) {
     crate::idor_audit::ensure_rustls_ring_provider();
     let collector = Arc::new(CertCollectorVerifier {
         chain_len: std::sync::Mutex::new(0),
+        captured_chain: std::sync::Mutex::new(Vec::new()),
     });
     let cfg = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(collector.clone())
         .with_no_client_auth();
     let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
-        return (None, 0);
+        return (None, 0, Vec::new());
     };
     let Ok(mut conn) = rustls::ClientConnection::new(Arc::new(cfg), server_name) else {
-        return (None, 0);
+        return (None, 0, Vec::new());
     };
     let Ok(mut sock) = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) else {
-        return (None, 0);
+        return (None, 0, Vec::new());
     };
     let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
     let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
@@ -731,7 +829,12 @@ fn inspect_https_headers_and_certs(addr: &SocketAddr, host: &str) -> (Option<Str
         }
     });
     let chain = collector.chain_len.lock().map(|g| *g).unwrap_or(0);
-    (hsts, chain)
+    let cert_findings = collector
+        .captured_chain
+        .lock()
+        .map(|c| validate_captured_cert_chain(&c, host))
+        .unwrap_or_default();
+    (hsts, chain, cert_findings)
 }
 
 #[cfg(test)]
