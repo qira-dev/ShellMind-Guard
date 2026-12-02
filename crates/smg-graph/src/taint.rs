@@ -757,6 +757,8 @@ pub fn has_bearer_header_expr(text: &str) -> bool {
         || low.contains("authorization: bearer")
         || low.contains("\"bearer \"")
         || low.contains("'bearer '")
+        // FastAPI `Security(require_auth, scopes=["token:..."])` uses non-cookie OAuth2 bearer tokens (GAP-196)
+        || (low.contains("security(") && (low.contains("\"token:") || low.contains("'token:")))
 }
 
 pub fn has_csrf_guard_expr(text: &str) -> bool {
@@ -1144,7 +1146,18 @@ fn expr_has_sqlalchemy_builder(expr: &str) -> bool {
         "sqlalchemy.update(",
         "sqlalchemy.delete(",
     ];
-    SA_BUILDERS.iter().any(|b| expr.contains(b))
+    let trimmed = expr.trim();
+    let is_bare_sa_builder = (trimmed.starts_with("select(")
+        || trimmed.starts_with("insert(")
+        || trimmed.starts_with("update(")
+        || trimmed.starts_with("delete(")
+        || trimmed.contains("= select(")
+        || trimmed.contains("= insert(")
+        || trimmed.contains("= update(")
+        || trimmed.contains("= delete("))
+        && !trimmed.contains("text(f\"")
+        && !trimmed.contains("text(f'");
+    (SA_BUILDERS.iter().any(|b| expr.contains(b)) || is_bare_sa_builder)
         && !expr.contains("text(f\"")
         && !expr.contains("text(f'")
 }

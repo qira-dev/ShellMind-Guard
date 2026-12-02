@@ -1130,7 +1130,16 @@ pub(crate) fn classify_sink(name: &str, body: &str) -> Option<SinkKind> {
         && !low_name.contains("wallet")
         && !low_name.contains("payment")
         && !low_name.contains("transfer");
+    let is_non_financial_balance = low_body.contains("bundlepolicybalanced")
+        || low_body.contains("loadbalance")
+        || low_body.contains("rebalance")
+        || (low_body.contains("balanced")
+            && !low_body.contains("balance_")
+            && !low_body.contains(".balance")
+            && !low_body.contains("balance ")
+            && !low_name.contains("balance"));
     if !is_non_financial_withdraw
+        && !is_non_financial_balance
         && !is_credential_helper
         && !is_text_formatter
         && (low_body.contains("balance")
@@ -2648,6 +2657,18 @@ fn extract_single_node<'a>(
                     }
                 }
                 dec_guards.extend(classify_guards(dtxt, cfg));
+                // FastAPI route decorator `dependencies=[Depends(requires_access_*)]` (GAP-194)
+                let dtxt_low = dtxt.to_ascii_lowercase();
+                if dtxt_low.contains("depends(")
+                    && (dtxt_low.contains("requires_access")
+                        || dtxt_low.contains("require_access")
+                        || dtxt_low.contains("require_auth")
+                        || dtxt_low.contains("verify_token")
+                        || dtxt_low.contains("check_permission")
+                        || dtxt_low.contains("current_user"))
+                {
+                    dec_guards.insert(GuardKind::Auth);
+                }
             } else if ch.kind() == "function_definition" {
                 fn_node = Some(ch);
             }

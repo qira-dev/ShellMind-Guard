@@ -1322,19 +1322,41 @@ pub(crate) fn build_analyzed_symbol(
                     continue;
                 }
             }
-            // Ruby ActiveRecord symbol-only `.joins(:assoc)` and hash/parameterized `.where(...)`
+            // Ruby ActiveRecord symbol-only `.joins(:assoc)` and hash/parameterized `.where(...)` (GAP-195)
             if bit == TAINT_SQL && profile.id_prefix == "rb" {
-                let no_interp = !stmt.contains("#{") && !stmt.contains('+');
-                if no_interp && (stmt_low.contains(".joins(:") || stmt_low.contains(".where(")) {
-                    // Symbol-only joins or parameterized `.where("... ?", val)` / hash `.where(col: val)`
-                    let safe_joins = stmt_low.contains(".joins(:");
-                    let safe_where = stmt_low.contains(".where(")
-                        && (stmt.contains('?')
-                            || stmt_low.split(".where(").nth(1).is_some_and(|after| {
-                                let t = after.trim_start();
-                                !t.starts_with('"') && !t.starts_with('\'') && t.contains(':')
-                            }));
-                    if safe_joins || safe_where {
+                if stmt_low.contains(".joins(:") && !stmt.contains("#{") && !stmt.contains('+') {
+                    continue;
+                }
+                if let Some(after_where) = stmt.split(".where(").nth(1) {
+                    let t = after_where.trim_start();
+                    // 1. Hash-style `.where(col: val)` without interpolation in the SQL template
+                    let is_hash_where = !t.starts_with('"')
+                        && !t.starts_with('\'')
+                        && t.contains(':')
+                        && !t.contains('+');
+                    // 2. Single-quoted parameterized `.where('... ?', val)` or `.where('... :search', search: ...)`
+                    let is_single_quoted_param = if let Some(rest_sq) = t.strip_prefix('\'') {
+                        if let Some(end_sq) = rest_sq.find('\'') {
+                            let sql_tpl = &rest_sq[..end_sq];
+                            let after_tpl = rest_sq[end_sq + 1..].trim_start();
+                            !sql_tpl.contains("#{")
+                                && (sql_tpl.contains('?')
+                                    || (sql_tpl.contains(':') && after_tpl.starts_with(',')))
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    // 3. ALL_CAPS SQL constant with bound parameters `.where(CONTACT_SEARCH_QUERY, search: ...)`
+                    let first_arg = t.split(',').next().unwrap_or("").trim();
+                    let is_const_query_with_binds = !first_arg.is_empty()
+                        && first_arg.len() >= 3
+                        && first_arg
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                        && t.contains(',');
+                    if is_hash_where || is_single_quoted_param || is_const_query_with_binds {
                         continue;
                     }
                 }

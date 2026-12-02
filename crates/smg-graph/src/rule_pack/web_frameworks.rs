@@ -640,6 +640,10 @@ pub(super) const RULES: &[(&str, PackRuleSpec)] = &[
                 "only: [:show",
                 "only: [:index",
                 "request.format.json?",
+                "if: :authenticate_by_access_token",
+                "if: :api_request?",
+                "if: :bearer",
+                "if: :token_auth",
             ],
             file_exempt_any: &[
                 "null_session",

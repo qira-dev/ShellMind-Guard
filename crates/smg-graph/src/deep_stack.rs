@@ -1191,7 +1191,11 @@ fn is_mass_assignment_line(
         return true;
     }
     // Skip plain Python dict `.update(...)` on non-ORM variables (`extra_params.update(...)`, `headers.update(...)`)
+    // and Go typed HTTP SDK client wrappers (`getC().Update(params)` — GAP-222)
     if let Some(pos) = low.find(".update(") {
+        if low[..pos].trim_end().ends_with("getc()") {
+            return false;
+        }
         let recv = low[..pos]
             .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
             .next()
@@ -1444,6 +1448,16 @@ fn is_open_redirect_line(
         || is_first_arg_anchored_relative_prefix(trimmed, "sendredirect(")
     {
         return false;
+    }
+    // Rails named route `*_path(...)` helpers always emit same-origin relative paths (GAP-230)
+    if lang == Language::Ruby
+        && let Some(pos) = low.find("redirect_to ")
+    {
+        let target = low[pos + "redirect_to ".len()..].trim_start();
+        let callee = target.split(['(', ',', ' ']).next().unwrap_or("");
+        if callee.ends_with("_path") {
+            return false;
+        }
     }
     contains_request_source(trimmed) || scalar_vars.iter().any(|v| contains_ident(trimmed, v))
 }

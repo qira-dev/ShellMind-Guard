@@ -1127,12 +1127,14 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 || trimmed_pem.starts_with("//")
                 || trimmed_pem.starts_with('#')
                 || trimmed_pem.contains(".replace(");
-            let after_hdr = line
+            let _after_hdr = line
                 .split("-----")
                 .nth(2)
                 .unwrap_or("")
                 .replace("\n", "")
                 .replace("\r", "");
+            // GAP-219: Only count genuine Base64 PEM body lines (pure Base64 chars, no code syntax/spaces)
+            // and ignore inline code after a closed string literal (`"-----BEGIN PRIVATE KEY-----", ...`).
             let next_lines_b64: usize = lines
                 .get(idx + 1..(idx + 4).min(lines.len()))
                 .unwrap_or(&[])
@@ -1140,24 +1142,55 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .filter(|l| {
                     !l.contains("-----END ")
                         && !l.contains("-----BEGIN ")
-                        && !l.trim().starts_with('"')
-                        && !l.trim().starts_with('\'')
                 })
                 .map(|l| {
-                    l.trim()
+                    let s = l
+                        .trim()
                         .trim_start_matches("//")
                         .trim_start_matches('#')
                         .trim_start_matches('*')
                         .trim()
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-                        .count()
+                        .trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == '\\')
+                        .trim();
+                    if s.len() >= 16
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                    {
+                        s.len()
+                    } else {
+                        0
+                    }
                 })
                 .sum();
-            let inline_b64 = after_hdr
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-                .count();
+            let inline_b64 = {
+                let raw_after = line
+                    .split("PRIVATE KEY-----")
+                    .nth(1)
+                    .unwrap_or("");
+                if raw_after.starts_with('"') || raw_after.starts_with('\'') {
+                    0
+                } else {
+                    let body = raw_after
+                        .split("-----END")
+                        .next()
+                        .unwrap_or("")
+                        .split(['"', '\''])
+                        .next()
+                        .unwrap_or("")
+                        .replace("\\n", "")
+                        .replace("\\r", "");
+                    let trimmed_body = body.trim();
+                    if trimmed_body.len() >= 24
+                        && trimmed_body
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                    {
+                        trimmed_body.len()
+                    } else {
+                        0
+                    }
+                }
+            };
             let is_pure_pem_file = rel_path.ends_with(".pem") || rel_path.ends_with(".key");
             let is_regex_or_env_test_stub = trimmed.contains("/-----BEGIN")
                 || trimmed.contains("regex:")
@@ -1177,7 +1210,15 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             }
         }
 
-        if line.contains("://") && line.contains('@') {
+        let is_comment_doc_uri = (trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("/*"))
+            && (line.contains("[[[")
+                || line.contains("[user]")
+                || line.contains(":password]")
+                || line.contains("<password>"));
+        if !is_comment_doc_uri && line.contains("://") && line.contains('@') {
             for cap in db_uri_re().captures_iter(line) {
                 let pass = &cap[2];
                 let host_port_path = &cap[3];
@@ -1348,8 +1389,25 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             ));
         }
 
-        if (line.to_ascii_lowercase().contains("httponly")
-            || line.to_ascii_lowercase().contains("secure"))
+        let is_xsrf_or_clear_cookie = has_context_keyword(
+            &lines,
+            idx,
+            5,
+            &[
+                "xsrf",
+                "csrf",
+                "maxage: 0",
+                "max_age: 0",
+                "maxage=0",
+                "max_age=0",
+                "max-age=0",
+                "clearcookie",
+                "deletecookie",
+            ],
+        );
+        if !is_xsrf_or_clear_cookie
+            && (line.to_ascii_lowercase().contains("httponly")
+                || line.to_ascii_lowercase().contains("secure"))
             && !line.contains("`httpOnly")
             && !line.contains("`secure")
             && insecure_cookie_re().is_match(line)
@@ -1881,7 +1939,7 @@ mod tests {
         let aws_real = concat!("AKIA", "Z7X9K2M4P8Q1R5T3");
         let stripe_real = concat!("sk_live_", "51H9xK2L8mNpQ4rStUvWxYz78");
         let github_real = concat!("ghp_", "9aBcDeFgHiJkLmNoPqRsTuVwXyZ12345");
-        let pem_real = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        let pem_real = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1\n-----END RSA PRIVATE KEY-----");
         let dburi_real = concat!(
             "postgres://",
             "admin:S3cr3tP4ss99@db.prod.internal:5432/app"
