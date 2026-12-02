@@ -586,6 +586,28 @@ fn scan_c_cpp_function(
                         "Pass remaining free capacity `sizeof(dst) - strlen(dst) - 1` rather than total `sizeof(dst)` to `strncat`.",
                     ));
                 } else if api != "strncat"
+                    && !{
+                        // GAP-210: C++ same-container `buf.data(), buf.size()` in `recv`/`read`/`memcpy`
+                        let buf_arg = if is_posix_stream {
+                            args.get(1)
+                        } else {
+                            args.first()
+                        };
+                        let same_container_data_size = buf_arg.is_some_and(|b| {
+                            b.trim()
+                                .strip_suffix(".data()")
+                                .is_some_and(|base| len_arg.trim() == format!("{base}.size()"))
+                        });
+                        // GAP-220: C ternary min-clamp immediately preceding `memcpy` (`bytes = a > b ? b : a;`)
+                        let ternary_clamped = lines[idx.saturating_sub(5)..idx].iter().any(|pl| {
+                            let plt = pl.trim();
+                            plt.contains('?')
+                                && plt.contains(':')
+                                && (plt.contains(&format!("{len_arg} ="))
+                                    || plt.contains(&format!("{len_arg}=")))
+                        });
+                        same_container_data_size || ternary_clamped
+                    }
                     && !has_preceding_bounds_check(
                         preceding_cache.get_or_insert_with(|| lines[..idx].join("\n")),
                         len_arg,
@@ -656,7 +678,28 @@ fn scan_c_cpp_function(
                     && (expr_nospace.ends_with(")+1") || expr_nospace.ends_with(")+2"))
                     && !expr_nospace.contains('*')
                     && !expr_nospace.contains("<<");
+                // GAP-225: Unary pointer dereference `malloc(*size)` is NOT binary multiplication
+                let is_unary_ptr_deref_only = cleaned_expr.trim().starts_with('*')
+                    && {
+                        let after_star = cleaned_expr.trim().trim_start_matches('*').trim();
+                        !after_star.contains('*')
+                            && !after_star.contains('+')
+                            && !after_star.contains("<<")
+                    };
+                // GAP-214 & GAP-225: C++ `std::string::size() + 1` or widened `static_cast<size_t>(non_neg_int) + 1`
+                let is_safe_cpp_size_plus_one = expr_nospace.ends_with("+1")
+                    && !expr_nospace.contains('*')
+                    && !expr_nospace.contains("<<")
+                    && (expr_nospace.contains("static_cast<size_t>(")
+                        || preceding_cache
+                            .get_or_insert_with(|| lines[..idx].join("\n"))
+                            .contains(".size ()")
+                        || preceding_cache
+                            .get_or_insert_with(|| lines[..idx].join("\n"))
+                            .contains(".size()"));
                 let has_arith = !is_idiomatic_strlen_plus_one
+                    && !is_unary_ptr_deref_only
+                    && !is_safe_cpp_size_plus_one
                     && (cleaned_expr.contains('*')
                         || cleaned_expr.contains('+')
                         || cleaned_expr.contains("<<"));
@@ -771,8 +814,18 @@ fn walk_rust_unsafe(
                 || fn_low.contains("from_size_align")
                 || fn_low.contains("unsafe"))
         {
-            for (idx, line) in fn_code.lines().enumerate() {
+            let fn_lines: Vec<&str> = fn_code.lines().collect();
+            for (idx, line) in fn_lines.iter().enumerate() {
                 if line.contains("wrapping_mul(") || line.contains("wrapping_add(") {
+                    // GAP-221: Non-faulting CPU cache prefetch intrinsics (`_mm_prefetch`) cannot cause UB/overflow
+                    let prev_line = idx.checked_sub(1).and_then(|p| fn_lines.get(p)).copied().unwrap_or("");
+                    if line.contains("_mm_prefetch")
+                        || prev_line.contains("_mm_prefetch")
+                        || line.contains("prefetch_read_data")
+                        || line.contains("prefetch_write_data")
+                    {
+                        continue;
+                    }
                     out.push(make_phase9_finding(
                         "SMG-ENG-INT",
                         "HIGH",

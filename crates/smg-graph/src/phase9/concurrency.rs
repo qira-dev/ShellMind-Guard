@@ -698,10 +698,15 @@ fn analyze_function_locks(
                     && idx + 2 >= lines.len()
                     && (fn_preceding_low.contains(".unlock()")
                         || fn_preceding_low.contains("->unlock()"));
+                // Go/C++ lock-returning helper ownership transfer (`state.Lock(); ... return state, nil` — GAP-200)
+                let is_lock_returning_helper = !g.norm_name.contains("::")
+                    && trimmed.starts_with(&format!("return {}", g.norm_name))
+                    && !trimmed.to_ascii_lowercase().contains("err");
                 if g.is_manual_unlock
                     && fn_has_any_unlock
                     && !unlocked_in_branch
                     && !is_temp_unlock_relock
+                    && !is_lock_returning_helper
                     && !(lang == Language::Go && go_deferred_unlocks.contains(&g.norm_name))
                 {
                     out.push(make_phase9_finding(
@@ -838,6 +843,15 @@ fn analyze_function_locks(
                 }
                 let norm = norm_lock_name_with_owner(raw_recv, enclosing_type.as_deref());
                 if !norm.is_empty() && !is_ignored_stdio_lock(&norm) {
+                    // GAP-211: C++ temporary RAII lock holder (`*(g_lua.lock())` passed inline to a call)
+                    // unlocks automatically at the end of the full-expression (`;`).
+                    let is_cpp_temp_raii_lock = matches!(lang, Language::Cpp)
+                        && guard_var.is_none()
+                        && (trimmed.contains(&format!("*({norm}.lock())"))
+                            || trimmed.contains(&format!("({norm}.lock())")));
+                    if is_cpp_temp_raii_lock {
+                        continue;
+                    }
                     let manual = matches!(lang, Language::C | Language::Cpp | Language::Go)
                         && guard_var.is_none();
                     let is_shared_read = matches!(method_name, "rlock" | "RLock" | "read");
@@ -983,13 +997,19 @@ fn scopes_compatible(
     if ext_a == "go" && ext_b == "go" {
         let dir_a = a_edge.file.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let dir_b = b_edge.file.rsplit_once('/').map(|x| x.0).unwrap_or("");
-        if dir_a == dir_b {
-            return true;
+        // GAP-199: Two different Go directories are distinct packages (e.g. `gcpkms.Plugin` vs `awskms.Plugin`).
+        if dir_a != dir_b {
+            return false;
         }
-        if let (Some((ta, _)), Some((tb, _))) = (lock_a.split_once("::"), lock_b.split_once("::")) {
-            return ta == tb;
+        // GAP-218: Two different files in the same Go package with distinct concrete transport struct prefixes
+        // (`sseServerConn` vs `streamableServerConn`) should not collide via generic helper names.
+        if let (Some((ta, _)), Some((tb, _))) = (lock_a.split_once("::"), lock_b.split_once("::"))
+            && ta != tb
+            && (ta.ends_with("conn") && tb.ends_with("conn"))
+        {
+            return false;
         }
-        return false;
+        return true;
     }
     true
 }
@@ -1232,13 +1252,15 @@ pub fn solve_cross_function_deadlocks(
 
 fn is_handle_null_err_guard(line: &str, var: &str) -> bool {
     let low = line.to_ascii_lowercase();
+    let low_ns: String = low.chars().filter(|c| !c.is_whitespace()).collect();
     let vlow = var.to_ascii_lowercase();
-    (low.contains(&format!("!{}", vlow))
-        || low.contains(&format!("{} == null", vlow))
-        || low.contains(&format!("{} == nullptr", vlow))
-        || low.contains(&format!("{} < 0", vlow))
-        || low.contains(&format!("{} <= -1", vlow))
-        || low.contains(&format!("{} == -1", vlow))
+    (low_ns.contains(&format!("!{vlow}"))
+        || low_ns.contains(&format!("{vlow}==null"))
+        || low_ns.contains(&format!("{vlow}==nullptr"))
+        || low_ns.contains(&format!("{vlow}==0"))
+        || low_ns.contains(&format!("{vlow}<0"))
+        || low_ns.contains(&format!("{vlow}<=-1"))
+        || low_ns.contains(&format!("{vlow}==-1"))
         || low.contains(&format!("{} == pginvalid_socket", vlow))
         || low.contains(&format!("{} == invalid_socket", vlow))
         || low.contains(&format!("{} == invalid_handle_value", vlow))
@@ -1439,12 +1461,14 @@ fn analyze_function_leaks(
                 if r_off <= 8 && is_handle_null_err_guard(rt, var) {
                     continue;
                 }
+                let rt_ns: String = rt.chars().filter(|c| !c.is_whitespace()).collect();
                 if r_off <= 8
-                    && (rt.contains(&format!("!{}", var))
-                        || rt.contains(&format!("{} == NULL", var))
-                        || rt.contains(&format!("{} == nullptr", var))
-                        || rt.contains(&format!("{} < 0", var))
-                        || rt.contains(&format!("{} == -1", var))
+                    && (rt_ns.contains(&format!("!{var}"))
+                        || rt_ns.contains(&format!("{var}==NULL"))
+                        || rt_ns.contains(&format!("{var}==nullptr"))
+                        || rt_ns.contains(&format!("{var}==0"))
+                        || rt_ns.contains(&format!("{var}<0"))
+                        || rt_ns.contains(&format!("{var}==-1"))
                         || rt.contains("PGINVALID_SOCKET")
                         || rt.contains("INVALID_SOCKET")
                         || rt.contains("INVALID_HANDLE_VALUE")
@@ -1460,6 +1484,21 @@ fn analyze_function_leaks(
                     continue;
                 }
                 let r_low = rt.to_ascii_lowercase();
+                // GAP-226: C success-path ownership transfer right before an error-cleanup `fail:`/`err:` label
+                // (`return ERROR_OK; fail: free(type);`) is NOT a resource leak.
+                let is_success_return_before_fail_label = (r_low.starts_with("return error_ok")
+                    || r_low == "return 0;"
+                    || r_low == "return true;")
+                    && rest_lines[r_off + 1..cidx].iter().any(|fl| {
+                        let flt = fl.trim().to_ascii_lowercase();
+                        matches!(
+                            flt.as_str(),
+                            "fail:" | "err:" | "error:" | "out_err:" | "cleanup_err:"
+                        )
+                    });
+                if is_success_return_before_fail_label {
+                    continue;
+                }
                 let returns_early = r_low.starts_with("return ")
                     || r_low == "return;"
                     || r_low == "return"
@@ -1500,9 +1539,26 @@ fn analyze_function_leaks(
                 }
             }
         } else {
-            // Skip C++ class member fields (`m_fd`, `fd_`) initialized in constructors and closed by RAII destructors.
+            // Skip C++ class member fields (`m_fd`, `fd_`), out-parameter dereferences (`*r_ = accept(...)`),
+            // and C++ constructor member initializations closed by RAII destructors (GAP-212).
             let is_cpp_member_field = matches!(lang, Language::Cpp)
-                && (var.starts_with("m_") || (var.len() > 2 && var.ends_with('_')));
+                && (var.starts_with("m_")
+                    || (var.len() > 2 && var.ends_with('_'))
+                    || trimmed.starts_with('*')
+                    || lines
+                        .first()
+                        .is_some_and(|hdr| {
+                            hdr.contains("::")
+                                && hdr
+                                    .split('(')
+                                    .next()
+                                    .and_then(|s| s.rsplit_once("::"))
+                                    .is_some_and(|(lhs, rhs)| {
+                                        lhs.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                                            .next()
+                                            == Some(rhs.trim())
+                                    })
+                        }));
             if is_cpp_member_field {
                 continue;
             }

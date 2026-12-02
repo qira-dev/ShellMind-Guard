@@ -1252,6 +1252,14 @@ pub(crate) fn build_analyzed_symbol(
             if (stmt_san & bit) != 0 {
                 continue;
             }
+            // GAP-213: C/C++ CLI `main(int argc, char **argv)` opening CLI file arguments via `fopen()`
+            if bit == TAINT_PATH
+                && profile.id_prefix == "cpp"
+                && name == "main"
+                && stmt_low.contains("fopen(")
+            {
+                continue;
+            }
             if is_static_string_only_call(stmt) {
                 continue;
             }
