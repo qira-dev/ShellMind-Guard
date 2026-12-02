@@ -641,7 +641,12 @@ pub(super) const RULES: &[(&str, PackRuleSpec)] = &[
                 "only: [:index",
                 "request.format.json?",
             ],
-            file_exempt_any: &["null_session"],
+            file_exempt_any: &[
+                "null_session",
+                "verify_signature",
+                "verify_hmac",
+                "verify_webhook",
+            ],
             path_require_any: &[],
             symbol: "rails_skip_csrf",
         },

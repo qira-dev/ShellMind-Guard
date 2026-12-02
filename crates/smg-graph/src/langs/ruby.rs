@@ -179,6 +179,9 @@ impl ControllerFilters {
     }
 
     fn is_csrf_exempt_for(&self, method_name: &str) -> bool {
+        if self.csrf_global {
+            return false;
+        }
         self.csrf_exempt_global || self.csrf_exempt_only.contains(method_name)
     }
 }
@@ -506,6 +509,12 @@ fn collect_controller_filters(body: Node, src: &[u8], out: &mut ControllerFilter
         let callee = node_text(m, src).trim();
         match callee {
             "before_action" | "before_filter" => {
+                if low.contains("verify_signature")
+                    || low.contains("verify_hmac")
+                    || low.contains("verify_webhook")
+                {
+                    out.csrf_global = true;
+                }
                 if low.contains("authenticate")
                     || low.contains("require_login")
                     || low.contains("authorize")

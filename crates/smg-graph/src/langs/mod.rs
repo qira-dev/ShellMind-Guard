@@ -915,6 +915,36 @@ fn is_safe_const_exec_call(stmt_low: &str) -> bool {
     false
 }
 
+/// Returns `true` when an ORM `.where("col ILIKE ?", "%#{input}%")` / `.Where("... LIKE ?", ...)`
+/// call has a static SQL template literal containing `?` (with no interpolation inside the
+/// template literal itself), so any interpolation/concat occurs strictly in bound parameter args.
+fn is_parameterized_question_mark_where(stmt: &str) -> bool {
+    let low = stmt.to_ascii_lowercase();
+    for marker in [".where(", ".joins(", ".having("] {
+        if let Some(pos) = low.find(marker) {
+            let after = stmt[pos + marker.len()..].trim_start();
+            let quote = match after.as_bytes().first().copied() {
+                Some(b'"') => '"',
+                Some(b'\'') => '\'',
+                _ => continue,
+            };
+            let rest = &after[1..];
+            if let Some(end_q) = rest.find(quote) {
+                let tmpl = &rest[..end_q];
+                let trailing = rest[end_q + 1..].trim_start();
+                if tmpl.contains('?')
+                    && !tmpl.contains("#{")
+                    && !tmpl.contains("${")
+                    && trailing.starts_with(',')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_static_string_only_call(stmt: &str) -> bool {
     // Reject calls whose arguments are purely static literals (e.g. `system("ls -la")`, `exec("git status")`)
     let trimmed_stmt = stmt.trim();
@@ -1223,6 +1253,12 @@ pub(crate) fn build_analyzed_symbol(
                 continue;
             }
             if is_static_string_only_call(stmt) {
+                continue;
+            }
+            // Parameterized ORM `.where("col ILIKE ?", "%#{input}%")` / `.Where("... LIKE ?", ...)`
+            // where the SQL template (1st arg) is a static `?`-placeholder string literal without
+            // interpolation; interpolation/concat is strictly inside bound parameter arguments.
+            if bit == TAINT_SQL && is_parameterized_question_mark_where(stmt) {
                 continue;
             }
             // PHP `file_get_contents('php://input')` reads the constant HTTP request body stream, not a user-controlled path

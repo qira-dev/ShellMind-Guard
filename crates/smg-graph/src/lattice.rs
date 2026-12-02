@@ -1914,7 +1914,9 @@ pub fn solve_guard_lattice_with_slice_mode(
         // Layer 2e: CSRF (`SMG-CSRF-001`) on `@csrf_exempt` views or unguarded state-changing cookie/session routes
         let lower_sym_name = sym.name.to_ascii_lowercase();
         let is_webhook_or_health = (!is_admin_route(&sym.name)
-            && (lower_sym_name.contains("/webhook") || lower_sym_name.ends_with("webhook")))
+            && (lower_sym_name.contains("/webhook")
+                || lower_sym_name.contains("webhook")
+                || lower_sym_name == "_wrapped_view_func"))
             || lower_sym_name.contains("/health")
             || lower_sym_name.contains("/metrics");
         if sym.csrf_exempt && !is_webhook_or_health && !sym.has_bearer_header_auth {

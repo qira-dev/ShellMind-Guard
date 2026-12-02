@@ -998,6 +998,17 @@ fn has_ownership_filter_with_env(code: &str, env: Option<&TaintEnv>) -> bool {
     if ownership_cmp_re().is_match(&low) {
         return true;
     }
+    // ASP.NET Core admin/elevation policy attributes (`[Authorize(Policy = Policies.RequiresElevation)]`)
+    // and explicit customer/owner validation helpers (`validateAddress($id, $ctx, $customer)`).
+    if low.contains("requireselevation")
+        || low.contains("requiresadmin")
+        || low.contains("validateaddress(")
+        || low.contains("validateowner(")
+        || low.contains("verifyowner(")
+        || low.contains("assertowner(")
+    {
+        return true;
+    }
     // Check if an authenticated user principal is passed into a DB CRUD statement (single or multi-line),
     // using active non-literal code so log strings containing `"req.user"` cannot spoof ownership.
     let active_low = strip_comments_and_non_attr_strings(&masked).to_ascii_lowercase();
@@ -2468,6 +2479,13 @@ fn has_dynamic_sql_interpolation_with_env(node: Node, src: &[u8], env: Option<&T
             || ftxt.ends_with(".format")
             || ftxt.ends_with(".concat")
         {
+            // Python `psycopg.sql.SQL("... %s ...").format(conflict=SQL("DO NOTHING"))` is safe composable SQL.
+            if ftxt.ends_with(".format")
+                && (txt.trim_start().starts_with("SQL(")
+                    || txt.trim_start().starts_with("sql.SQL("))
+            {
+                return false;
+            }
             if let Some(e) = env
                 && is_pure_safe_literal_expr(node, src, e)
             {
@@ -3895,7 +3913,17 @@ fn analyze_statement_block_depth(
             let touches_sql_var = lhs_names.iter().any(|n| env.sql_vars.contains(n))
                 || expr_references_any(rhs_txt, &env.sql_vars);
 
+            let is_param_orm_where = {
+                let rlow = rhs_txt.to_ascii_lowercase();
+                (rlow.contains(".where(\"") || rlow.contains(".joins(\""))
+                    && rlow.contains("?\",")
+                    && !rlow
+                        .split("?\",")
+                        .next()
+                        .is_some_and(|head| head.contains("${") || head.contains("#{"))
+            };
             if !rhs_is_safe_tagged_sql
+                && !is_param_orm_where
                 && !is_pure_safe_literal_expr(rhs_node, src, env)
                 && ((rhs_direct_mask & TAINT_SQL != 0) || (rhs_param_mask & TAINT_SQL != 0))
                 && touches_sql_var

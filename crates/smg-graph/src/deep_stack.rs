@@ -1211,9 +1211,14 @@ fn is_mass_assignment_line(
                 | "result"
                 | "payload"
                 | "env"
-        ) || recv.ends_with("_params")
+        ) || recv.starts_with('_')
+            || recv.ends_with("_params")
             || recv.ends_with("_dict")
             || recv.ends_with("_map")
+            || recv.ends_with("_requests")
+            || recv.ends_with("_cache")
+            || recv.ends_with("_attrs")
+            || recv.ends_with("_headers")
         {
             return false;
         }

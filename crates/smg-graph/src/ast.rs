@@ -1121,8 +1121,18 @@ pub(crate) fn classify_sink(name: &str, body: &str) -> Option<SinkKind> {
         && !low_name.contains("balance")
         && !low_name.contains("wallet")
         && !low_name.contains("payment");
+    let is_text_formatter = (low_name.contains("markdown")
+        || low_name.contains("format")
+        || low_name.contains("render")
+        || low_name.contains("escape")
+        || low_name.contains("sanitize"))
+        && !low_name.contains("balance")
+        && !low_name.contains("wallet")
+        && !low_name.contains("payment")
+        && !low_name.contains("transfer");
     if !is_non_financial_withdraw
         && !is_credential_helper
+        && !is_text_formatter
         && (low_body.contains("balance")
             || low_name.contains("balance")
             || low_name.contains("withdraw")

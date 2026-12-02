@@ -48,7 +48,12 @@ pub(crate) const PROFILE: LangProfile = LangProfile {
         "new streamreader(",
         "path.combine(",
     ],
-    path_sanitizers: &["path.getfilename(", "getfullpath(", ".startswith("],
+    path_sanitizers: &[
+        "path.getfilename(",
+        "getfullpath(",
+        ".startswith(",
+        "iscontainedin(",
+    ],
     ssrf_sinks: &[
         "httpclient.getasync(",
         "httpclient.getstringasync(",

@@ -601,7 +601,13 @@ fn scan_oauth_pkce_state_redirect(
                 || win_low.contains("state=")
                 || win_low.contains("'state'");
             let has_pkce = win_low.contains("code_challenge");
-            if !has_state || !has_pkce {
+            // Confidential server-side PHP OAuth2 provider adapters (`src/.../OAuth2/*.php` with `http_build_query` + `'state'`)
+            // perform server-to-server token exchange using `client_secret` and already enforce CSRF `state` binding.
+            let is_confidential_php_adapter = rel_path.ends_with(".php")
+                && has_state
+                && (rel_path.to_ascii_lowercase().contains("/oauth2/")
+                    || win_low.contains("http_build_query("));
+            if (!has_state || !has_pkce) && !is_confidential_php_adapter {
                 push_unique(
                     out,
                     mk_finding_conf(
