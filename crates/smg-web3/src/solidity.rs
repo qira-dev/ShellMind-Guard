@@ -1041,9 +1041,18 @@ fn extract_contract(
     }
 
     // 1-hop intra-contract internal/private helper call EffectOp expansion
-    let helper_ops: HashMap<String, Vec<EffectOp>> = functions
+    // Track helpers that already enforce `nonReentrant` / inline mutex so their inlined external calls
+    // do not falsely trigger CEI reentrancy on thin external wrapper functions (GAP-206).
+    let helper_ops: HashMap<String, (Vec<EffectOp>, bool)> = functions
         .iter()
-        .map(|f| (f.name.clone(), f.ops.clone()))
+        .map(|f| {
+            let locked = f
+                .modifiers
+                .iter()
+                .any(|m| modifier_is_lock_name(m, &custom_lock_modifiers))
+                || has_inline_reentrancy_mutex(&f.body_text);
+            (f.name.clone(), (f.ops.clone(), locked))
+        })
         .collect();
     for f in &mut functions {
         let mut expanded = Vec::with_capacity(f.ops.len());
@@ -1056,7 +1065,7 @@ fn extract_contract(
             } = op
             {
                 if callee != &f.name
-                    && let Some(callee_ops) = helper_ops.get(callee)
+                    && let Some((callee_ops, callee_locked)) = helper_ops.get(callee)
                 {
                     for (idx, cop) in callee_ops.iter().enumerate() {
                         match cop {
@@ -1090,7 +1099,11 @@ fn extract_contract(
                                 ..
                             } => {
                                 expanded.push(EffectOp::ExternalCall {
-                                    has_callback_risk: *has_callback_risk,
+                                    has_callback_risk: if *callee_locked {
+                                        false
+                                    } else {
+                                        *has_callback_risk
+                                    },
                                     kind: kind.clone(),
                                     line: *line,
                                     byte_offset: byte_offset.saturating_add(idx),
@@ -1500,7 +1513,10 @@ fn check_initializer_and_admin_access(
             || f.body_text.contains("_initializing")
             || f.body_text.contains("_disableInitializers")
             || (f.body_text.contains("require(")
-                && (f.body_text.contains("== 0") || f.body_text.contains("== address(0)")));
+                && (f.body_text.contains("== 0") || f.body_text.contains("== address(0)")))
+            // Custom one-time init guard: `if (factory != address(0)) revert FactoryAlreadySet();` (GAP-207)
+            || ((f.body_text.contains("!= address(0)") || f.body_text.contains("!= 0"))
+                && f.body_text.contains("revert"));
         if !guarded {
             let mut conf = Confidence::Confirmed;
             let mut note = String::new();

@@ -564,6 +564,7 @@ pub fn analyze_solana_pda_depth_with_ctx(
         if (trimmed.contains("invoke(") || trimmed.contains("invoke_signed("))
             && !trimmed.contains("native_invoke(")
             && !trimmed.contains("native_invoke_signed(")
+            && !trimmed.contains(".invoke_signed(")
             && !trimmed.starts_with("fn ")
         {
             let win_start = idx.saturating_sub(15);
@@ -578,9 +579,11 @@ pub fn analyze_solana_pda_depth_with_ctx(
                 || window.contains("system_instruction::")
                 || window.contains("spl_token::instruction::")
                 || window.contains("spl_associated_token_account::instruction::")
-                || window.contains("spl_token::instruction::")
                 || window.contains("spl_token_2022::instruction::")
+                || window.contains("spl_noop::instruction")
                 || window.contains("close_account(")
+                || window.contains("freeze_account(")
+                || window.contains("thaw_account(")
                 || window.contains("initialize_mint2(")
                 || window.contains("token_interface::")
                 || window.contains("TokenInterface")
@@ -753,7 +756,16 @@ pub fn analyze_move_ultra_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
                     || ty.ends_with("Ticket")
                     || ty.contains("Ticket<")
             });
-            if mutates_treasury && !has_auth_param {
+            // GAP-205: Skip Sui Move interface-only stub functions whose entire body is `abort <n>`
+            let body_window = lines[idx..(idx + 12).min(lines.len())].join(" ");
+            let is_abort_only_stub = body_window
+                .split_once('{')
+                .and_then(|(_, r)| r.split_once('}'))
+                .is_some_and(|(inner, _)| {
+                    let t = inner.trim().trim_end_matches(';').trim();
+                    t.starts_with("abort ") && !t.contains(';')
+                });
+            if mutates_treasury && !has_auth_param && !is_abort_only_stub {
                 findings.push(mk_web3_finding(
                     "SMG-MOVE-ENTRY-NO-AUTH",
                     "CRITICAL",

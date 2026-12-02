@@ -397,9 +397,9 @@ fn inspect_anchor_accounts_struct(
             || fname_low.ends_with("_ata")
             || fname_low.ends_with("_vault_signer")
             || fname_low.ends_with("_bundle_owner");
-        // Anchor `/// CHECK:` doc comments explicitly documenting external CPI validation or arbitrary recipient
+        // Anchor `/// CHECK:` doc comments explicitly documenting external CPI / instruction validation (GAP-203)
         let prev_doc_low = {
-            let start = line.saturating_sub(4);
+            let start = line.saturating_sub(7);
             let all_lines: Vec<&str> = std::str::from_utf8(src).unwrap_or("").lines().collect();
             all_lines[start..line.saturating_sub(1).min(all_lines.len())]
                 .join(" ")
@@ -408,7 +408,11 @@ fn inspect_anchor_accounts_struct(
         let has_documented_cpi_or_arbitrary_check = prev_doc_low.contains("check:")
             && (prev_doc_low.contains("cpi")
                 || prev_doc_low.contains("can be arbitrary")
-                || prev_doc_low.contains("validated by"));
+                || prev_doc_low.contains("validated")
+                || prev_doc_low.contains("checked in")
+                || prev_doc_low.contains("neither written")
+                || prev_doc_low.contains("pda")
+                || prev_doc_low.contains("downstream program"));
         let is_authority_name = !is_non_signing_dest
             && !has_documented_cpi_or_arbitrary_check
             && [
@@ -608,6 +612,11 @@ fn inspect_solana_instruction_fn(
                 && !cpi_window.contains("system_instruction::")
                 && !cpi_window.contains("spl_token::instruction::")
                 && !cpi_window.contains("spl_associated_token_account::instruction::")
+                && !cpi_window.contains("spl_token_2022::instruction::")
+                && !cpi_window.contains("spl_noop::instruction")
+                && !cpi_window.contains("freeze_account(")
+                && !cpi_window.contains("thaw_account(")
+                && !line.contains(".invoke_signed(")
                 && !cpi_window.contains("check_program_account")
                 && !cpi_window.contains("::ID")
                 && !cpi_window.contains("::id()")
@@ -951,7 +960,17 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
             || body_low.contains("assert_owner(")
             || body_low.contains("check_owner(")
             || body_low.contains("verify_owner(");
-        if is_privileged && !has_cap_or_sender_auth {
+        // GAP-205: Skip Sui Move interface-only stub functions whose entire body is `abort <n>`
+        let is_abort_only_stub = body_low
+            .trim()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .starts_with("abort ")
+            && !body_low.trim().trim_matches(|c| c == '{' || c == '}').trim().trim_end_matches(';').contains(';');
+        if is_privileged && !has_cap_or_sender_auth && !is_abort_only_stub {
             findings.push(LocalStaticFinding {
                 rule_id: "SMG-WEB3-MOVE".into(),
                 severity: "CRITICAL".into(),

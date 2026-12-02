@@ -383,6 +383,7 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
                 | "spec"
                 | "testdata"
                 | "testing"
+                | "_testing"
                 | "testutil"
                 | "testutils"
                 | "testhelpers"
