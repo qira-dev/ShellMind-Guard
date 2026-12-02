@@ -2032,7 +2032,10 @@ def parse_doc(data):
 "#,
         )]);
         assert!(
-            !r_yaml.findings.iter().any(|f| f.rule_id == "SMG-CMDI-DESER"),
+            !r_yaml
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "SMG-CMDI-DESER"),
             "GAP-244: Loader=AnsibleLoader must not trigger SMG-CMDI-DESER: {:#?}",
             r_yaml.findings
         );

@@ -915,7 +915,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
     let mut docker_root_lines: Vec<usize> = Vec::new();
     let mut docker_last_non_root_line: Option<usize> = None;
     let mut docker_current_stage: Option<String> = None;
-    let mut docker_non_root_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut docker_non_root_stages: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
@@ -1141,10 +1142,7 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .get(idx + 1..(idx + 4).min(lines.len()))
                 .unwrap_or(&[])
                 .iter()
-                .filter(|l| {
-                    !l.contains("-----END ")
-                        && !l.contains("-----BEGIN ")
-                })
+                .filter(|l| !l.contains("-----END ") && !l.contains("-----BEGIN "))
                 .map(|l| {
                     let s = l
                         .trim()
@@ -1165,10 +1163,7 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 })
                 .sum();
             let inline_b64 = {
-                let raw_after = line
-                    .split("PRIVATE KEY-----")
-                    .nth(1)
-                    .unwrap_or("");
+                let raw_after = line.split("PRIVATE KEY-----").nth(1).unwrap_or("");
                 if raw_after.starts_with('"') || raw_after.starts_with('\'') {
                     0
                 } else {
@@ -1977,7 +1972,10 @@ mod tests {
         let aws_real = concat!("AKIA", "Z7X9K2M4P8Q1R5T3");
         let stripe_real = concat!("sk_live_", "51H9xK2L8mNpQ4rStUvWxYz78");
         let github_real = concat!("ghp_", "9aBcDeFgHiJkLmNoPqRsTuVwXyZ12345");
-        let pem_real = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1\n-----END RSA PRIVATE KEY-----");
+        let pem_real = concat!(
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1\n-----END RSA PRIVATE KEY-----"
+        );
         let dburi_real = concat!(
             "postgres://",
             "admin:S3cr3tP4ss99@db.prod.internal:5432/app"
