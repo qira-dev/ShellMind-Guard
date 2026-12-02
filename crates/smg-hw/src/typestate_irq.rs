@@ -2228,9 +2228,18 @@ fn analyze_single_hw_function(
         }
 
         // 4. DMA / Userspace Double-Fetch TOCTOU (`SMG-HW-TOCTOU`)
-        if !ext_ptrs.is_empty() {
+        // GAP-253: Exclude STM32/CMSIS hardware register writes (`WRITE_REG`/`SET_BIT`/`CLEAR_BIT`/`MODIFY_REG`)
+        // and peripheral DMA controller MMIO register polling (`DMA2_Stream2->NDTR`).
+        let is_hw_reg_write_macro = trimmed.contains("WRITE_REG(")
+            || trimmed.contains("SET_BIT(")
+            || trimmed.contains("CLEAR_BIT(")
+            || trimmed.contains("MODIFY_REG(");
+        if !ext_ptrs.is_empty() && !is_hw_reg_write_macro {
             for ep in &ext_ptrs {
                 if snapshotted_ext_ptrs.contains(ep) {
+                    continue;
+                }
+                if ep.starts_with("DMA") && (ep.contains("_Stream") || ep.contains("_Channel")) {
                     continue;
                 }
                 let arrow = format!("{}->", ep);
@@ -2240,6 +2249,21 @@ fn analyze_single_hw_function(
                         .find(after_arrow)
                         .map(|m| m.as_str().to_string())
                         .unwrap_or_default();
+                    if matches!(
+                        curr_field.as_str(),
+                        "NDTR"
+                            | "CR"
+                            | "SR"
+                            | "ISR"
+                            | "LIFCR"
+                            | "HIFCR"
+                            | "PAR"
+                            | "M0AR"
+                            | "M1AR"
+                            | "FCR"
+                    ) {
+                        continue;
+                    }
                     let is_cond = low.starts_with("if")
                         || low.contains(" < ")
                         || low.contains(" > ")

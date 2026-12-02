@@ -122,7 +122,15 @@ pub fn analyze_solana_rust_file_with_ctx(
     let mut sctx = workspace_ctx.cloned().unwrap_or_default();
     collect_solana_file_context(tree.root_node(), src, &mut sctx, 0);
 
-    walk_rust_solana(tree.root_node(), src, rel_path, &sctx, &mut findings, 0);
+    walk_rust_solana(
+        tree.root_node(),
+        src,
+        source,
+        rel_path,
+        &sctx,
+        &mut findings,
+        0,
+    );
     findings
 }
 
@@ -317,6 +325,7 @@ fn has_derive_accounts_attr(node: Node, src: &[u8]) -> bool {
 fn walk_rust_solana(
     node: Node,
     src: &[u8],
+    orig_source: &str,
     rel_path: &str,
     sctx: &SolanaFileContext,
     findings: &mut Vec<LocalStaticFinding>,
@@ -327,7 +336,7 @@ fn walk_rust_solana(
     }
     match node.kind() {
         "struct_item" if has_derive_accounts_attr(node, src) => {
-            inspect_anchor_accounts_struct(node, src, rel_path, sctx, findings);
+            inspect_anchor_accounts_struct(node, src, orig_source, rel_path, sctx, findings);
             return;
         }
         "function_item" => {
@@ -337,13 +346,14 @@ fn walk_rust_solana(
     }
     let mut c = node.walk();
     for ch in node.children(&mut c) {
-        walk_rust_solana(ch, src, rel_path, sctx, findings, depth + 1);
+        walk_rust_solana(ch, src, orig_source, rel_path, sctx, findings, depth + 1);
     }
 }
 
 fn inspect_anchor_accounts_struct(
     struct_node: Node,
     src: &[u8],
+    orig_source: &str,
     rel_path: &str,
     sctx: &SolanaFileContext,
     findings: &mut Vec<LocalStaticFinding>,
@@ -397,10 +407,11 @@ fn inspect_anchor_accounts_struct(
             || fname_low.ends_with("_ata")
             || fname_low.ends_with("_vault_signer")
             || fname_low.ends_with("_bundle_owner");
-        // Anchor `/// CHECK:` doc comments explicitly documenting external CPI / instruction validation (GAP-203)
+        // Anchor `/// CHECK:` doc comments explicitly documenting external CPI / instruction validation (GAP-203, GAP-246)
+        // Read from `orig_source` (pre-comment-strip) so `/// CHECK:` doc comments are preserved 1:1 by line number.
         let prev_doc_low = {
             let start = line.saturating_sub(7);
-            let all_lines: Vec<&str> = std::str::from_utf8(src).unwrap_or("").lines().collect();
+            let all_lines: Vec<&str> = orig_source.lines().collect();
             all_lines[start..line.saturating_sub(1).min(all_lines.len())]
                 .join(" ")
                 .to_ascii_lowercase()
@@ -412,7 +423,11 @@ fn inspect_anchor_accounts_struct(
                 || prev_doc_low.contains("checked in")
                 || prev_doc_low.contains("neither written")
                 || prev_doc_low.contains("pda")
-                || prev_doc_low.contains("downstream program"));
+                || prev_doc_low.contains("downstream")
+                || prev_doc_low.contains("doesn't have to sign")
+                || prev_doc_low.contains("does not have to sign")
+                || prev_doc_low.contains("need not sign")
+                || prev_doc_low.contains("not a signer"));
         let is_authority_name = !is_non_signing_dest
             && !has_documented_cpi_or_arbitrary_check
             && [
@@ -969,7 +984,12 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
             .trim_end_matches(';')
             .trim()
             .starts_with("abort ")
-            && !body_low.trim().trim_matches(|c| c == '{' || c == '}').trim().trim_end_matches(';').contains(';');
+            && !body_low
+                .trim()
+                .trim_matches(|c| c == '{' || c == '}')
+                .trim()
+                .trim_end_matches(';')
+                .contains(';');
         if is_privileged && !has_cap_or_sender_auth && !is_abort_only_stub {
             findings.push(LocalStaticFinding {
                 rule_id: "SMG-WEB3-MOVE".into(),

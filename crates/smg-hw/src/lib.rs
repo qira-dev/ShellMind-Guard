@@ -976,4 +976,31 @@ void write_sector(uint32_t addr, const uint8_t *buf, uint32_t len) {
             "Batch J safe firmware typestate, bounds, keyid, and raw storage patterns must have zero FPs: {hits:#?}"
         );
     }
+
+    #[test]
+    fn test_wave5_batch_w_stm32_dma_reg_write_and_polling() {
+        let dir = std::env::temp_dir().join(format!("smg_w5_hw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let stm32_c = r#"
+void HAL_ETH_RxInit(ETH_DMADescTypeDef *dmarxdesc, uint32_t addr) {
+    if (dmarxdesc->BackupAddr0 != 0U) {
+        WRITE_REG(dmarxdesc->BackupAddr0, addr);
+    }
+}
+void spi_poll(DMA_Stream_TypeDef *DMA2_Stream2) {
+    if (DMA2_Stream2->NDTR > 0U) {
+        while (DMA2_Stream2->NDTR > 0U) {}
+    }
+}
+"#;
+        let f1 = mk_mem_file("drivers/stm32_eth.c", Language::C, stm32_c);
+        let hits = scan_hardware_repo(&dir, &[f1], true);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !hits.iter().any(|h| h.rule_id == "SMG-HW-TOCTOU"),
+            "GAP-253: STM32 WRITE_REG and DMA2_Stream2->NDTR polling must not trigger SMG-HW-TOCTOU: {hits:#?}"
+        );
+    }
 }

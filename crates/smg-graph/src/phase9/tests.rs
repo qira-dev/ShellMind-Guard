@@ -842,3 +842,65 @@ public class SyncActivity {
         r_mob.findings
     );
 }
+
+#[test]
+fn test_wave5_batch_w_systems_memory_leak_and_const_int() {
+    // GAP-247, GAP-248, GAP-252, GAP-254: C negated-open guard, zhalloc+strlen sprintf,
+    // out-param ownership transfer before cleanup:, and FreeRTOS Hungarian ALL_CAPS macros
+    let c_safe = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+long check_wtmp(const char *path) {
+    FILE *in;
+    if (!(in = fopen(path, "r")))
+        return 0;
+    fclose(in);
+    return 1;
+}
+
+char *format_sched(const char *tbuf, const char *cmd) {
+    char *t = zhalloc(5 + strlen(tbuf) + strlen(cmd));
+    sprintf(t, "%s %s", tbuf, cmd);
+    return t;
+}
+
+int init_ctx(void **context) {
+    void *mycontext = malloc(64);
+    if (!mycontext) {
+        return -1;
+    }
+    *context = mycontext;
+    return TSS2_RC_SUCCESS;
+cleanup:
+    free(mycontext);
+    return -1;
+}
+
+void *alloc_freertos_buf(void) {
+    return pvPortMalloc(sizeof(int) + xSEND_BUFFER_SIZE + 1);
+}
+"#;
+    let rust_safe = r#"
+pub struct BigInt<const N: usize>([u64; N]);
+impl<const N: usize> BigInt<N> {
+    pub fn as_extended(&self) -> &[u64] {
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), N + 1) }
+    }
+}
+"#;
+    let r = run_inline(&[("src/systems_safe.c", c_safe), ("src/div.rs", rust_safe)]);
+    assert!(
+        !r.findings.iter().any(|f| {
+            (f.file == "src/systems_safe.c"
+                && matches!(
+                    f.rule_id.as_str(),
+                    "SMG-ENG-LEAK" | "SMG-MEM-BOUNDS" | "SMG-ENG-INT"
+                ))
+                || (f.file == "src/div.rs" && f.rule_id == "SMG-ENG-INT")
+        }),
+        "GAP-247/248/249/252/254: safe C/Rust systems patterns must have zero FPs: {:#?}",
+        r.findings
+    );
+}

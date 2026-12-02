@@ -1445,17 +1445,22 @@ fn analyze_function_leaks(
 
         // If closed at tail/happy path, check whether any early return/throw runs BEFORE close_idx!
         if let Some(cidx) = close_idx {
-            let mut in_open_err_check = (trimmed.starts_with("while ")
-                || trimmed.starts_with("while(")
-                || trimmed.starts_with("if ")
-                || trimmed.starts_with("if("))
-                && (trimmed.contains("== -1")
-                    || trimmed.contains("< 0")
-                    || trimmed.contains("== NULL")
-                    || trimmed.contains("== nullptr")
-                    || trimmed.contains("PGINVALID_SOCKET")
-                    || trimmed.contains("INVALID_SOCKET")
-                    || trimmed.contains("err != nil"));
+            let trimmed_ns: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_negated_open_guard = trimmed_ns.starts_with(&format!("if(!({var}="))
+                || trimmed_ns.starts_with(&format!("if(!{var}="));
+            let mut in_open_err_check = is_negated_open_guard
+                || ((trimmed.starts_with("while ")
+                    || trimmed.starts_with("while(")
+                    || trimmed.starts_with("if ")
+                    || trimmed.starts_with("if("))
+                    && (trimmed.contains("== -1")
+                        || trimmed.contains("< 0")
+                        || trimmed.contains("== NULL")
+                        || trimmed.contains("== nullptr")
+                        || trimmed.contains("PGINVALID_SOCKET")
+                        || trimmed.contains("INVALID_SOCKET")
+                        || trimmed.contains("err != nil")));
+            let mut open_err_single_stmt = in_open_err_check && !trimmed.contains('{');
             for (r_off, rl) in rest_lines[..cidx].iter().enumerate() {
                 let rt = rl.trim();
                 if r_off <= 8 && is_handle_null_err_guard(rt, var) {
@@ -1475,26 +1480,37 @@ fn analyze_function_leaks(
                         || rt.contains("err != nil"))
                 {
                     in_open_err_check = true;
+                    open_err_single_stmt = !rt.contains('{');
                     continue;
                 }
                 if in_open_err_check {
-                    if rt == "}" || rt.starts_with("} else") {
+                    if rt == "}"
+                        || rt.starts_with("} else")
+                        || (open_err_single_stmt && rt.ends_with(';'))
+                    {
                         in_open_err_check = false;
+                        open_err_single_stmt = false;
                     }
                     continue;
                 }
                 let r_low = rt.to_ascii_lowercase();
-                // GAP-226: C success-path ownership transfer right before an error-cleanup `fail:`/`err:` label
-                // (`return ERROR_OK; fail: free(type);`) is NOT a resource leak.
+                // GAP-226 & GAP-252: C success-path ownership transfer right before an error-cleanup
+                // `fail:`/`err:`/`cleanup:` label (`*context = mycontext; return TSS2_RC_SUCCESS;`) is NOT a leak.
+                let is_out_param_transfer = rest_lines[..r_off].iter().any(|pl| {
+                    let pt = pl.trim();
+                    pt.starts_with('*') && pt.contains('=') && pt.contains(var)
+                });
                 let is_success_return_before_fail_label = (r_low.starts_with("return error_ok")
                     || r_low == "return 0;"
-                    || r_low == "return true;")
+                    || r_low == "return true;"
+                    || (r_low.starts_with("return ")
+                        && (r_low.contains("_success") || r_low.contains("_ok"))))
                     && rest_lines[r_off + 1..cidx].iter().any(|fl| {
                         let flt = fl.trim().to_ascii_lowercase();
                         matches!(
                             flt.as_str(),
                             "fail:" | "err:" | "error:" | "out_err:" | "cleanup_err:"
-                        )
+                        ) || (is_out_param_transfer && flt == "cleanup:")
                     });
                 if is_success_return_before_fail_label {
                     continue;
@@ -1545,20 +1561,18 @@ fn analyze_function_leaks(
                 && (var.starts_with("m_")
                     || (var.len() > 2 && var.ends_with('_'))
                     || trimmed.starts_with('*')
-                    || lines
-                        .first()
-                        .is_some_and(|hdr| {
-                            hdr.contains("::")
-                                && hdr
-                                    .split('(')
-                                    .next()
-                                    .and_then(|s| s.rsplit_once("::"))
-                                    .is_some_and(|(lhs, rhs)| {
-                                        lhs.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                                            .next()
-                                            == Some(rhs.trim())
-                                    })
-                        }));
+                    || lines.first().is_some_and(|hdr| {
+                        hdr.contains("::")
+                            && hdr
+                                .split('(')
+                                .next()
+                                .and_then(|s| s.rsplit_once("::"))
+                                .is_some_and(|(lhs, rhs)| {
+                                    lhs.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                                        .next()
+                                        == Some(rhs.trim())
+                                })
+                    }));
             if is_cpp_member_field {
                 continue;
             }

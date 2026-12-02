@@ -1269,4 +1269,47 @@ module sui::coin {
             "Stale Chainlink oracle must emit exactly 1 deduplicated finding: {oracle_hits:#?}"
         );
     }
+
+    #[test]
+    fn test_wave5_batch_w_solana_ata_and_check_docs() {
+        let dir = std::env::temp_dir().join(format!("smg_w5_web3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sol_src = r#"use anchor_lang::prelude::*;
+#[derive(Accounts)]
+pub struct BuySpl<'info> {
+    #[account(
+        init_if_needed,
+        payer = buyer,
+        associated_token::mint = currency,
+        associated_token::authority = buyer,
+    )]
+    pub buyer_ta: Account<'info, TokenAccount>,
+    /// CHECK: downstream
+    pub tree_authority: UncheckedAccount<'info>,
+    /// CHECK: stored on bid_state and doesn't have to sign
+    pub owner: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub buyer: Signer<'info>,
+}
+"#;
+        let files = vec![IndexedFile {
+            rel_path: "programs/market/src/buy.rs".into(),
+            abs_path: dir.join("programs/market/src/buy.rs"),
+            language: Language::Rust,
+            size_bytes: sol_src.len() as u64,
+            blake3_hash: String::new(),
+            mtime_ns: 0,
+            cached_bytes: Some(sol_src.as_bytes().to_vec()),
+        }];
+        let hits = scan_web3_repo(&dir, &files, true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !hits.iter().any(|h| matches!(
+                h.rule_id.as_str(),
+                "SMG-SOL-INIT-IF-NEEDED" | "SMG-WEB3-SOLANA"
+            )),
+            "GAP-245/246: canonical ATA init_if_needed & documented /// CHECK must not FP: {hits:#?}"
+        );
+    }
 }

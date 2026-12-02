@@ -459,23 +459,29 @@ fn scan_c_cpp_function(
                 && src_arg.starts_with('"')
                 && src_arg.ends_with('"')
                 && src_arg.len() <= 10;
-            let dst_sized_by_strlen = (api == "strcpy" || api == "strcat")
+            let dst_sized_by_strlen = (api == "strcpy" || api == "strcat" || api == "sprintf")
                 && !dst_arg.is_empty()
                 && !src_arg.is_empty()
                 && {
                     let prev_start = idx.saturating_sub(8);
-                    let strlen_pat = format!("strlen({})", src_arg);
                     let win = lines[prev_start..idx].join("\n");
                     let has_alloc_for_dst = lines[prev_start..idx].iter().any(|prev| {
                         let plow = prev.to_ascii_lowercase();
                         prev.contains(dst_arg)
                             && (plow.contains("malloc(")
                                 || plow.contains("zalloc(")
+                                || plow.contains("zhalloc(")
                                 || plow.contains("calloc(")
                                 || plow.contains("alloca(")
                                 || plow.contains("_alloc("))
+                            && (api != "sprintf" || plow.contains("strlen("))
                     });
-                    has_alloc_for_dst && win.contains(&strlen_pat)
+                    if api == "sprintf" {
+                        has_alloc_for_dst
+                    } else {
+                        let strlen_pat = format!("strlen({})", src_arg);
+                        has_alloc_for_dst && win.contains(&strlen_pat)
+                    }
                 };
             let safe_numeric_sprintf =
                 (api == "sprintf" || api == "vsprintf") && !trimmed.contains("%s");
@@ -679,13 +685,12 @@ fn scan_c_cpp_function(
                     && !expr_nospace.contains('*')
                     && !expr_nospace.contains("<<");
                 // GAP-225: Unary pointer dereference `malloc(*size)` is NOT binary multiplication
-                let is_unary_ptr_deref_only = cleaned_expr.trim().starts_with('*')
-                    && {
-                        let after_star = cleaned_expr.trim().trim_start_matches('*').trim();
-                        !after_star.contains('*')
-                            && !after_star.contains('+')
-                            && !after_star.contains("<<")
-                    };
+                let is_unary_ptr_deref_only = cleaned_expr.trim().starts_with('*') && {
+                    let after_star = cleaned_expr.trim().trim_start_matches('*').trim();
+                    !after_star.contains('*')
+                        && !after_star.contains('+')
+                        && !after_star.contains("<<")
+                };
                 // GAP-214 & GAP-225: C++ `std::string::size() + 1` or widened `static_cast<size_t>(non_neg_int) + 1`
                 let is_safe_cpp_size_plus_one = expr_nospace.ends_with("+1")
                     && !expr_nospace.contains('*')
@@ -708,9 +713,28 @@ fn scan_c_cpp_function(
                     let is_google_k_const = tok.starts_with('k')
                         && tok.len() > 2
                         && tok.chars().nth(1).is_some_and(|ch| ch.is_ascii_uppercase());
+                    // GAP-254: FreeRTOS Hungarian-prefixed ALL_CAPS macros (`xSEND_BUFFER_SIZE`,
+                    // `ipconfigNUM_NETWORK_BUFFER_DESCRIPTORS`, `configTOTAL_HEAP_SIZE`).
+                    let is_embedded_const_macro = tok
+                        .find(|ch: char| ch.is_ascii_uppercase())
+                        .is_some_and(|u| {
+                            let prefix = &tok[..u];
+                            let suffix = &tok[u..];
+                            (prefix.len() == 1
+                                || matches!(
+                                    prefix,
+                                    "ipconfig" | "config" | "port" | "pd" | "err" | "tsk"
+                                ))
+                                && suffix.len() >= 3
+                                && suffix.contains('_')
+                                && suffix.chars().all(|ch| {
+                                    ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_'
+                                })
+                        });
                     tok != "sizeof"
                         && tok != "strlen"
                         && !is_google_k_const
+                        && !is_embedded_const_macro
                         && !tok
                             .chars()
                             .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
@@ -818,7 +842,11 @@ fn walk_rust_unsafe(
             for (idx, line) in fn_lines.iter().enumerate() {
                 if line.contains("wrapping_mul(") || line.contains("wrapping_add(") {
                     // GAP-221: Non-faulting CPU cache prefetch intrinsics (`_mm_prefetch`) cannot cause UB/overflow
-                    let prev_line = idx.checked_sub(1).and_then(|p| fn_lines.get(p)).copied().unwrap_or("");
+                    let prev_line = idx
+                        .checked_sub(1)
+                        .and_then(|p| fn_lines.get(p))
+                        .copied()
+                        .unwrap_or("");
                     if line.contains("_mm_prefetch")
                         || prev_line.contains("_mm_prefetch")
                         || line.contains("prefetch_read_data")
@@ -1024,11 +1052,31 @@ fn walk_rust_unsafe_block_lines(
             ));
         }
 
+        // GAP-249: Exclude compile-time const generic / ALL_CAPS constant length arithmetic
+        // such as `std::slice::from_raw_parts(x.cast::<T>(), N + 1)` where every identifier in the
+        // length argument is a compile-time constant (`const N: usize`).
+        let is_rust_const_len_arith = trimmed.contains("from_raw_parts")
+            && trimmed
+                .rsplit(',')
+                .next()
+                .map(|tail| tail.trim_end_matches([')', ';', ' ', '}']).trim())
+                .is_some_and(|len_expr| {
+                    let mut saw_ident = false;
+                    let all_const = ident_tok_re().captures_iter(len_expr).all(|c| {
+                        saw_ident = true;
+                        let tok = &c[1];
+                        tok.chars()
+                            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+                    });
+                    saw_ident && all_const
+                });
+
         if (trimmed.contains("from_size_align_unchecked")
             || trimmed.contains("from_raw_parts")
             || trimmed.contains("alloc("))
             && (trimmed.contains(" * ") || trimmed.contains(" + "))
             && !has_checked_arith
+            && !is_rust_const_len_arith
         {
             out.push(make_phase9_finding(
                 "SMG-ENG-INT",

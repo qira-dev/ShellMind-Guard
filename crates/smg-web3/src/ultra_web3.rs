@@ -522,7 +522,12 @@ pub fn analyze_solana_pda_depth_with_ctx(
         {
             let win_end = (idx + 12).min(lines.len());
             let window = lines[idx..win_end].join("\n");
-            let has_guard = window.contains("is_initialized") || window.contains("constraint =");
+            // GAP-245: Canonical Associated Token Account (`associated_token::mint` + `associated_token::authority`)
+            // enforces deterministic ATA PDA derivation and validates mint/owner on existing accounts.
+            let has_guard = window.contains("is_initialized")
+                || window.contains("constraint =")
+                || (window.contains("associated_token::mint")
+                    && window.contains("associated_token::authority"));
             if !has_guard {
                 findings.push(mk_web3_finding(
                     "SMG-SOL-INIT-IF-NEEDED",
