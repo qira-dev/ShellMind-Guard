@@ -465,14 +465,17 @@ fn scan_c_cpp_function(
                 && {
                     let prev_start = idx.saturating_sub(8);
                     let strlen_pat = format!("strlen({})", src_arg);
-                    lines[prev_start..idx].iter().any(|prev| {
+                    let win = lines[prev_start..idx].join("\n");
+                    let has_alloc_for_dst = lines[prev_start..idx].iter().any(|prev| {
+                        let plow = prev.to_ascii_lowercase();
                         prev.contains(dst_arg)
-                            && (prev.contains("malloc(")
-                                || prev.contains("zalloc(")
-                                || prev.contains("calloc(")
-                                || prev.contains("alloca("))
-                            && prev.contains(&strlen_pat)
-                    })
+                            && (plow.contains("malloc(")
+                                || plow.contains("zalloc(")
+                                || plow.contains("calloc(")
+                                || plow.contains("alloca(")
+                                || plow.contains("_alloc("))
+                    });
+                    has_alloc_for_dst && win.contains(&strlen_pat)
                 };
             let safe_numeric_sprintf =
                 (api == "sprintf" || api == "vsprintf") && !trimmed.contains("%s");
@@ -622,8 +625,27 @@ fn scan_c_cpp_function(
                     .or_else(|| cap.get(4))
                     .map(|m| m.as_str().trim())
                     .unwrap_or("");
-                let cleaned_expr = strip_sizeof_clauses(expr);
-                let expr_nospace: String = expr
+                // Trim any unbalanced trailing `)` and outer condition (e.g. `while ((p = malloc(size + 16)) == NULL)`)
+                let balanced_expr = {
+                    let mut depth = 0i32;
+                    let mut cut = expr.len();
+                    for (bi, ch) in expr.char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => {
+                                if depth == 0 {
+                                    cut = bi;
+                                    break;
+                                }
+                                depth -= 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    expr[..cut].trim()
+                };
+                let cleaned_expr = strip_sizeof_clauses(balanced_expr);
+                let expr_nospace: String = balanced_expr
                     .chars()
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>()
@@ -640,8 +662,12 @@ fn scan_c_cpp_function(
                         || cleaned_expr.contains("<<"));
                 let non_const = ident_tok_re().captures_iter(&cleaned_expr).any(|c| {
                     let tok = &c[1];
+                    let is_google_k_const = tok.starts_with('k')
+                        && tok.len() > 2
+                        && tok.chars().nth(1).is_some_and(|ch| ch.is_ascii_uppercase());
                     tok != "sizeof"
                         && tok != "strlen"
+                        && !is_google_k_const
                         && !tok
                             .chars()
                             .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
@@ -650,7 +676,7 @@ fn scan_c_cpp_function(
                     && non_const
                     && !has_overflow_guard(
                         preceding_cache.get_or_insert_with(|| lines[..idx].join("\n")),
-                        expr,
+                        balanced_expr,
                     )
                 {
                     out.push(make_phase9_finding(
@@ -658,7 +684,7 @@ fn scan_c_cpp_function(
                         "CRITICAL",
                         format!(
                             "Unchecked arithmetic `{}` in memory allocation inside `{}` (integer overflow -> undersized heap allocation)",
-                            expr, fn_name
+                            balanced_expr, fn_name
                         ),
                         rel_path,
                         ln,
@@ -898,7 +924,10 @@ fn walk_rust_unsafe_block_lines(
             ));
         }
 
+        // Exclude 0-arg `Pin::get_unchecked_mut()` pin projections; slice indexing always takes an index argument.
+        let is_pin_projection = trimmed.contains(".get_unchecked_mut()");
         if (trimmed.contains(".get_unchecked(") || trimmed.contains(".get_unchecked_mut("))
+            && !is_pin_projection
             && !has_bounds_guard
         {
             out.push(make_phase9_finding(

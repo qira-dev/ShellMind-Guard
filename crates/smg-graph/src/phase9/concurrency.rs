@@ -668,19 +668,40 @@ fn analyze_function_locks(
             }
         }
 
+        // Mutually-exclusive Go/C/C++ `switch` `case` / `default:` branches reset locks
+        // acquired inside the previous case so sibling cases do not falsely look like self-deadlocks.
+        if (trimmed.starts_with("case ") || trimmed.starts_with("default:"))
+            && matches!(lang, Language::Go | Language::C | Language::Cpp)
+        {
+            guards.retain(|g| g.scope_depth < stmt_depth);
+        }
+
         // 4. Check manual lock left un-unlocked on early return path (`C` / `C++` / `Go`)
-        let is_return_stmt = trimmed.starts_with("return ")
-            || trimmed == "return;"
-            || trimmed == "return"
-            || trimmed.contains(" return ");
+        let is_inline_single_line_closure =
+            (trimmed.contains("func(") || trimmed.contains("](")) && opens > 0 && opens == closes;
+        let is_locked_handoff_return = low.contains("_locked(") || low.contains("locked(");
+        let is_return_stmt = !is_inline_single_line_closure
+            && !is_locked_handoff_return
+            && (trimmed.starts_with("return ")
+                || trimmed == "return;"
+                || trimmed == "return"
+                || trimmed.contains(" return "));
         if is_return_stmt && idx > 0 && idx + 1 < lines.len() {
+            let fn_preceding_low = lines[..idx].join("\n").to_ascii_lowercase();
             for g in &guards {
                 let unlocked_in_branch = branch_unlocked_for_return
                     .iter()
                     .any(|(n, d)| n == &g.norm_name && *d <= stmt_depth);
+                // C++ temporary unlock-then-relock pattern (`mutex_.Unlock(); ...; mutex_.Lock(); return s;`):
+                // caller holds the lock on entry and expects it re-acquired on exit.
+                let is_temp_unlock_relock = matches!(lang, Language::C | Language::Cpp)
+                    && idx + 2 >= lines.len()
+                    && (fn_preceding_low.contains(".unlock()")
+                        || fn_preceding_low.contains("->unlock()"));
                 if g.is_manual_unlock
                     && fn_has_any_unlock
                     && !unlocked_in_branch
+                    && !is_temp_unlock_relock
                     && !(lang == Language::Go && go_deferred_unlocks.contains(&g.norm_name))
                 {
                     out.push(make_phase9_finding(
@@ -710,6 +731,12 @@ fn analyze_function_locks(
                 let callee = &cap[1];
                 if !is_control_kw(callee) && callee != f.fn_name {
                     for g in &guards {
+                        let unlocked_in_branch = branch_unlocked_for_return
+                            .iter()
+                            .any(|(n, d)| n == &g.norm_name && *d <= stmt_depth);
+                        if unlocked_in_branch {
+                            continue;
+                        }
                         sym.locks_held_calls.push(LockHeldCall {
                             lock_name: g.norm_name.clone(),
                             callee: callee.to_string(),
@@ -1152,6 +1179,16 @@ pub fn solve_cross_function_deadlocks(
                         symbol: "unknown".into(),
                         line: 1,
                     });
+                    // Prevent combinatorial 3-way cycle explosion on dense package lock graphs
+                    // (e.g. nats-server emitting 2,800+ permutations on the same line): emit at
+                    // most 1 representative 3-way cycle per (file, line).
+                    if findings.iter().any(|f| {
+                        f.rule_id == "SMG-ENG-DEADLOCK"
+                            && f.file == first_hop.file
+                            && f.line == first_hop.line
+                    }) {
+                        continue;
+                    }
                     let mut witness = raw_ab.hops.clone();
                     for h in raw_bc.hops.iter().chain(raw_ca.hops.iter()) {
                         if !witness
@@ -1463,6 +1500,12 @@ fn analyze_function_leaks(
                 }
             }
         } else {
+            // Skip C++ class member fields (`m_fd`, `fd_`) initialized in constructors and closed by RAII destructors.
+            let is_cpp_member_field = matches!(lang, Language::Cpp)
+                && (var.starts_with("m_") || (var.len() > 2 && var.ends_with('_')));
+            if is_cpp_member_field {
+                continue;
+            }
             // Never closed anywhere in non-factory function (heuristic: handle may transfer via struct/out-param)
             out.push(make_phase9_finding(
                 "SMG-ENG-LEAK",
