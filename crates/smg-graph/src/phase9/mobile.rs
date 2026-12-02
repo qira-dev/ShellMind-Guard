@@ -368,8 +368,12 @@ fn scan_android_manifest(rel_path: &str, raw_source: &str, out: &mut Vec<LocalSt
         }
 
         let is_launcher = matches!(tag.as_str(), "activity" | "activity-alias")
-            && body_low.contains("android.intent.action.main")
-            && body_low.contains("android.intent.category.launcher");
+            && ((body_low.contains("android.intent.action.main")
+                && body_low.contains("android.intent.category.launcher"))
+                || xml_attr_eq_ci(&attrs_low, "android:enabled", "false")
+                || attrs_low.contains("managespaceactivity")
+                || attrs_low.contains("launcheralias")
+                || attrs_low.contains("launchbridgeactivity"));
         if is_launcher {
             continue;
         }
@@ -733,7 +737,9 @@ fn scan_android_code(
             let wlow = window.to_ascii_lowercase();
             let has_throw_or_verify = wlow.contains("throw ")
                 || wlow.contains("checkvalidity")
-                || wlow.contains("verify(");
+                || wlow.contains("verify(")
+                || wlow.contains(".checkservertrusted(")
+                || wlow.contains("checkserverorfallback");
             if !has_throw_or_verify {
                 out.push(make_phase9_finding(
                     "SMG-MOB-TLS",
@@ -881,8 +887,13 @@ fn scan_android_code(
             && trimmed.contains(',')
             && !low.contains(", null)")
             && !low.contains(",null)");
+        let is_schema_migration_int = rel_path.to_ascii_lowercase().contains("migration")
+            && low.contains(".execsql(")
+            && !low.contains("intent")
+            && !low.contains("request");
         if (low.contains(".rawquery(") || low.contains(".execsql("))
             && !is_parameterized_raw_query
+            && !is_schema_migration_int
             && (trimmed.contains(" + ") || has_dollar_var_interpolation(trimmed))
         {
             out.push(make_phase9_finding(

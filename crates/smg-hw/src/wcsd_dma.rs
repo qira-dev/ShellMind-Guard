@@ -106,13 +106,15 @@ pub fn audit_linker_script(
         }
     }
 
-    // 1. Pairwise memory region overlap check
+    // 1. Pairwise memory region overlap check (skip intentional parent/child FLASH partition aliases like FLASH + FLASH_BL)
     for i in 0..regions.len() {
         let a = &regions[i];
         let a_end = a.origin.saturating_add(a.length);
         for b in &regions[i + 1..] {
             let b_end = b.origin.saturating_add(b.length);
-            if a.origin < b_end && b.origin < a_end {
+            let both_flash_partitions = a.name.to_ascii_uppercase().starts_with("FLASH")
+                && b.name.to_ascii_uppercase().starts_with("FLASH");
+            if !both_flash_partitions && a.origin < b_end && b.origin < a_end {
                 findings.push(LocalStaticFinding {
                     rule_id: "SMG-HW-STACK".into(),
                     severity: "CRITICAL".into(),
@@ -252,6 +254,16 @@ pub fn extract_c_stack_nodes_from_tree(
         if node.kind() == "function_definition" {
             let line = node.start_position().row + 1;
             let fn_txt = node.utf8_text(src).unwrap_or("");
+            let fn_trim = fn_txt.trim_start();
+            // Skip C++ class/struct/enum/namespace declarations mis-parsed as `function_definition` by tree-sitter-c
+            if fn_trim.starts_with("class ")
+                || fn_trim.starts_with("struct ")
+                || fn_trim.starts_with("namespace ")
+                || fn_trim.starts_with("enum ")
+                || fn_trim.starts_with("template")
+            {
+                continue;
+            }
             let name = fn_txt
                 .split('(')
                 .next()
@@ -657,6 +669,18 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
             false
         }
     });
+
+    // ARM Cortex-M0/M0+/M3/M4 STM32 families physically have no D-Cache (`SCB_InvalidateDCache` does not exist).
+    let rel_dma_low = rel_path.to_ascii_lowercase();
+    if [
+        "stm32f0", "stm32f1", "stm32f2", "stm32f3", "stm32f4", "stm32l0", "stm32l1", "stm32l4",
+        "stm32g0", "stm32g4", "stm32c0",
+    ]
+    .iter()
+    .any(|mcu| rel_dma_low.contains(mcu))
+    {
+        return Vec::new();
+    }
 
     let mut findings = Vec::new();
     for (idx, line) in lines.iter().enumerate() {

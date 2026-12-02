@@ -1186,13 +1186,16 @@ fn analyze_single_hw_function(
                 || low.starts_with("pub fn ")
                 || low.starts_with("static ");
             let rel_low_boot = rel_path.to_ascii_lowercase();
+            let fn_low_boot = fn_name.to_ascii_lowercase();
             let is_raw_storage_driver = (rel_low_boot.contains("flashstorage")
                 || rel_low_boot.contains("eeprom")
                 || rel_low_boot.contains("drivers/char/")
                 || rel_low_boot.contains("drivers/block/")
                 || rel_low_boot.contains("drivers/mtd/")
                 || rel_low_boot.contains("nvram")
-                || rel_low_boot.contains("ps3flash"))
+                || rel_low_boot.contains("ps3flash")
+                || rel_low_boot.ends_with("/esp.cpp")
+                || fn_low_boot.ends_with("::flashwrite"))
                 && !rel_low_boot.contains("boot")
                 && !rel_low_boot.contains("ota")
                 && !rel_low_boot.contains("fwup");
