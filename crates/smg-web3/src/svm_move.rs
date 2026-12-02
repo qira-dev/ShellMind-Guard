@@ -394,8 +394,23 @@ fn inspect_anchor_accounts_struct(
             || fname_low.starts_with("dest")
             || fname_low.starts_with("old_")
             || fname_low.starts_with("previous_")
-            || fname_low.ends_with("_ata");
+            || fname_low.ends_with("_ata")
+            || fname_low.ends_with("_vault_signer")
+            || fname_low.ends_with("_bundle_owner");
+        // Anchor `/// CHECK:` doc comments explicitly documenting external CPI validation or arbitrary recipient
+        let prev_doc_low = {
+            let start = line.saturating_sub(4);
+            let all_lines: Vec<&str> = std::str::from_utf8(src).unwrap_or("").lines().collect();
+            all_lines[start..line.saturating_sub(1).min(all_lines.len())]
+                .join(" ")
+                .to_ascii_lowercase()
+        };
+        let has_documented_cpi_or_arbitrary_check = prev_doc_low.contains("check:")
+            && (prev_doc_low.contains("cpi")
+                || prev_doc_low.contains("can be arbitrary")
+                || prev_doc_low.contains("validated by"));
         let is_authority_name = !is_non_signing_dest
+            && !has_documented_cpi_or_arbitrary_check
             && [
                 "authority",
                 "admin",
@@ -757,12 +772,18 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
             let sname_low = sname.to_ascii_lowercase();
 
             // 1. Hot-potato struct (`*Receipt`, `*FlashLoan`, `*Promise`, `*HotPotato`) must NOT have `drop` or `copy`
-            let is_hot_potato = sname_low.contains("receipt")
-                || sname_low.contains("flashloan")
-                || sname_low.contains("flash_loan")
-                || sname_low.contains("hotpotato")
-                || sname_low.contains("hot_potato")
-                || sname_low.contains("promise");
+            // (Exclude Sui `event::emit` past-tense telemetry structs like `FlashLoanBorrowed`.)
+            let is_move_event_struct = sname_low.ends_with("event")
+                || sname_low.ends_with("borrowed")
+                || sname_low.ends_with("repaid")
+                || sname_low.ends_with("swapped");
+            let is_hot_potato = !is_move_event_struct
+                && (sname_low.contains("receipt")
+                    || sname_low.contains("flashloan")
+                    || sname_low.contains("flash_loan")
+                    || sname_low.contains("hotpotato")
+                    || sname_low.contains("hot_potato")
+                    || sname_low.contains("promise"));
             if is_hot_potato && (abilities.contains(&"drop") || abilities.contains(&"copy")) {
                 findings.push(LocalStaticFinding {
                     rule_id: "SMG-WEB3-MOVE".into(),
@@ -925,7 +946,11 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
                 ));
         let has_cap_or_sender_auth = has_move_capability_param(&params)
             || body_low.contains("tx_context::sender")
-            || body_low.contains("signer::address_of");
+            || body_low.contains("signer::address_of")
+            || body_low.contains("validate_owner(")
+            || body_low.contains("assert_owner(")
+            || body_low.contains("check_owner(")
+            || body_low.contains("verify_owner(");
         if is_privileged && !has_cap_or_sender_auth {
             findings.push(LocalStaticFinding {
                 rule_id: "SMG-WEB3-MOVE".into(),

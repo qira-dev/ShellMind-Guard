@@ -578,6 +578,10 @@ pub fn analyze_solana_pda_depth_with_ctx(
                 || window.contains("system_instruction::")
                 || window.contains("spl_token::instruction::")
                 || window.contains("spl_associated_token_account::instruction::")
+                || window.contains("spl_token::instruction::")
+                || window.contains("spl_token_2022::instruction::")
+                || window.contains("close_account(")
+                || window.contains("initialize_mint2(")
                 || window.contains("token_interface::")
                 || window.contains("TokenInterface")
                 || window.contains("Program<'info,")
@@ -664,7 +668,12 @@ pub fn analyze_move_ultra_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
                 .iter()
                 .any(|l| l.trim().contains("#[event]"));
             let is_event = name_low.contains("event") || prev_has_event_attr;
+            // Sui dynamic-field key marker structs (`public struct StableCoinKey has copy, drop, store {}`)
+            // are empty tag types used as table/dynamic-field keys, not fungible coin assets.
+            let is_dynamic_field_key =
+                name_low.ends_with("key") && (trimmed.ends_with("{}") || trimmed.ends_with("();"));
             let is_sensitive_resource = !is_event
+                && !is_dynamic_field_key
                 && (name_low.contains("coin")
                     || name_low.contains("vault")
                     || name_low.contains("treasury")
