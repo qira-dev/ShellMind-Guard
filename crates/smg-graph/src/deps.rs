@@ -1733,6 +1733,16 @@ fn audit_pyproject_toml(
             .collect();
         let joined = actionable_specs.join("\n");
         for mut finding in audit_requirements_txt(rel_path, &joined, store) {
+            // GAP-216: PEP 621 library `pyproject.toml` intentionally leaves upper/exact pins to lockfiles
+            // (`uv.lock`/`poetry.lock`); keep CVE advisories and wildcard `*` findings while skipping
+            // bare "Unpinned Python dependency ... without version constraint" noise.
+            if finding
+                .title
+                .starts_with("Unpinned Python dependency `")
+                && finding.title.ends_with("without version constraint")
+            {
+                continue;
+            }
             let pkg_token = finding
                 .title
                 .split('`')

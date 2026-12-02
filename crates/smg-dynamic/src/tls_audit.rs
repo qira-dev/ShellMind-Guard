@@ -355,6 +355,82 @@ fn probe_raw_tls(
     parse_server_hello(&buf)
 }
 
+/// GAP-235: Probes finite-field DHE cipher suites (`TLS_DHE_RSA_*`) and parses `ServerKeyExchange`
+/// (`0x0c`) to measure the Diffie-Hellman prime modulus (`dh_p`) bit length (Logjam / DH480).
+fn probe_dhe_prime_bits(addr: &SocketAddr, host: &str) -> Option<(u16, usize)> {
+    const DHE_CIPHERS: &[u16] = &[0x009e, 0x009f, 0x0033, 0x0039];
+    let ch = build_client_hello(host, [0x03, 0x03], DHE_CIPHERS, false, &[]).ok()?;
+    let mut stream = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    stream.write_all(&ch).ok()?;
+
+    // Read concatenated TLS handshake records (ServerHello + Certificate + ServerKeyExchange)
+    let mut raw = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    while raw.len() < 32_768 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if parse_dhe_from_records(&raw).is_some() {
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => continue,
+            Err(_) => break,
+        }
+    }
+    parse_dhe_from_records(&raw)
+}
+
+fn parse_dhe_from_records(raw: &[u8]) -> Option<(u16, usize)> {
+    let mut hs_bytes = Vec::new();
+    let mut off = 0usize;
+    while off + 5 <= raw.len() {
+        let rtype = raw[off];
+        let rlen = u16::from_be_bytes([raw[off + 3], raw[off + 4]]) as usize;
+        off += 5;
+        if off + rlen > raw.len() {
+            break;
+        }
+        if rtype == 0x16 {
+            hs_bytes.extend_from_slice(&raw[off..off + rlen]);
+        }
+        off += rlen;
+    }
+    let mut cipher_suite = 0u16;
+    let mut pos = 0usize;
+    while pos + 4 <= hs_bytes.len() {
+        let htype = hs_bytes[pos];
+        let hlen = ((hs_bytes[pos + 1] as usize) << 16)
+            | ((hs_bytes[pos + 2] as usize) << 8)
+            | (hs_bytes[pos + 3] as usize);
+        pos += 4;
+        if pos + hlen > hs_bytes.len() {
+            break;
+        }
+        let body = &hs_bytes[pos..pos + hlen];
+        if htype == 0x02 && body.len() >= 38 {
+            let sid_len = body[34] as usize;
+            let cs_off = 35 + sid_len;
+            if cs_off + 2 <= body.len() {
+                cipher_suite = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]);
+            }
+        } else if htype == 0x0c && body.len() >= 2 {
+            let p_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+            if p_len > 0 && 2 + p_len <= body.len() {
+                let p_bytes = &body[2..2 + p_len];
+                let trimmed = p_bytes.iter().skip_while(|&&b| b == 0).count();
+                let bits = trimmed * 8;
+                return Some((cipher_suite, bits));
+            }
+        }
+        pos += hlen;
+    }
+    None
+}
+
 pub fn cipher_suite_name(code: u16) -> String {
     match code {
         0x1301 => "TLS_AES_128_GCM_SHA256".into(),
@@ -486,6 +562,26 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
     } else {
         false
     };
+
+    if let Some((cs, dh_bits)) = probe_dhe_prime_bits(&addr, &host)
+        && dh_bits < 2048
+    {
+        findings.push(TlsFinding {
+            id: "SMG-TLS-WEAK-CIPHER".into(),
+            severity: if dh_bits < 1024 { "CRITICAL" } else { "HIGH" }.into(),
+            title: format!(
+                "Weak finite-field Diffie-Hellman prime ({dh_bits}-bit) accepted on {host}"
+            ),
+            detail: format!(
+                "Server negotiated DHE suite {} (0x{:04x}) with {}-bit prime modulus (Logjam / CVE-2015-4000 risk)",
+                cipher_suite_name(cs),
+                cs,
+                dh_bits
+            ),
+            remediation: "Disable finite-field DHE (< 2048-bit) or upgrade to ECDHE / TLS 1.3 (X25519 / P-256)."
+                .into(),
+        });
+    }
 
     let mut pqc_hybrid_supported = false;
     let mut pqc_group_negotiated = None;

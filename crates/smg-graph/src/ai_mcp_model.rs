@@ -565,14 +565,46 @@ pub fn analyze_model_deserialization_and_ssti(
     let lines: Vec<&str> = cleaned.lines().collect();
     let mut findings = Vec::new();
 
+    let is_py = rel_path.ends_with(".py");
+    let mut in_py_docstring: Option<&str> = None;
     let mut cfg_test = CfgTestSkipper::default();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if cfg_test.should_skip_line(line) {
             continue;
         }
+        // GAP-215: Track Python triple-quoted docstrings (`"""..."""` / `'''...'''`)
+        if is_py {
+            if let Some(delim) = in_py_docstring {
+                if trimmed.matches(delim).count() % 2 == 1 {
+                    in_py_docstring = None;
+                }
+                continue;
+            }
+            for delim in ["\"\"\"", "'''"] {
+                let cnt = trimmed.matches(delim).count();
+                if cnt > 0 {
+                    if cnt % 2 == 1 {
+                        in_py_docstring = Some(delim);
+                    }
+                    // Single-line docstring or opening line of multi-line docstring
+                    if trimmed.starts_with(delim) || trimmed.starts_with(&format!("r{delim}")) {
+                        continue;
+                    }
+                }
+            }
+            if in_py_docstring.is_some() {
+                continue;
+            }
+        }
         if trimmed.is_empty()
             || trimmed.starts_with('"')
+            || trimmed.starts_with('\'')
+            || trimmed.starts_with("f\"")
+            || trimmed.starts_with("f'")
+            || trimmed.starts_with(">>> ")
+            || trimmed.starts_with("... ")
+            || trimmed.contains("`trust_remote_code=True`")
             || trimmed.contains(".contains(")
             || crate::taint::is_pattern_matcher_or_doc_line(trimmed)
         {

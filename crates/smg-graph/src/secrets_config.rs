@@ -914,6 +914,8 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
     let mut docker_from_line: Option<usize> = None;
     let mut docker_root_lines: Vec<usize> = Vec::new();
     let mut docker_last_non_root_line: Option<usize> = None;
+    let mut docker_current_stage: Option<String> = None;
+    let mut docker_non_root_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
@@ -1363,7 +1365,19 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             cors_cred_false_lines.push(ln);
         }
 
+        let is_go_custom_cert_verifier = rel_path.ends_with(".go")
+            && line.contains("InsecureSkipVerify")
+            && (has_context_keyword(
+                &lines,
+                idx,
+                6,
+                &["verifypeercertificate", "verifyconnection"],
+            ) || rel_path
+                .to_ascii_lowercase()
+                .split('/')
+                .any(|seg| seg.len() > 4 && seg.ends_with("test")));
         let is_non_tls_verify = rel_path.ends_with(".move")
+            || is_go_custom_cert_verifier
             || line.contains("pragma verify")
             || line.contains("jwt.decode(")
             || line.contains("jwt::decode(")
@@ -1543,20 +1557,42 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         if is_docker {
             if let Some(cap) = docker_from_re().captures(line) {
                 let img = cap[1].trim().to_ascii_lowercase();
+                // Extract optional `AS <stage_alias>` from the FROM line (GAP-198)
+                let stage_alias = line
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .find(|w| w[0].eq_ignore_ascii_case("as"))
+                    .map(|w| w[1].trim().to_ascii_lowercase());
+                docker_current_stage = stage_alias;
                 docker_root_lines.clear();
-                docker_last_non_root_line = None;
-                if img != "scratch" && !img.ends_with(":nonroot") && !img.ends_with("-nonroot") {
-                    docker_from_line = Some(ln);
-                } else {
+                let inherits_non_root = img == "scratch"
+                    || img.ends_with(":nonroot")
+                    || img.ends_with("-nonroot")
+                    || docker_non_root_stages.contains(&img);
+                if inherits_non_root {
+                    docker_last_non_root_line = Some(ln);
                     docker_from_line = None;
+                    if let Some(ref alias) = docker_current_stage {
+                        docker_non_root_stages.insert(alias.clone());
+                    }
+                } else {
+                    docker_last_non_root_line = None;
+                    docker_from_line = Some(ln);
                 }
             }
             if let Some(cap) = docker_user_re().captures(line) {
                 let user = cap[1].trim().to_ascii_lowercase();
                 if user == "root" || user == "0" || user.starts_with("root:") {
                     docker_root_lines.push(ln);
+                    if let Some(ref alias) = docker_current_stage {
+                        docker_non_root_stages.remove(alias);
+                    }
                 } else {
                     docker_last_non_root_line = Some(ln);
+                    if let Some(ref alias) = docker_current_stage {
+                        docker_non_root_stages.insert(alias.clone());
+                    }
                 }
             }
         }
