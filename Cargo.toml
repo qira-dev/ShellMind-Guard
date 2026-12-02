@@ -20,7 +20,7 @@ version = "1.9.8"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/qira-dev/ShellMind-Guard"
-description = "Compiler-grade polyglot security, business-logic, concurrency & frontier verifier (17 Tree-sitter ASTs + Move + SQL, HW, Web3 revm, PQC CBOM, TEE) with cross-OS sandbox proofs & stdio MCP."
+description = "Deterministic polyglot security, business-logic, concurrency & frontier verifier (17 Tree-sitter ASTs + Move + SQL, HW, Web3 revm, PQC CBOM, TEE) with cross-OS sandbox proofs & stdio MCP."
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
