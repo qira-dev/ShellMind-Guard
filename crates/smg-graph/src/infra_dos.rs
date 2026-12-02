@@ -978,9 +978,11 @@ fn scan_zipslip_patterns(
                     && (low.contains(".name") || low.contains("header.name"))
             }
             Language::Java | Language::Kotlin => {
+                // GAP-234: Exclude basename extraction `new File(uri.getPath()).getName()` (no archive entry arg)
                 (low_all.contains("zipinputstream") || low_all.contains("zipentry"))
                     && low.contains("new file(")
                     && low.contains("getname()")
+                    && !low.contains(").getname()")
             }
             Language::CSharp => {
                 low.contains("zipfile.extracttodirectory(")

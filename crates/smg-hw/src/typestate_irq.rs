@@ -1192,10 +1192,13 @@ fn analyze_single_hw_function(
                 || rel_low_boot.contains("drivers/char/")
                 || rel_low_boot.contains("drivers/block/")
                 || rel_low_boot.contains("drivers/mtd/")
+                || rel_low_boot.contains("src/flash/nor/")
+                || rel_low_boot.contains("src/flash/nand/")
                 || rel_low_boot.contains("nvram")
                 || rel_low_boot.contains("ps3flash")
                 || rel_low_boot.ends_with("/esp.cpp")
-                || fn_low_boot.ends_with("::flashwrite"))
+                || fn_low_boot.ends_with("::flashwrite")
+                || low.contains("_ll_flash_write("))
                 && !rel_low_boot.contains("boot")
                 && !rel_low_boot.contains("ota")
                 && !rel_low_boot.contains("fwup");
@@ -1800,6 +1803,22 @@ fn analyze_single_hw_function(
                 }
             }
         } else {
+            // GAP-224: Re-assigning a fresh allocation (`ptr = malloc(...)` / `calloc` / `new`)
+            // resets pointer liveness — it is NOT a Use-After-Free dereference.
+            let reassigned_ptrs: Vec<String> = typestates
+                .keys()
+                .filter(|ptr| {
+                    let eq_pat = format!("{ptr} =");
+                    let eq_pat_ns = format!("{ptr}=");
+                    (trimmed.contains(&eq_pat) || trimmed.contains(&eq_pat_ns))
+                        && !trimmed.contains(&format!("{ptr} =="))
+                        && !trimmed.contains(&format!("{ptr}=="))
+                })
+                .cloned()
+                .collect();
+            for p in &reassigned_ptrs {
+                typestates.remove(p);
+            }
             // Check dereference of a Freed pointer (`ptr->...` or `*ptr`) with word boundaries
             for (ptr, (state, freed_ln)) in &typestates {
                 if matches!(state, HwTypestate::Freed | HwTypestate::Conflict)
@@ -1807,6 +1826,7 @@ fn analyze_single_hw_function(
                     && !trimmed.starts_with("if")
                     && !trimmed.contains("= NULL")
                     && !trimmed.contains("= nullptr")
+                    && !trimmed.contains(&format!("sizeof(*{ptr})"))
                 {
                     let tier = if *state == HwTypestate::Freed {
                         SoundinessTier::Proven

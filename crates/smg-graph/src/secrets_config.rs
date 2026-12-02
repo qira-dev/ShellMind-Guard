@@ -1909,6 +1909,8 @@ pub fn check_gitignore_exposure(
         if low_p.ends_with(".example")
             || low_p.ends_with(".sample")
             || low_p.ends_with(".template")
+            || low_p.contains(".env.template.")
+            || low_p.ends_with(".env.test")
             || low_p.ends_with(".dist")
         {
             continue;

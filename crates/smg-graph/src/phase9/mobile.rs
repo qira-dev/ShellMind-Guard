@@ -195,7 +195,12 @@ fn scan_android_gradle(rel_path: &str, source: &str, out: &mut Vec<LocalStaticFi
                 "Set `debuggable false` for all release builds.",
             ));
         }
-        if low.contains("http://") && (low.contains("maven") || low.contains("url")) {
+        if low.contains("http://")
+            && (low.contains("maven") || low.contains("url"))
+            && !low.contains("http://localhost")
+            && !low.contains("http://127.0.0.1")
+            && !low.contains("systemproperty(")
+        {
             out.push(make_phase9_finding(
                 "SMG-MOB-TLS",
                 "HIGH",
@@ -374,7 +379,17 @@ fn scan_android_manifest(rel_path: &str, raw_source: &str, out: &mut Vec<LocalSt
                 || attrs_low.contains("managespaceactivity")
                 || attrs_low.contains("launcheralias")
                 || attrs_low.contains("launchbridgeactivity"));
-        if is_launcher {
+        // GAP-233: Android 12+ requires `android:exported="true"` without custom permissions on public
+        // system-dispatched intent receivers (`MediaButtonReceiver`, `MEDIA_BUTTON`, `CAMERA_BUTTON`)
+        // and public deep-link `ACTION_VIEW` activities with explicit `<intent-filter>` `<data>` schemes.
+        let is_public_system_intent_component = (tag == "receiver"
+            && (attrs_low.contains("mediabuttonreceiver")
+                || body_low.contains("android.intent.action.media_button")
+                || body_low.contains("android.intent.action.camera_button")))
+            || (matches!(tag.as_str(), "activity" | "activity-alias")
+                && body_low.contains("android.intent.action.view")
+                && body_low.contains("<data "));
+        if is_launcher || is_public_system_intent_component {
             continue;
         }
 
@@ -882,17 +897,31 @@ fn scan_android_code(
                 "Avoid placing secrets on the system clipboard, or mark `ClipDescription.EXTRA_IS_SENSITIVE = true`.",
             ));
         }
+        // GAP-232: Check a 3-line window for multi-line parameterized `rawQuery("SELECT ... WHERE x = ?", args)`
+        // and constant-only DDL (`CREATE TABLE ` + `ClassName.UPPER_CONST` / `ALTER TABLE` / `DROP TABLE`).
+        let sql_window = lines[idx..(idx + 3).min(lines.len())].join(" ");
+        let sql_win_low = sql_window.to_ascii_lowercase();
         let is_parameterized_raw_query = low.contains(".rawquery(")
-            && trimmed.contains('?')
-            && trimmed.contains(',')
-            && !low.contains(", null)")
-            && !low.contains(",null)");
+            && sql_window.contains('?')
+            && sql_window.contains(',')
+            && !sql_win_low.contains(", null)")
+            && !sql_win_low.contains(",null)");
+        let is_constant_ddl = low.contains(".execsql(")
+            && (sql_win_low.contains("create table")
+                || sql_win_low.contains("alter table")
+                || sql_win_low.contains("drop table")
+                || sql_win_low.contains("create index"))
+            && !sql_win_low.contains("intent")
+            && !sql_win_low.contains("request")
+            && !sql_win_low.contains("getstringextra")
+            && !sql_win_low.contains("user");
         let is_schema_migration_int = rel_path.to_ascii_lowercase().contains("migration")
             && low.contains(".execsql(")
             && !low.contains("intent")
             && !low.contains("request");
         if (low.contains(".rawquery(") || low.contains(".execsql("))
             && !is_parameterized_raw_query
+            && !is_constant_ddl
             && !is_schema_migration_int
             && (trimmed.contains(" + ") || has_dollar_var_interpolation(trimmed))
         {

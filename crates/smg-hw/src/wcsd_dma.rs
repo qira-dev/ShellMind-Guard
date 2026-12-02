@@ -297,6 +297,14 @@ pub fn extract_c_stack_nodes_from_tree(
                 if let Some(body) = node.child_by_field_name("body") {
                     let btxt = body.utf8_text(src).unwrap_or("");
                     for c in call_re.captures_iter(btxt) {
+                        // GAP-223: Skip C++ member delegation calls (`_uart->available()`, `obj.read()`)
+                        // so thin HAL wrapper methods do not falsely appear as self-recursion.
+                        if let Some(m) = c.get(1) {
+                            let before = btxt[..m.start()].trim_end();
+                            if before.ends_with("->") || before.ends_with('.') {
+                                continue;
+                            }
+                        }
                         let callee = c[1].to_string();
                         if !matches!(
                             callee.as_str(),

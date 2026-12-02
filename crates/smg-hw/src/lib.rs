@@ -62,8 +62,15 @@ pub fn repo_has_hw_indicators(project_root: &Path, files: &[IndexedFile]) -> boo
 
     let mut has_c_cpp = false;
     let mut has_rust = false;
+    let mut has_desktop_gui_platform = false;
     for f in files {
         let low_path = f.rel_path.to_ascii_lowercase();
+        if low_path.contains("video/x11/")
+            || low_path.contains("video/wayland/")
+            || low_path.contains("video/cocoa/")
+        {
+            has_desktop_gui_platform = true;
+        }
         if low_path.ends_with(".svd") {
             return true;
         }
@@ -89,6 +96,9 @@ pub fn repo_has_hw_indicators(project_root: &Path, files: &[IndexedFile]) -> boo
             Language::Rust => has_rust = true,
             _ => {}
         }
+    }
+    if has_desktop_gui_platform {
+        return false;
     }
     if !has_c_cpp && !has_rust {
         return has_disk_hw_spec_files(project_root);
