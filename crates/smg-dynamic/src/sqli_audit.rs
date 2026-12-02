@@ -845,7 +845,7 @@ fn median_f64(samples: &mut [f64]) -> f64 {
 // Public entry
 // ---------------------------------------------------------------------------
 
-const ERROR_PROBES: &[&str] = &["'", "\"", "')", "'))", "\\"];
+const ERROR_PROBES: &[&str] = &["'", "\"", "')", "'))", "'))--", "\\"];
 
 fn push_param(prefs: &mut Vec<ParamRef>, name: &str, location: ParamLocation) {
     if !prefs

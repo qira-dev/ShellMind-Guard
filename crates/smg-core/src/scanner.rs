@@ -402,6 +402,8 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
                 | "testassets"
                 | "_fixture"
                 | "_fixtures"
+                | "test-fixtures"
+                | "test_fixtures"
                 | "regress"
                 | "selftests"
         ) || seg.contains("-selftests-")

@@ -1159,7 +1159,13 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
                 .count();
             let is_pure_pem_file = rel_path.ends_with(".pem") || rel_path.ends_with(".key");
-            if !is_doc_or_const && (is_pure_pem_file || inline_b64 >= 24 || next_lines_b64 >= 24) {
+            let is_regex_or_env_test_stub = trimmed.contains("/-----BEGIN")
+                || trimmed.contains("regex:")
+                || (rel_path.ends_with(".env.test") && inline_b64 < 64);
+            if !is_doc_or_const
+                && !is_regex_or_env_test_stub
+                && (is_pure_pem_file || inline_b64 >= 24 || next_lines_b64 >= 24)
+            {
                 findings.push(make_sec_finding(
                     "SMG-SEC-KEY",
                     "CRITICAL",
@@ -1394,6 +1400,10 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                     "login",
                 ],
             )
+            && !line.to_ascii_lowercase().contains("request_url")
+            && !lines[idx.saturating_sub(2)..=idx]
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("cache_key"))
         {
             findings.push(make_cfg_finding(
                 "SMG-CFG-CRYPTO",
@@ -1434,6 +1444,9 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                     "secret_key",
                 ],
             )
+            && !lines[idx..(idx + 3).min(lines.len())]
+                .iter()
+                .any(|l| l.contains("secrets.token_"))
         {
             findings.push(make_cfg_finding(
                 "SMG-CFG-CRYPTO",
@@ -1533,6 +1546,9 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         }
     } else if docker_last_non_root_line.is_none()
         && let Some(from_ln) = docker_from_line
+        && !lines
+            .get(from_ln.saturating_sub(1))
+            .is_some_and(|l| l.to_ascii_lowercase().contains(":nonroot"))
     {
         findings.push(make_cfg_finding(
             "SMG-CFG-DOCKER",
@@ -1678,7 +1694,12 @@ fn scan_jwt_logic_flaws(
             ));
         }
 
-        if has_jwt_context && jwt_unverified_sig_re().is_match(line) {
+        let is_ocsp_verify_flag = content
+            .lines()
+            .skip(idx.saturating_sub(3))
+            .take(6)
+            .any(|l| l.to_ascii_lowercase().contains("ocsp"));
+        if has_jwt_context && !is_ocsp_verify_flag && jwt_unverified_sig_re().is_match(line) {
             findings.push(make_cfg_finding(
                 "SMG-CFG-JWT-LOGIC",
                 "CRITICAL",

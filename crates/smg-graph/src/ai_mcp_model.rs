@@ -432,8 +432,18 @@ pub fn analyze_mcp_tool_poisoning(rel_path: &str, source: &str) -> Vec<LocalStat
                 || lines[idx.saturating_sub(2)..(idx + 3).min(lines.len())]
                     .iter()
                     .any(|l| l.to_ascii_lowercase().contains("stripbidi")));
+        // Legitimate Unicode subdivision flag emoji tables (e.g. `🏴󠁧󠁢󠁥󠁮󠁧󠁿` using U+1F3F4 + U+E0061..E007F)
+        let is_emoji_flag_table = has_unicode_tag
+            && !has_trojan_bidi
+            && !has_mcp_zw_stego
+            && line.contains('\u{1F3F4}')
+            && (rel_path.to_ascii_lowercase().contains("emoji")
+                || line.to_ascii_lowercase().contains("emoji"));
 
-        if (has_unicode_tag || has_trojan_bidi || has_mcp_zw_stego) && !is_defensive_bidi_strip {
+        if (has_unicode_tag || has_trojan_bidi || has_mcp_zw_stego)
+            && !is_defensive_bidi_strip
+            && !is_emoji_flag_table
+        {
             findings.push(mk_ai_finding(
                 "SMG-MCP-UNICODE-STEGO",
                 "CRITICAL",

@@ -419,7 +419,7 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
         {
             protocols_supported.push(label.to_string());
             findings.push(TlsFinding {
-                id: format!("SMG-TLS-{}", label.replace([' ', '.'], "")),
+                id: "SMG-TLS-LEGACY".into(),
                 severity: sev.to_string(),
                 title: format!("Deprecated protocol {label} accepted by {host}:{port}"),
                 detail: format!(

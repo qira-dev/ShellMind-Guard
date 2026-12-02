@@ -1681,6 +1681,12 @@ fn audit_pyproject_toml(
     let mut adv_entries = Vec::new();
 
     // PEP 621: [project] dependencies = ["pkg==1.2.3", ...]
+    let self_pkg_name = val
+        .get("project")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let mut pep621_specs: Vec<&str> = Vec::new();
     if let Some(deps) = val
         .get("project")
@@ -1701,6 +1707,16 @@ fn audit_pyproject_toml(
         for arr in opt_tbl.values().filter_map(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.as_str() {
+                    let pkg = s
+                        .split(['[', '=', '>', '<', '~', '!', '@', ';', ' '])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    // Skip PEP 621 self-referencing extras (e.g. `all = ["streamlit[charts]"]`)
+                    if !self_pkg_name.is_empty() && pkg == self_pkg_name {
+                        continue;
+                    }
                     pep621_specs.push(s);
                 }
             }
@@ -2598,7 +2614,7 @@ fn audit_generic_ecosystem_manifest(
             continue;
         }
         let low_t = trimmed.to_ascii_lowercase();
-        let is_composer_non_dep_url = fname == "composer.json"
+        let is_composer_non_dep_url = matches!(fname, "composer.json" | "composer.lock")
             && (low_t.contains("\"homepage\"")
                 || low_t.contains("\"support\"")
                 || low_t.contains("\"docs\"")
