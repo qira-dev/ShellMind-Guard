@@ -1276,6 +1276,49 @@ pub(crate) fn build_analyzed_symbol(
             {
                 continue;
             }
+            // GAP-240: PHP Laravel `response()->streamDownload(..., ['Content-Type' => 'application/pdf'])`
+            // streams binary documents (PDF/CSV/ZIP/octet-stream), not executable HTML markup.
+            if bit == TAINT_XSS
+                && profile.id_prefix == "php"
+                && body_low.contains("streamdownload(")
+                && (body_low.contains("application/pdf")
+                    || body_low.contains("application/octet-stream")
+                    || body_low.contains("text/csv")
+                    || body_low.contains("application/zip")
+                    || body_low.contains("application/vnd."))
+            {
+                continue;
+            }
+            // GAP-241: PHP Laravel `$request->query('param')` is an HTTP query-param getter (not `$pdo->query()`),
+            // and `->selectRaw('id')` with a static literal column list chained with parameterized `->where(...)` is not SQLi.
+            if bit == TAINT_SQL && profile.id_prefix == "php" {
+                let without_req_query = stmt_low
+                    .replace("$request->query(", "")
+                    .replace("request()->query(", "");
+                if !contains_sink_ci(&without_req_query, sinks) {
+                    continue;
+                }
+                if stmt_low.contains("->selectraw(")
+                    && !stmt_low.contains("->whereraw(")
+                    && !stmt_low.contains("->orwhereraw(")
+                    && !stmt_low.contains("->orderbyraw(")
+                    && !stmt_low.contains("db::raw(")
+                    && !stmt_low.contains("db::select(")
+                    && !stmt_low.contains("db::statement(")
+                    && !stmt_low.contains("mysqli_query(")
+                    && !stmt_low.contains("pg_query(")
+                    && let Some(after) = stmt_low.split("->selectraw(").nth(1)
+                {
+                    let arg = after.split(')').next().unwrap_or("").trim();
+                    let has_php_var = arg.as_bytes().contains(&b'$');
+                    let is_static_select_raw = ((arg.starts_with('\'') && arg.ends_with('\''))
+                        || (arg.starts_with('"') && arg.ends_with('"')))
+                        && !has_php_var;
+                    if is_static_select_raw {
+                        continue;
+                    }
+                }
+            }
             // For shell-free `execve(path, argv, envp)` / `CreateProcess*(app, cmd, ...)`,
             // suppress when arg0 is a constant string literal or when the statement is a logging call.
             if bit == TAINT_CMD

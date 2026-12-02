@@ -17,7 +17,7 @@ pub(super) const RULES: &[(&str, PackRuleSpec)] = &[
             confidence: Confidence::Confirmed,
             remediation: "Use `yaml.safe_load(...)` or `Loader=yaml.SafeLoader`.",
             langs: PY_ONLY,
-            line_exempt_any: &["safeloader", "csafeloader", "baseloader"],
+            line_exempt_any: &["safeloader", "csafeloader", "baseloader", "ansibleloader"],
             file_exempt_any: &[],
             path_require_any: &[],
             symbol: "yaml.load",

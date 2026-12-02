@@ -456,7 +456,11 @@ fn scan_ai_prompt_and_agent_tools(
         }
 
         // Unbounded agent tool execution loop (`while (...) { runTool / executeTool ... }`)
+        // GAP-251: Exclude array-padding loops (`while len(self.prev_tool_call_arr) <= idx:`)
+        // and require call-site syntax so `ToolCall` class/parser identifiers do not false-positive.
         if (low.starts_with("while ") || low.starts_with("while("))
+            && !low.starts_with("while len(")
+            && !low.starts_with("while (len(")
             && !low.contains("max_steps")
             && !low.contains("maxsteps")
             && !low.contains("max_iter")
@@ -467,9 +471,11 @@ fn scan_ai_prompt_and_agent_tools(
             && !low.contains("steps <")
         {
             let win_low = block_window(lines, idx, 1, 10).to_ascii_lowercase();
-            if (win_low.contains("executetool")
-                || win_low.contains("runtool")
-                || win_low.contains("toolcall"))
+            if (win_low.contains("executetool(")
+                || win_low.contains("execute_tool(")
+                || win_low.contains("runtool(")
+                || win_low.contains("run_tool(")
+                || win_low.contains("toolcall("))
                 && !win_low.contains("max_steps")
                 && !win_low.contains("maxsteps")
                 && !win_low.contains("maxiterations")

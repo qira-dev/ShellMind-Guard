@@ -3339,9 +3339,32 @@ fn check_call_taint_sinks(
                     | "axios.request"
             );
 
+        // GAP-238: Static literal URL as the destination argument (e.g. `fetch('https://api.imgur.com/3/image', { body: params })`)
+        // cannot redirect the outbound request host even when POST body/options carry tainted data.
+        let has_static_literal_url_arg = args_node.is_some_and(|an| {
+            let url_arg_idx = if matches!(ftxt, "http.NewRequest" | "requests.request") {
+                1
+            } else {
+                0
+            };
+            an.named_child(url_arg_idx).is_some_and(|url_node| {
+                let k = url_node.kind();
+                let u = node_text(url_node, src).trim();
+                matches!(
+                    k,
+                    "string"
+                        | "string_literal"
+                        | "interpreted_string_literal"
+                        | "raw_string_literal"
+                ) && !u.contains("${")
+                    || (k == "template_string" && !u.contains("${"))
+            })
+        });
+
         if is_http_sink
             && !is_client_ui_only
             && !is_relative_api_url
+            && !has_static_literal_url_arg
             && !fn_guards.contains(&GuardKind::SsrfSanitizer)
             && let Some(an) = args_node
             && let Some((tkind, _)) = ast_sink_status(an, src, TAINT_SSRF, env)

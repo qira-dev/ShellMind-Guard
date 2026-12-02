@@ -1227,6 +1227,26 @@ fn is_mass_assignment_line(
             return false;
         }
     }
+    // GAP-255: Skip Kotlin/Java/TS UI & domain object factories (`timelineItemFactory.create(params)`)
+    // that construct view models or DTOs rather than persisting to an ORM/DB.
+    if let Some(pos) = low.find(".create(") {
+        let recv = low[..pos]
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if recv.ends_with("factory")
+            || recv.ends_with("builder")
+            || recv.ends_with("mapper")
+            || recv.ends_with("provider")
+            || recv.ends_with("adapter")
+            || recv.ends_with("converter")
+            || recv.ends_with("renderer")
+            || recv.ends_with("formatter")
+            || recv.ends_with("parser")
+        {
+            return false;
+        }
+    }
     for marker in [
         ".create(",
         ".create!(",
@@ -1329,7 +1349,10 @@ fn is_unsafe_deser_line(
                     || low.contains("cloudpickle.loads(")
                     || low.contains("pandas.read_pickle(")
                     || low.contains("marshal.loads(")
-                    || (low.contains("yaml.load(") && !low.contains("safeloader"))))
+                    || (low.contains("yaml.load(")
+                        && !low.contains("safeloader")
+                        && !low.contains("baseloader")
+                        && !low.contains("ansibleloader"))))
                 || (low.contains("torch.load(")
                     && !low.contains("weights_only=true")
                     && !low.contains("weights_only = true"))
@@ -1896,6 +1919,154 @@ function ResearchHandler(db) {
                 .any(|f| f.rule_id == "SMG-CMDI-001"),
             "JS RegExp literal .exec() must not trigger SMG-CMDI-001, got: {:#?}",
             nest_regex.findings
+        );
+    }
+
+    #[test]
+    fn test_wave5_batch_v_regression_guards() {
+        // GAP-238: Static literal URL in fetch() with tainted POST body is NOT SSRF
+        let r_ssrf = run_inline(&[(
+            "src/imgur.ts",
+            r#"export async function upload(req: any) {
+    const params = req.body.image;
+    return fetch('https://api.imgur.com/3/image', { method: 'POST', body: params });
+}
+"#,
+        )]);
+        assert!(
+            !r_ssrf.findings.iter().any(|f| f.rule_id == "SMG-SSRF-001"),
+            "GAP-238: static URL in fetch() must not trigger SMG-SSRF-001: {:#?}",
+            r_ssrf.findings
+        );
+
+        // GAP-239: composer.lock `"description"` prose with `http://` RFC link is NOT SMG-DEP-001
+        let r_dep = run_inline(&[(
+            "composer.lock",
+            r#"{
+  "packages": [
+    {
+      "name": "rs/json-pointer",
+      "version": "1.0.0",
+      "description": "Implementation of JSON Pointer (http://tools.ietf.org/html/rfc6901)",
+      "dist": { "url": "https://api.github.com/repos/rs/json-pointer/zipball/abc" }
+    }
+  ]
+}
+"#,
+        )]);
+        assert!(
+            !r_dep.findings.iter().any(|f| f.rule_id == "SMG-DEP-001"),
+            "GAP-239: composer.lock description prose must not trigger SMG-DEP-001: {:#?}",
+            r_dep.findings
+        );
+
+        // GAP-240 & GAP-241: Laravel PDF streamDownload, Cache::pull($request->query()), and static selectRaw('id')
+        let r_php = run_inline(&[(
+            "app/Http/Controllers/ReportController.php",
+            r#"<?php
+class ReportController {
+    public function pdf(Request $request) {
+        $pdf = $request->input('doc');
+        return response()->streamDownload(function () use ($pdf) {
+            echo $pdf;
+        }, 'statement.pdf', ['Content-Type' => 'application/pdf']);
+    }
+    public function callback(Request $request) {
+        $val = Cache::pull('state_' . $request->query('state'));
+        return $val;
+    }
+    public function search(Request $request, $query) {
+        $search = $request->input('q');
+        return $query->selectRaw('id')->from('models')->where('name', 'like', $search);
+    }
+}
+"#,
+        )]);
+        assert!(
+            !r_php
+                .findings
+                .iter()
+                .any(|f| matches!(f.rule_id.as_str(), "SMG-XSS-001" | "SMG-SQLI-001")),
+            "GAP-240/241: Laravel PDF streamDownload, Cache::pull, and static selectRaw must not FP: {:#?}",
+            r_php.findings
+        );
+
+        // GAP-242 & GAP-250: Node tar.extract with filter+resolve & Python PEP 706 tarfile.data_filter
+        let r_zip = run_inline(&[
+            (
+                "src/extract.ts",
+                r#"import * as tar from 'tar';
+import { resolve, sep } from 'path';
+export async function unpack(file: string, targetDir: string) {
+    const resolvedTarget = resolve(targetDir) + sep;
+    await tar.extract({
+        file,
+        cwd: targetDir,
+        filter: (p) => resolve(targetDir, p).startsWith(resolvedTarget),
+    });
+}
+"#,
+            ),
+            (
+                "setup.py",
+                r#"import tarfile
+def unpack(archive, workspace):
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            tar.extract(member, path=workspace, filter=tarfile.data_filter)
+"#,
+            ),
+        ]);
+        assert!(
+            !r_zip.findings.iter().any(|f| f.rule_id == "SMG-ZIP-001"),
+            "GAP-242/250: safe Node filter+resolve & Python tarfile.data_filter must not trigger SMG-ZIP-001: {:#?}",
+            r_zip.findings
+        );
+
+        // GAP-244: Ansible SafeConstructor-based `Loader=AnsibleLoader`
+        let r_yaml = run_inline(&[(
+            "lib/ansible/parsing/plugin_docs.py",
+            r#"import yaml
+def parse_doc(data):
+    return yaml.load(data, Loader=AnsibleLoader)
+"#,
+        )]);
+        assert!(
+            !r_yaml.findings.iter().any(|f| f.rule_id == "SMG-CMDI-DESER"),
+            "GAP-244: Loader=AnsibleLoader must not trigger SMG-CMDI-DESER: {:#?}",
+            r_yaml.findings
+        );
+
+        // GAP-251: Array-padding loop in LLM tool parser (`while len(self.prev_tool_call_arr) <= idx:`)
+        let r_ai = run_inline(&[(
+            "tensorrt_llm/serve/tool_parser/base_tool_parser.py",
+            r#"class ToolParser:
+    def pad(self, idx):
+        while len(self.prev_tool_call_arr) <= idx:
+            self.prev_tool_call_arr.append({})
+        return ToolCall(id=str(idx))
+"#,
+        )]);
+        assert!(
+            !r_ai.findings.iter().any(|f| f.rule_id == "SMG-AI-001"),
+            "GAP-251: array-padding while len() loop must not trigger SMG-AI-001: {:#?}",
+            r_ai.findings
+        );
+
+        // GAP-255: Kotlin UI/domain `*Factory.create(params)` must NOT trigger SMG-SQLI-MASS
+        let r_kt = run_inline(&[(
+            "src/TimelineEventController.kt",
+            r#"class TimelineEventController(val timelineItemFactory: TimelineItemFactory) {
+    fun buildItem(params: TimelineItemFactoryParams) {
+        timelineItemFactory.create(params)
+    }
+}
+"#,
+        )]);
+        assert!(
+            !r_kt.findings.iter().any(|f| f.rule_id == "SMG-SQLI-MASS"),
+            "GAP-255: *Factory.create(params) must not trigger SMG-SQLI-MASS: {:#?}",
+            r_kt.findings
         );
     }
 }

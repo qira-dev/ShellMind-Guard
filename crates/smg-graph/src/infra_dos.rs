@@ -927,7 +927,17 @@ fn scan_zipslip_patterns(
             || win_low.contains("filter='data'")
             || win_low.contains("filter=\"tar\"")
             || win_low.contains("filter='tar'")
+            || win_low.contains("tarfile.data_filter")
+            || win_low.contains("tarfile.tar_filter")
+            || win_low.contains("filter=data_filter")
+            || win_low.contains("filter=tar_filter")
             || win_low.contains("enclosed_name(")
+            || (win_low.contains("filter:")
+                && (win_low.contains("resolve(")
+                    || win_low.contains("isabsolute")
+                    || win_low.contains("starts_with")
+                    || win_low.contains("startswith")
+                    || win_low.contains("max_extracted_size")))
             || (win_low.contains("starts_with")
                 && (win_low.contains("canonicalize")
                     || win_low.contains("dest")
@@ -953,7 +963,15 @@ fn scan_zipslip_patterns(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
-        let local_win = lines[idx.saturating_sub(15)..=idx]
+        let lookahead_end = if matches!(
+            language,
+            Language::JavaScript | Language::TypeScript | Language::Python
+        ) {
+            (idx + 12).min(lines.len().saturating_sub(1))
+        } else {
+            idx
+        };
+        let local_win = lines[idx.saturating_sub(15)..=lookahead_end]
             .join("\n")
             .to_ascii_lowercase();
         if has_local_path_containment(&local_win) {

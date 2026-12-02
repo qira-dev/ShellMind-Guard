@@ -435,6 +435,12 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
         || fname.ends_with(".spec.js")
         || fname.ends_with(".test.jsx")
         || fname.ends_with(".spec.jsx")
+        || fname.ends_with(".poku.js")
+        || fname.ends_with(".poku.ts")
+        || fname.ends_with(".poku.mjs")
+        || fname.ends_with(".poku.cjs")
+        || fname.ends_with(".poku.jsx")
+        || fname.ends_with(".poku.tsx")
         || fname.ends_with("_spec.rb")
         || fname.ends_with("_test.rb")
         || fname.ends_with(".t.sol")
@@ -1020,6 +1026,8 @@ mod tests {
         assert!(rels_all.contains(&"src/api.pb.go"));
         assert!(rels_all.contains(&"src/custom_gen.go"));
         assert!(is_test_source_path("tests/auth_spec.ts"));
+        assert!(is_test_source_path("lib/helpers/analyzer.poku.js"));
+        assert!(is_test_source_path("lib/helpers/sanitizer.poku.ts"));
         assert!(!is_test_source_path("fixtures/vuln-auth-rust/src/main.rs"));
 
         let _ = fs::remove_dir_all(&tmp);

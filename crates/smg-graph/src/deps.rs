@@ -2626,6 +2626,11 @@ fn audit_generic_ecosystem_manifest(
         let low_t = trimmed.to_ascii_lowercase();
         let is_composer_non_dep_url = matches!(fname, "composer.json" | "composer.lock")
             && (low_t.contains("\"homepage\"")
+                || low_t.contains("\"description\"")
+                || low_t.contains("\"readme\"")
+                || low_t.contains("\"wiki\"")
+                || low_t.contains("\"irc\"")
+                || low_t.contains("\"rss\"")
                 || low_t.contains("\"support\"")
                 || low_t.contains("\"docs\"")
                 || low_t.contains("\"issues\"")
