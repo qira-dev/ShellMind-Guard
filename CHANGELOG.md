@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.7] - 2026-12-03
+
+### Added & Hardened (5-Wave 1,015-Target Grand Audit Complete — Waves 3, 4 & 5: 700 New Targets, 111 Root-Cause Gaps `GAP-145`–`GAP-255` Resolved)
+- **Wave 3 (200 Targets, Batches `L`–`P`, `GAP-145`–`GAP-192`):** Hardened Web SAST, Solana Anchor & Sui Move precision, deadlock cycle caps + C++/Go/Rust lock/leak/memory analysis, C++ class WCSD + STM32F4 DMA + flash partitions + Android mobile precision, and `composer`/`pyproject`, emoji stego, digest, TLS/SQLi & config precision.
+- **Wave 4 (250 Targets, Batches `Q`–`U`, `GAP-193`–`GAP-237`):** Added live `TLS_DHE_RSA_*` ServerKeyExchange prime bit-length auditing (`SMG-TLS-WEAK-CIPHER`, live-verified on `dh480.badssl.com:443`), multi-stage Dockerfile `USER` inheritance, Go `VerifyPeerCertificate` & `*test/` TLS calibration, Python docstring/doctest AI-rule hygiene, PEP 621 `pyproject.toml` noise suppression, and deep precision improvements across Web SAST/Auth/API/Crypto, Web3, Systems/Concurrency, Hardware/Typestate/WCSD & Mobile.
+- **Wave 5 (250 Targets, Batches `V`–`W`, `GAP-238`–`GAP-255`):** Converged down to 18 unique gaps across 250 fresh targets (with 0 new gaps in Secrets, API, and Live DAST/TLS). Hardened static literal URL `fetch()` SSRF checks, `composer.lock` `"description"`/`"readme"` prose URLs, Laravel PDF `streamDownload`, `Cache::pull($request->query())` & static `selectRaw('id')`, Node `tar.extract` with `filter:` + `resolve` & Python PEP 706 `tarfile.data_filter`, Poku `*.poku.js`/`.ts` test files, `Loader=AnsibleLoader`, array-padding `while len(...tool_call...)` parser loops, Kotlin/Java `*Factory.create(params)`, Anchor canonical ATA `init_if_needed` (`associated_token::mint` + `authority`), pre-comment-strip `orig_source` propagation for Anchor `/// CHECK:` doc comments, C negated-open guards (`if (!(in = fopen(...))) return`), `*context = var; return *_SUCCESS;` ownership transfers above `cleanup:`, `zhalloc(... + strlen(...))` + `sprintf`, Rust `const N: usize` in `from_raw_parts`, FreeRTOS Hungarian `ALL_CAPS` macros (`xSEND_BUFFER_SIZE`), and STM32 `WRITE_REG` / `DMA2_Stream2->NDTR` MMIO register polling.
+
 ## [1.9.8] - 2026-12-02
 
 ### Added & Hardened (Wave 2 165-Target Corpus Fine-Tuning — 82 Root-Cause Gaps Resolved)

@@ -179,6 +179,11 @@ Built as isolated, feature-gated workspace crates (`default = ["hw", "web3", "pq
 > **Why does an Apache-2.0 open-source repository include `smg enterprise verify-license`?**  
 > **Zero local features are license-gated.** Every static rule (`177/177`), frontier crate (`hw`, `web3`, `pqc`), sandbox prover, DAST/SQLi/MITM proxy tool, CBOM/OpenVEX exporter, TUI, and MCP server runs 100% locally and unencumbered under Apache-2.0 with **no license check, no telemetry, and no network call**. The Ed25519 token verifier in [`crates/smg-enterprise/src/license.rs`](crates/smg-enterprise/src/license.rs) is a **server-side admission-control primitive** for organizations operating their own multi-tenant **remote Confidential Compute TEE Enclave (`smg enterprise remote-scan`)**, allowing the enclave host (where code cannot be modified by untrusted callers) to verify caller authorization and client binary `BLAKE3` measurements before allocating enclave compute.
 
+### New in `v2.1.7` — 1,015-Target 5-Wave Grand Audit Complete (Waves 3–5: 700 New Targets, 111 Root-Cause Gaps Resolved)
+- **Live TLS Weak-DHE Prime Probing & Multi-Stage Cloud Precision (`smg-dynamic`, `smg-graph`):** Added live `TLS_DHE_RSA_*` ServerKeyExchange prime bit-length auditing (`SMG-TLS-WEAK-CIPHER` verified live on `dh480.badssl.com:443`), multi-stage Dockerfile `USER` inheritance tracking, Go `VerifyPeerCertificate` / `*test/` TLS calibration, PEP 621 `pyproject.toml` & `composer.lock` prose URL hygiene, Poku test runner (`*.poku.js`/`.ts`) recognition, and `Loader=AnsibleLoader` support.
+- **Polyglot Web SAST, Archive, AI & Mobile Precision (`smg-graph`, `smg-core`):** Hardened AST-level static destination URL exemption in `fetch()` (`SMG-SSRF-001`), Laravel PDF `streamDownload`, `Cache::pull($request->query())` & static `selectRaw('id')`, Node `tar.extract({ filter, resolve })` & Python PEP 706 `tarfile.data_filter` ZipSlip checks, Python docstring/doctest AI-rule hygiene & array-padding `while len(...tool_call...)` loops, and Kotlin/Java `*Factory.create(params)` mass-assignment separation.
+- **Web3, Systems/C/Rust Memory & Embedded Firmware Precision (`smg-web3`, `smg-graph`, `smg-hw`):** Fixed pre-comment-strip `orig_source` propagation for Anchor `/// CHECK:` doc comments (`downstream`, `doesn't have to sign`, CPI/PDA), exempted canonical Anchor ATA `init_if_needed` (`associated_token::mint` + `authority`), tightened C negated-open guards (`if (!(in = fopen(...))) return`), `*context = var; return *_SUCCESS;` ownership transfers before `cleanup:`, `zhalloc(... + strlen(...))` + `sprintf`, Rust `const N: usize` in `from_raw_parts`, FreeRTOS Hungarian `ALL_CAPS` macros (`xSEND_BUFFER_SIZE`), and STM32 `WRITE_REG` / `DMA2_Stream2->NDTR` MMIO polling.
+
 ### New in `v1.9.8` — 300+ Production Repo Audit (Wave 2: 165 New Targets, 82 Root-Cause Gaps Resolved)
 - **Live TLS X.509 Validation & DAST Precision (`smg-dynamic`):** Added pure-Rust `rustls` + `rustls-native-certs` leaf X.509 certificate validation (`SMG-TLS-CERT-EXPIRED`, `SMG-TLS-CERT-NOT-YET-VALID`, `SMG-TLS-CERT-HOSTNAME`, `SMG-TLS-CERT-UNTRUSTED`, `SMG-TLS-CERT-INVALID` — live-verified on BadSSL & Cloudflare RFC 10024 `X25519MLKEM768`), upgraded `SMG-DAST-SSTI` to double-verified 8-digit arithmetic probes (`${7331*1919}` / `${7333*1913}`), deduplicated site-wide passive headers per origin, and added `/api/openapi.json` & `/ui/openapi.json` discovery.
 - **High-Volume Web, Web3, Systems, Firmware & Hygiene Precision (`smg-graph`, `smg-web3`, `smg-hw`, `smg-core`):** Resolved 82 deduplicated Wave-2 gaps across WordPress PHP XSS, Rails `null_session`/ActiveRecord/`DB.exec`, JS/TS `RegExp.exec()`/React nonce scripts/linear ReDoS, Go/Python/C#/Java SAST, Solidity/Solana `token_interface`/Sui Move `has key, store` capabilities, Go/Rust/C++/Python/Dart concurrency & handle-leak isolation, C/C++ UAF/double-free & firmware full-member `free(h->field)` / `kfree` + `continue` typestate, Android mobile, and secrets/crypto/AI/deps docstring & fixture hygiene, while enforcing `512 KB` monolithic AST/HW caps.
@@ -303,16 +308,16 @@ Cold full-repository static scans (`smg scan <repo> --json`) measured on a 4-Cor
 
 ### 1. One-Command Install (Tag-Pinned + SHA256-Verified)
 
-Both installer scripts are pinned to an immutable release tag (`v1.9.8`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
+Both installer scripts are pinned to an immutable release tag (`v2.1.7`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
 
 **Linux & macOS:**
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.9.8/install.sh | bash -s -- --version v1.9.8
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v2.1.7/install.sh | bash -s -- --version v2.1.7
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v1.9.8/install.ps1))) -Version v1.9.8
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v2.1.7/install.ps1))) -Version v2.1.7
 ```
 
 ### 1b. GitHub Action (One-Line CI & SARIF Security Tab)
@@ -332,7 +337,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: qira-dev/ShellMind-Guard@v1.9.8
+      - uses: qira-dev/ShellMind-Guard@v2.1.7
         with:
           path: .
           ci: true
