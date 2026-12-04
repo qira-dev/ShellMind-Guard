@@ -1306,7 +1306,11 @@ pub(crate) fn build_analyzed_symbol(
             // streams binary documents (PDF/CSV/ZIP/octet-stream), not executable HTML markup.
             if bit == TAINT_XSS
                 && profile.id_prefix == "php"
-                && body_low.contains("streamdownload(")
+                && !stmt_low.contains('<')
+                && body_low.find("streamdownload(").is_some_and(|sd_pos| {
+                    stmt_low.contains("streamdownload(")
+                        || body_low[sd_pos..].contains(stmt_low.trim())
+                })
                 && (body_low.contains("application/pdf")
                     || body_low.contains("application/octet-stream")
                     || body_low.contains("text/csv")
@@ -1335,11 +1339,44 @@ pub(crate) fn build_analyzed_symbol(
                     && !stmt_low.contains("pg_query(")
                     && let Some(after) = stmt_low.split("->selectraw(").nth(1)
                 {
-                    let arg = after.split(')').next().unwrap_or("").trim();
+                    let mut depth = 1usize;
+                    let mut end_idx = after.len();
+                    let mut in_q: Option<char> = None;
+                    let mut esc = false;
+                    for (bi, ch) in after.char_indices() {
+                        if let Some(q) = in_q {
+                            if esc {
+                                esc = false;
+                            } else if ch == '\\' {
+                                esc = true;
+                            } else if ch == q {
+                                in_q = None;
+                            }
+                            continue;
+                        }
+                        match ch {
+                            '\'' | '"' => in_q = Some(ch),
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end_idx = bi;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let arg = after[..end_idx].trim();
                     let has_php_var = arg.as_bytes().contains(&b'$');
-                    let is_static_select_raw = ((arg.starts_with('\'') && arg.ends_with('\''))
-                        || (arg.starts_with('"') && arg.ends_with('"')))
-                        && !has_php_var;
+                    let is_single_quoted = arg.len() >= 2
+                        && ((arg.starts_with('\'')
+                            && arg.ends_with('\'')
+                            && !arg[1..arg.len() - 1].contains('\''))
+                            || (arg.starts_with('"')
+                                && arg.ends_with('"')
+                                && !arg[1..arg.len() - 1].contains('"')));
+                    let is_static_select_raw = is_single_quoted && !has_php_var;
                     if is_static_select_raw {
                         continue;
                     }
@@ -1409,8 +1446,17 @@ pub(crate) fn build_analyzed_symbol(
                     // 1. Hash-style `.where(col: val)` without interpolation in the SQL template
                     let is_hash_where = !t.starts_with('"')
                         && !t.starts_with('\'')
-                        && t.contains(':')
-                        && !t.contains('+');
+                        && !t.contains('+')
+                        && !t.contains("#{")
+                        && (t.starts_with('{')
+                            || t.find(':').is_some_and(|colon_idx| {
+                                let before = t[..colon_idx].trim();
+                                !before.is_empty()
+                                    && before
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                    && !t[colon_idx..].starts_with("::")
+                            }));
                     // 2. Single-quoted parameterized `.where('... ?', val)` or `.where('... :search', search: ...)`
                     let is_single_quoted_param = if let Some(rest_sq) = t.strip_prefix('\'') {
                         if let Some(end_sq) = rest_sq.find('\'') {

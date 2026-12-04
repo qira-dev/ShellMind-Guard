@@ -916,7 +916,6 @@ fn scan_zipslip_patterns(
     let lines: Vec<&str> = cleaned.lines().collect();
     let has_local_path_containment = |win_low: &str| -> bool {
         win_low.contains("commonpath")
-            || win_low.contains("commonprefix")
             || win_low.contains("getcanonicalpath")
             || win_low.contains("..\" in ")
             || win_low.contains("..' in ")

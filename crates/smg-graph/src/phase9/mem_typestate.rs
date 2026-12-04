@@ -488,6 +488,16 @@ fn analyze_c_cpp_lines_window(
                     continue;
                 }
                 // Skip C/C++ local pointer variable declarations (`char *path;`, `const char *p = ...;`) (GAP-113).
+                // Only match `*var` on the LHS of `=` with a word boundary so `int v = *p;` or `char *p2;` never resets `p`.
+                let lhs = line.split('=').next().unwrap_or(line);
+                let decl_pat = format!("*{}", var);
+                let has_lhs_ptr_decl = lhs.match_indices(&decl_pat).any(|(idx, _)| {
+                    let after_idx = idx + decl_pat.len();
+                    lhs[after_idx..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                });
                 let is_ptr_decl = line.ends_with(';')
                     && (line.starts_with("char ")
                         || line.starts_with("const ")
@@ -502,7 +512,7 @@ fn analyze_c_cpp_lines_window(
                         || line.starts_with("size_t ")
                         || line.starts_with("uint")
                         || line.starts_with("FILE "))
-                    && line.contains(&format!("*{}", var));
+                    && has_lhs_ptr_decl;
                 if is_ptr_decl {
                     ptr_states.insert(var, PtrState::Live);
                     continue;

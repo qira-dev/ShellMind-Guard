@@ -477,10 +477,17 @@ pub fn analyze_mcp_tool_poisoning(rel_path: &str, source: &str) -> Vec<LocalStat
     ];
     let mut cfg_test = CfgTestSkipper::default();
     let is_python = rel_path.ends_with(".py");
+    let content_low = source.to_ascii_lowercase();
+    let is_mcp_py_file = is_python
+        && (content_low.contains("@mcp.tool")
+            || content_low.contains("fastmcp")
+            || content_low.contains("mcp.server")
+            || content_low.contains("mcp_server")
+            || content_low.contains("from mcp"));
     let mut in_py_docstring = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if is_python {
+        if is_python && !is_mcp_py_file {
             let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
             if in_py_docstring {
                 if triple_count % 2 == 1 {
