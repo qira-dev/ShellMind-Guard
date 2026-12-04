@@ -1,4 +1,4 @@
-# Frontier Verification Domains (`v2.1.7`)
+# Frontier Verification Domains (`v3.0.9`)
 
 All 4 frontier crates are compiled in by default (and individually toggleable via Cargo features) with **zero-overhead pre-gates** on pure web/backend repositories:
 

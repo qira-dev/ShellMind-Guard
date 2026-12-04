@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.0.9] - 2026-12-05
+
+### Security & Core Engine Hardening (4-Frontier-AI Deep Audit Batches `X1`–`X6`)
+- **`X1` Core / SCA / Supply Chain:** Exempted `Cargo.lock` / `poetry.lock` and `Language::Manifest` from `has_generated_header`; fixed `cmp_prerelease_ident` strict-weak-ordering cycle & `> u64::MAX` comparison; skipped OSV `withdrawn` advisories & sorted `ranges[].events`; fixed `Ubuntu:<ver>:LTS` OCI OSV key; gated `--git-history` `.gitleaks.toml` behind `--trust-repo-config`; fixed Dockerfile `FROM --platform=...`, `USER 0:0`, and Python triple-quoted PEM assignments.
+- **`X2` Graph / CFG / Taint / SMT:** Fixed `GAP-238` Python f-string SSRF bypass, `yaml.UnsafeLoader` substring bypass + word-start `line_exempt_any`, SMT `parse_string_literal` concat FALSE UNSAT & Z3 `Real` sort, CFG `else if` branching, `eval_ast_dominating_guards` non-leaf blocks, Express `__AUTH_PREFIX__:MOUNT:` scoping, and reflexive `SymbolArena` overflow IDs.
+- **`X3` Multi-Lang / Memory / AI-MCP:** Fixed Rails `.where(params[:sql])` (`GAP-195`), PHP `streamDownload`/`selectRaw` (`GAP-240`/`241`), `mem_typestate` LHS `is_ptr_decl` UAF masking, ZipSlip `commonprefix`, and FastMCP Python docstring poisoning detection.
+- **`X4` Web3 / HW:** Fixed Solidity flash-loan initiator check, Anchor `init_if_needed` (`GAP-245`) & `/// CHECK:` (`GAP-246`) field scoping, Solidity `walk_fn_body_depth` recursion depth, and `smg-hw` `then_returned` + word-bounded `return` UAF checks.
+- **`X5` Dynamic / TLS / Sandbox / AI:** Fixed `SafeHttpClient` all-address `is_lab` TLS gate, TLS DHE exact bit length & STARTTLS cert validation, CDP `172.17-31` & synchronous `Network.setBlockedURLs`, Windows PowerShell `<# ... #>` comment, recursive Linux `bwrap` `.env`/`.git` masking, macOS `boot.log` path, and `smg-ai --apply-check` `.gitignore`/excluded-file guards.
+- **`X6` Report / MCP / CI:** Redacted tokens in `to_html_graph` with expanded prefixes, escaped MCP `</untrusted_source_snippet>` delimiter breakouts, and fixed `action.yml` `GITHUB_OUTPUT` heredoc + `GITHUB_STEP_SUMMARY` append.
+
 ## [2.1.7] - 2026-12-03
 
 ### Added & Hardened (5-Wave 1,015-Target Grand Audit Complete — Waves 3, 4 & 5: 700 New Targets, 111 Root-Cause Gaps `GAP-145`–`GAP-255` Resolved)

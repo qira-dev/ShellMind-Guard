@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-guard"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4220,7 +4220,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "smg-ai"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "smg-core"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "smg-dynamic"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "smg-enterprise"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4294,7 +4294,7 @@ dependencies = [
 
 [[package]]
 name = "smg-graph"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4328,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "smg-hw"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "rayon",
@@ -4345,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "smg-pqc"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "blake3",
  "serde",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "smg-report"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "smg-sandbox"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4386,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "smg-tui"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4405,7 +4405,7 @@ dependencies = [
 
 [[package]]
 name = "smg-web3"
-version = "2.1.7"
+version = "3.0.9"
 dependencies = [
  "anyhow",
  "revm",

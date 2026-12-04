@@ -179,6 +179,15 @@ Built as isolated, feature-gated workspace crates (`default = ["hw", "web3", "pq
 > **Why does an Apache-2.0 open-source repository include `smg enterprise verify-license`?**  
 > **Zero local features are license-gated.** Every static rule (`177/177`), frontier crate (`hw`, `web3`, `pqc`), sandbox prover, DAST/SQLi/MITM proxy tool, CBOM/OpenVEX exporter, TUI, and MCP server runs 100% locally and unencumbered under Apache-2.0 with **no license check, no telemetry, and no network call**. The Ed25519 token verifier in [`crates/smg-enterprise/src/license.rs`](crates/smg-enterprise/src/license.rs) is a **server-side admission-control primitive** for organizations operating their own multi-tenant **remote Confidential Compute TEE Enclave (`smg enterprise remote-scan`)**, allowing the enclave host (where code cannot be modified by untrusted callers) to verify caller authorization and client binary `BLAKE3` measurements before allocating enclave compute.
 
+### New in `v3.0.9` — 4-Frontier-AI Ultra-Deep Core Security Audit Hardening (Batches `X1`–`X6`)
+
+- **Core Scanner, SCA & Supply Chain (`X1`):** Fixed `has_generated_header` dropping standard `Cargo.lock` / `poetry.lock` manifests, resolved `cmp_prerelease_ident` strict-weak-ordering cycles & `> u64::MAX` handling, skipped `withdrawn` OSV advisories & sorted `ranges[].events`, fixed `Ubuntu:<ver>:LTS` OCI ecosystem keys, enforced `--trust-repo-config` on `--git-history`, and fixed Dockerfile `FROM --platform=...`, `USER 0:0`, and Python triple-quoted PEM assignments.
+- **Graph, CFG, Taint & SMT Soundness (`X2`):** Closed Python f-string SSRF bypass (`GAP-238`), `yaml.UnsafeLoader` substring bypass + word-start rule-pack exemptions, SMT `parse_string_literal` concat FALSE UNSAT & `--smt-z3` `Real` sort for float intervals, Java/C#/Go/Dart `else if` CFG lowering, `eval_ast_dominating_guards` non-leaf block soundness, Express mount-prefix auth scoping, and reflexive `SymbolArena` overflow IDs.
+- **Multi-Language, Memory Typestate & AI/MCP (`X3`):** Fixed Rails `.where(params[:sql])` bypass (`GAP-195`), PHP `streamDownload` / balanced-paren `selectRaw` (`GAP-240`/`241`), C/C++ `mem_typestate` LHS `is_ptr_decl` UAF masking, ZipSlip `commonprefix` removal, and FastMCP Python docstring tool-poisoning detection.
+- **Web3 & Hardware/Firmware (`X4`):** Tightened flash-loan initiator verification, scoped Anchor `init_if_needed` (`GAP-245`) & `/// CHECK:` (`GAP-246`) to single fields, preserved Solidity `walk_fn_body_depth` recursion depth, and fixed `smg-hw` `then_returned` & word-bounded `return` UAF checks.
+- **Dynamic, TLS, Sandbox & AI Patching (`X5`):** Required all pinned IPs to be lab/private before relaxing TLS in `SafeHttpClient`, fixed DHE exact bit-length & STARTTLS cert-chain validation, expanded CDP remote SSRF blocklist (`172.17–31`) with synchronous `Network.setBlockedURLs`, fixed Windows PowerShell sandbox comment bug, recursive `.env`/`.git` masking, macOS `boot.log` path, and `smg-ai --apply-check` `.gitignore`/excluded-file guards.
+- **Reports, MCP & GitHub Action (`X6`):** Applied token redaction across HTML graph reports with expanded provider prefixes, escaped MCP `</untrusted_source_snippet>` delimiter breakouts, and hardened `action.yml` `GITHUB_OUTPUT` heredoc + `GITHUB_STEP_SUMMARY` append.
+
 ### New in `v2.1.7` — 1,015-Target 5-Wave Grand Audit Complete (Waves 3–5: 700 New Targets, 111 Root-Cause Gaps Resolved)
 - **Live TLS Weak-DHE Prime Probing & Multi-Stage Cloud Precision (`smg-dynamic`, `smg-graph`):** Added live `TLS_DHE_RSA_*` ServerKeyExchange prime bit-length auditing (`SMG-TLS-WEAK-CIPHER` verified live on `dh480.badssl.com:443`), multi-stage Dockerfile `USER` inheritance tracking, Go `VerifyPeerCertificate` / `*test/` TLS calibration, PEP 621 `pyproject.toml` & `composer.lock` prose URL hygiene, Poku test runner (`*.poku.js`/`.ts`) recognition, and `Loader=AnsibleLoader` support.
 - **Polyglot Web SAST, Archive, AI & Mobile Precision (`smg-graph`, `smg-core`):** Hardened AST-level static destination URL exemption in `fetch()` (`SMG-SSRF-001`), Laravel PDF `streamDownload`, `Cache::pull($request->query())` & static `selectRaw('id')`, Node `tar.extract({ filter, resolve })` & Python PEP 706 `tarfile.data_filter` ZipSlip checks, Python docstring/doctest AI-rule hygiene & array-padding `while len(...tool_call...)` loops, and Kotlin/Java `*Factory.create(params)` mass-assignment separation.
@@ -308,16 +317,16 @@ Cold full-repository static scans (`smg scan <repo> --json`) measured on a 4-Cor
 
 ### 1. One-Command Install (Tag-Pinned + SHA256-Verified)
 
-Both installer scripts are pinned to an immutable release tag (`v2.1.7`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
+Both installer scripts are pinned to an immutable release tag (`v3.0.9`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
 
 **Linux & macOS:**
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v2.1.7/install.sh | bash -s -- --version v2.1.7
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v3.0.9/install.sh | bash -s -- --version v3.0.9
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v2.1.7/install.ps1))) -Version v2.1.7
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v3.0.9/install.ps1))) -Version v3.0.9
 ```
 
 ### 1b. GitHub Action (One-Line CI & SARIF Security Tab)
@@ -337,7 +346,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: qira-dev/ShellMind-Guard@v2.1.7
+      - uses: qira-dev/ShellMind-Guard@v3.0.9
         with:
           path: .
           ci: true

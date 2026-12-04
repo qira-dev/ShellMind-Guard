@@ -1,6 +1,6 @@
 # ShellMind Guard Canonical Rule Catalog (`177` Rules)
 
-Generated directly from `smg rules --json` (`v2.1.7`). SARIF `helpUri` links resolve to the lowercase rule anchors below.
+Generated directly from `smg rules --json` (`v3.0.9`). SARIF `helpUri` links resolve to the lowercase rule anchors below.
 
 ## ai (11 rules)
 

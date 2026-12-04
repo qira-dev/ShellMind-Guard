@@ -7,7 +7,7 @@
 class ShellmindGuard < Formula
   desc "Multi-file cross-language SAST, sandbox exploit prover, and read-only MCP security engine"
   homepage "https://github.com/qira-dev/ShellMind-Guard"
-  version "1.8.3"
+  version "3.0.9"
   license "Apache-2.0"
 
   on_macos do
