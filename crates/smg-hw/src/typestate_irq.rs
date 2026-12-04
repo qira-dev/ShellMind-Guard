@@ -1261,6 +1261,7 @@ fn analyze_single_hw_function(
             if let Some(top) = branch_stack.last_mut()
                 && !top.in_else
             {
+                let first_arm = top.then_states.is_none();
                 let accum_then = match top.then_states.take() {
                     Some(prev) => merge_typestate_maps(&prev, &typestates),
                     None => typestates.clone(),
@@ -1286,7 +1287,11 @@ fn analyze_single_hw_function(
                 top.then_intervals = Some(accum_ivs);
                 top.then_tnums = Some(accum_tnums);
                 top.then_pos_guards = Some(accum_pg);
-                top.then_returned = top.then_returned && top.branch_returned;
+                top.then_returned = if first_arm {
+                    top.branch_returned
+                } else {
+                    top.then_returned && top.branch_returned
+                };
                 typestates = top.pre_if_states.clone();
                 null_ptrs = top.pre_if_nulls.clone();
                 intervals = top.pre_if_intervals.clone();
@@ -1761,7 +1766,15 @@ fn analyze_single_hw_function(
             null_ptrs.remove(&v);
             typestates.insert(v, (HwTypestate::Owned, ln));
         }
-        let line_returns_immediately = low.contains("return")
+        let line_returns_immediately = low.starts_with("return ")
+            || low == "return;"
+            || low.starts_with("return;")
+            || low.starts_with("return(")
+            || low.contains(" return ")
+            || low.contains(" return;")
+            || low.contains(" return(")
+            || low.contains("{return ")
+            || low.contains("{return;")
             || low.contains("goto ")
             || low.contains("panic!(")
             || low.starts_with("continue")

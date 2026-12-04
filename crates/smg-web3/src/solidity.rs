@@ -391,7 +391,7 @@ fn walk_fn_body_depth(
                 && let Some(right) = node.child_by_field_name("right")
             {
                 // Recurse into RHS first so nested calls / division-before-multiplication on RHS are captured
-                walk_fn_body(
+                walk_fn_body_depth(
                     right,
                     src,
                     state_names,
@@ -402,6 +402,7 @@ fn walk_fn_body_depth(
                     has_auth_guard_in_fn,
                     branch_path,
                     in_returning_branch,
+                    depth + 1,
                 );
                 let mut reads = HashSet::new();
                 collect_identifiers(right, src, state_names, &mut reads);
@@ -468,7 +469,7 @@ fn walk_fn_body_depth(
             }
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
-                walk_fn_body(
+                walk_fn_body_depth(
                     ch,
                     src,
                     state_names,
@@ -479,6 +480,7 @@ fn walk_fn_body_depth(
                     has_auth_guard_in_fn,
                     branch_path,
                     in_returning_branch,
+                    depth + 1,
                 );
             }
             return;

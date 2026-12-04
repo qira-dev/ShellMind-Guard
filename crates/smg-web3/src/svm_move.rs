@@ -410,11 +410,27 @@ fn inspect_anchor_accounts_struct(
         // Anchor `/// CHECK:` doc comments explicitly documenting external CPI / instruction validation (GAP-203, GAP-246)
         // Read from `orig_source` (pre-comment-strip) so `/// CHECK:` doc comments are preserved 1:1 by line number.
         let prev_doc_low = {
-            let start = line.saturating_sub(7);
             let all_lines: Vec<&str> = orig_source.lines().collect();
-            all_lines[start..line.saturating_sub(1).min(all_lines.len())]
-                .join(" ")
-                .to_ascii_lowercase()
+            let end = line.saturating_sub(1).min(all_lines.len());
+            let start = line.saturating_sub(7);
+            let mut collected: Vec<&str> = Vec::new();
+            for prev in all_lines[start..end].iter().rev() {
+                let pt = prev.trim();
+                if pt.is_empty()
+                    || pt.starts_with("///")
+                    || pt.starts_with("//")
+                    || pt.starts_with("#[")
+                {
+                    collected.push(pt);
+                } else if pt.starts_with("pub ") || pt.ends_with(',') || pt.ends_with('}') {
+                    break;
+                } else {
+                    // Inside a multi-line `#[account(...)]` attribute belonging to this field
+                    collected.push(pt);
+                }
+            }
+            collected.reverse();
+            collected.join(" ").to_ascii_lowercase()
         };
         let has_documented_cpi_or_arbitrary_check = prev_doc_low.contains("check:")
             && (prev_doc_low.contains("cpi")

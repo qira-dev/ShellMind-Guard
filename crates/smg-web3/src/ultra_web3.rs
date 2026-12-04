@@ -301,8 +301,12 @@ pub fn analyze_solidity_ultra_depth(
                 || body.contains("onlyLendingPool");
             let checks_initiator = body.contains("initiator ==")
                 || body.contains("initiator !=")
+                || body.contains("address(this) == initiator")
+                || body.contains("address(this) != initiator")
                 || body.contains("sender == address(this)")
-                || body.contains("address(this)");
+                || body.contains("sender != address(this)")
+                || body.contains("address(this) == sender")
+                || body.contains("address(this) != sender");
             if !checks_sender || !checks_initiator {
                 findings.push(mk_web3_finding(
                     "SMG-WEB3-FLASHLOAN-AUTH",
@@ -521,7 +525,18 @@ pub fn analyze_solana_pda_depth_with_ctx(
             && !trimmed.starts_with("async fn ")
         {
             let win_end = (idx + 12).min(lines.len());
-            let window = lines[idx..win_end].join("\n");
+            let mut attr_lines = Vec::new();
+            for (offset, l) in lines[idx..win_end].iter().enumerate() {
+                let lt = l.trim();
+                if offset > 0 && (lt.starts_with("#[account(") || lt.starts_with("pub ")) {
+                    break;
+                }
+                attr_lines.push(*l);
+                if lt.ends_with(")]") {
+                    break;
+                }
+            }
+            let window = attr_lines.join("\n");
             // GAP-245: Canonical Associated Token Account (`associated_token::mint` + `associated_token::authority`)
             // enforces deterministic ATA PDA derivation and validates mint/owner on existing accounts.
             let has_guard = window.contains("is_initialized")
