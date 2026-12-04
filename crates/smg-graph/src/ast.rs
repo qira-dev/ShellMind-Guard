@@ -2420,8 +2420,11 @@ fn extract_single_node<'a>(
                     || rp_low.starts_with("/health/")
                     || rp_low.starts_with("/webhook");
                 for marker in route_prefixes.iter() {
-                    if let Some(_mount) = marker.strip_prefix("__AUTH_PREFIX__:MOUNT:") {
-                        if !is_explicit_unauth_sub {
+                    if let Some(mount) = marker.strip_prefix("__AUTH_PREFIX__:MOUNT:") {
+                        if !is_explicit_unauth_sub
+                            && (rp == mount
+                                || rp.starts_with(&format!("{}/", mount.trim_end_matches('/'))))
+                        {
                             guards.insert(GuardKind::Auth);
                         }
                     } else if let Some(sub) = marker.strip_prefix("__AUTH_PREFIX__:")
@@ -3154,8 +3157,15 @@ fn extract_single_node<'a>(
                     }
                 }
                 for marker in route_prefixes.iter() {
-                    if let Some(_mount) = marker.strip_prefix("__AUTH_PREFIX__:MOUNT:") {
-                        if !is_explicit_unauth_sub {
+                    if let Some(mount) = marker.strip_prefix("__AUTH_PREFIX__:MOUNT:") {
+                        if !is_explicit_unauth_sub
+                            && (full_rp == mount
+                                || full_rp
+                                    .starts_with(&format!("{}/", mount.trim_end_matches('/')))
+                                || clean_rp == mount
+                                || clean_rp
+                                    .starts_with(&format!("{}/", mount.trim_end_matches('/'))))
+                        {
                             guards.insert(GuardKind::Auth);
                         }
                     } else if let Some(sub) = marker.strip_prefix("__AUTH_PREFIX__:")

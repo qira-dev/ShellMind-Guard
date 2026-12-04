@@ -589,7 +589,11 @@ impl<'a> CfgBuilder<'a> {
                 eb.pre_sink_guards = eb.pre_sink_guards.union(false_guards);
                 eb.post_guards = eb.post_guards.union(false_guards);
             }
-            self.lower_block(alt, else_start, depth)
+            if matches!(alt.kind(), "if_statement" | "if_expression" | "elif_clause") {
+                self.lower_if(alt, else_start, depth + 1)
+            } else {
+                self.lower_block(alt, else_start, depth)
+            }
         } else {
             let fall_bb = self.new_block()?;
             self.link(pre_bb, fall_bb);

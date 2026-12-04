@@ -3350,14 +3350,30 @@ fn check_call_taint_sinks(
             an.named_child(url_arg_idx).is_some_and(|url_node| {
                 let k = url_node.kind();
                 let u = node_text(url_node, src).trim();
-                matches!(
-                    k,
-                    "string"
-                        | "string_literal"
-                        | "interpreted_string_literal"
-                        | "raw_string_literal"
-                ) && !u.contains("${")
-                    || (k == "template_string" && !u.contains("${"))
+                let is_py_fstring = {
+                    let mut c = url_node.walk();
+                    let has_interp_child = url_node
+                        .named_children(&mut c)
+                        .any(|ch| matches!(ch.kind(), "interpolation" | "template_substitution"));
+                    let pref_low: String =
+                        u.chars().take(3).collect::<String>().to_ascii_lowercase();
+                    has_interp_child
+                        || pref_low.starts_with("f\"")
+                        || pref_low.starts_with("f'")
+                        || pref_low.starts_with("rf\"")
+                        || pref_low.starts_with("rf'")
+                        || pref_low.starts_with("fr\"")
+                        || pref_low.starts_with("fr'")
+                };
+                !is_py_fstring
+                    && (matches!(
+                        k,
+                        "string"
+                            | "string_literal"
+                            | "interpreted_string_literal"
+                            | "raw_string_literal"
+                    ) && !u.contains("${")
+                        || (k == "template_string" && !u.contains("${")))
             })
         });
 

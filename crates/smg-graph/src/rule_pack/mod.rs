@@ -280,7 +280,28 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
                     continue;
                 }
             }
-            if spec.line_exempt_any.iter().any(|ex| line_low.contains(ex)) {
+            if spec.line_exempt_any.iter().any(|ex| {
+                if ex
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                {
+                    let mut start = 0usize;
+                    while let Some(rel) = line_low[start..].find(ex) {
+                        let abs = start + rel;
+                        let prev_ok = abs == 0
+                            || !line_low.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                                && line_low.as_bytes()[abs - 1] != b'_';
+                        if prev_ok {
+                            return true;
+                        }
+                        start = abs + 1;
+                    }
+                    false
+                } else {
+                    line_low.contains(ex)
+                }
+            }) {
                 continue;
             }
             if !spec.file_exempt_any.is_empty() {

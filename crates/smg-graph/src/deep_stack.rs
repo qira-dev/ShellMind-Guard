@@ -1350,7 +1350,7 @@ fn is_unsafe_deser_line(
                     || low.contains("pandas.read_pickle(")
                     || low.contains("marshal.loads(")
                     || (low.contains("yaml.load(")
-                        && !low.contains("safeloader")
+                        && (!low.contains("safeloader") || low.contains("unsafeloader"))
                         && !low.contains("baseloader")
                         && !low.contains("ansibleloader"))))
                 || (low.contains("torch.load(")

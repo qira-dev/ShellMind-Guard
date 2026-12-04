@@ -597,7 +597,7 @@ pub fn solve_path_constraints(constraints: &[PathConstraint], use_z3: bool) -> S
     }
 
     if use_z3 && is_z3_available() {
-        let script = emit_smtlib2(&flat);
+        let script = emit_smtlib2(&flat).replace(" Int)\n", " Real)\n");
         if let Some(z3_res) = run_z3_smtlib2(&script) {
             return z3_res;
         }
@@ -1771,13 +1771,29 @@ fn parse_int_literal(s: &str) -> Option<i64> {
 
 fn parse_string_literal(s: &str) -> Option<String> {
     let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        Some(t[1..t.len() - 1].to_string())
+    let quote = if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        '"'
+    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        '\''
     } else {
-        None
+        return None;
+    };
+    let inner = &t[1..t.len() - 1];
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return None;
+        }
     }
+    Some(inner.to_string())
 }
 
 fn collect_mutated_vars_in_subtree(
@@ -2248,5 +2264,13 @@ function handleLoop(req, x, n) {
             "Inner loop break must not mark outer if-branch as always exiting: {:#?}",
             loop_break_fallthrough.findings
         );
+    }
+
+    #[test]
+    fn batch_x2_parse_string_literal_rejects_concat_expressions() {
+        assert_eq!(parse_string_literal(r#""admin""#), Some("admin".into()));
+        assert!(parse_string_literal(r#""a\"b""#).is_some());
+        assert_eq!(parse_string_literal(r#""prefix_" + x + "_end""#), None);
+        assert_eq!(parse_string_literal("'a' + user + 'b'"), None);
     }
 }

@@ -2967,7 +2967,7 @@ mod tests {
 import { runUserQuery } from '../db/queries';
 export function requireAuth(req: any, res: any, next: any) { next(); }
 app.use('/api/v1', requireAuth);
-app.get('/users/:id', async (req, res) => {
+app.get('/api/v1/users/:id', async (req, res) => {
     const uid = req.params.id;
     return await runUserQuery(uid);
 });

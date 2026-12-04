@@ -80,9 +80,16 @@ impl SymbolArena {
             || self.bytes_used.saturating_add(value.len()) > self.budget.max_bytes
         {
             self.budget_capped = true;
-            let overflow_id = SymbolId(u32::MAX.saturating_sub(self.overflow_counter));
             self.overflow_counter = self.overflow_counter.saturating_add(1);
-            return overflow_id;
+            // Deterministic FNV-1a 64-bit hash folded into high overflow range [0x8000_0000, u32::MAX - 1]
+            // so `intern(s) == intern(s)` remains 100% reflexive after budget saturation.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in value.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let folded = ((h ^ (h >> 32)) as u32) & 0x7FFF_FFFE;
+            return SymbolId(0x8000_0000 | folded);
         }
         let id = SymbolId(self.strings.len() as u32);
         let owned = value.to_string();
@@ -254,5 +261,22 @@ mod tests {
         assert!(meet.contains(GuardKind::Auth));
         assert!(!meet.contains(GuardKind::TxLock));
         assert_eq!(meet.to_set().len(), 1);
+    }
+
+    #[test]
+    fn batch_x2_overflow_intern_is_reflexive() {
+        let mut arena = SymbolArena::with_budget(ArenaBudget {
+            max_strings: 2,
+            max_bytes: 16,
+        });
+        let a1 = arena.intern("overflow_symbol_alpha");
+        let a2 = arena.intern("overflow_symbol_alpha");
+        let b1 = arena.intern("overflow_symbol_beta");
+        assert_eq!(a1, a2, "overflow intern(s) must be reflexive");
+        assert_ne!(
+            a1, b1,
+            "distinct overflow symbols should hash to distinct IDs"
+        );
+        assert!(arena.stats().budget_capped);
     }
 }

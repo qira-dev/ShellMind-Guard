@@ -580,6 +580,32 @@ fn eval_ast_dominating_guards(
         return (dominated, false, false);
     }
 
+    // Non-guaranteed branching/exception/loop blocks must never grant unconditional
+    // fall-through dominance from their raw text.
+    if matches!(
+        k,
+        "try_statement"
+            | "try_expression"
+            | "switch_statement"
+            | "switch_expression"
+            | "match_expression"
+            | "case_statement"
+            | "case"
+            | "for_statement"
+            | "for_in_statement"
+            | "foreach_statement"
+            | "enhanced_for_statement"
+            | "while_statement"
+            | "do_statement"
+            | "loop_expression"
+            | "catch_clause"
+            | "except_clause"
+    ) {
+        let code = strip_comments(node_text(node, src));
+        let hit_sink = stmt_is_sink_for_dominance(&code, profile);
+        return (HashSet::new(), hit_sink, false);
+    }
+
     // Simple sequential statement (non-branching)
     let code = strip_comments(node_text(node, src));
     let g = detect_stmt_guards(&code, cfg, profile);
