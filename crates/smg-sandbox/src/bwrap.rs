@@ -119,7 +119,7 @@ pub fn build_macos_seatbelt_profile_scoped(
 /// Generates a Windows PowerShell/Win32 Job Object launch guard binding the target to loopback `port`.
 pub fn build_windows_job_wrapper_script(port: u16) -> String {
     format!(
-        "$env:HOST = '127.0.0.1'; $env:PORT = '{port}'; $env:NODE_ENV = 'test'; # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
+        "$env:HOST = '127.0.0.1'; $env:PORT = '{port}'; $env:NODE_ENV = 'test'; <# JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE #>",
         port = port
     )
 }
@@ -261,23 +261,63 @@ mod imp {
     /// Masks `/app/.git` and any `/app/.env*` files (except `.env.example`/`.env.sample`)
     /// inside Linux `bwrap` so an untrusted target app cannot exfiltrate repo secrets or git credentials.
     fn mask_sensitive_app_paths(cmd: &mut Command, abs_root: &Path) {
-        if abs_root.join(".git").exists() {
-            cmd.args(["--tmpfs", "/app/.git"]);
-        }
-        if let Ok(entries) = std::fs::read_dir(abs_root) {
+        fn walk_mask(cmd: &mut Command, dir: &Path, rel_prefix: &str, depth: usize) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 let low = name_str.to_ascii_lowercase();
+                let container_path = if rel_prefix.is_empty() {
+                    format!("/app/{name_str}")
+                } else {
+                    format!("/app/{rel_prefix}/{name_str}")
+                };
+                if low == ".git" {
+                    if ft.is_dir() {
+                        cmd.args(["--tmpfs", &container_path]);
+                    } else if ft.is_file() {
+                        cmd.args(["--ro-bind", "/dev/null", &container_path]);
+                    }
+                    continue;
+                }
                 if (low == ".env" || low.starts_with(".env."))
                     && low != ".env.example"
                     && low != ".env.sample"
-                    && entry.path().is_file()
                 {
-                    cmd.args(["--ro-bind", "/dev/null", &format!("/app/{name_str}")]);
+                    if ft.is_file() {
+                        cmd.args(["--ro-bind", "/dev/null", &container_path]);
+                    } else if ft.is_dir() {
+                        cmd.args(["--tmpfs", &container_path]);
+                    }
+                    continue;
+                }
+                if ft.is_dir()
+                    && !matches!(
+                        low.as_str(),
+                        "node_modules" | "target" | "vendor" | ".venv" | "venv"
+                    )
+                {
+                    let next_prefix = if rel_prefix.is_empty() {
+                        name_str.to_string()
+                    } else {
+                        format!("{rel_prefix}/{name_str}")
+                    };
+                    walk_mask(cmd, &entry.path(), &next_prefix, depth + 1);
                 }
             }
         }
+        walk_mask(cmd, abs_root, "", 0);
     }
 
     fn build_base_bwrap_cmd(bwrap_bin: &Path, abs_root: &Path, port: u16) -> Command {
@@ -651,7 +691,7 @@ mod imp {
                 &extra_ports,
                 Some(&private_tmp),
             );
-            let boot_log_path = probe_dir.join("boot.log");
+            let boot_log_path = private_tmp.join("boot.log");
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.process_group(0)
                 .env_clear()

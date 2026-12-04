@@ -466,7 +466,10 @@ impl SafeHttpClient {
         pinned_addrs: &[SocketAddr],
     ) -> Result<Client> {
         let pinned = pinned_addrs[0];
-        let is_lab = is_private_or_loopback_ip(pinned.ip());
+        let is_lab = !pinned_addrs.is_empty()
+            && pinned_addrs
+                .iter()
+                .all(|a| is_private_or_loopback_ip(a.ip()));
         let key = PoolKey {
             host_lower: clean_host.to_ascii_lowercase(),
             port,

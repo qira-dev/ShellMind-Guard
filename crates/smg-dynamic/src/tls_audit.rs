@@ -421,8 +421,10 @@ fn parse_dhe_from_records(raw: &[u8]) -> Option<(u16, usize)> {
             let p_len = u16::from_be_bytes([body[0], body[1]]) as usize;
             if p_len > 0 && 2 + p_len <= body.len() {
                 let p_bytes = &body[2..2 + p_len];
-                let trimmed = p_bytes.iter().skip_while(|&&b| b == 0).count();
-                let bits = trimmed * 8;
+                let bits = match p_bytes.iter().position(|&b| b != 0) {
+                    Some(i) => ((p_bytes.len() - i) * 8) - (p_bytes[i].leading_zeros() as usize),
+                    None => 0,
+                };
                 return Some((cipher_suite, bits));
             }
         }
@@ -772,6 +774,9 @@ pub fn audit_upgraded_starttls_stream(
     }
 
     let cert_chain_len = collector.chain_len.lock().map(|g| *g).unwrap_or(0);
+    if let Ok(chain) = collector.captured_chain.lock() {
+        findings.extend(validate_captured_cert_chain(&chain, host));
+    }
     Ok(TlsAuditReport {
         target: target_label.to_string(),
         host: host.to_string(),

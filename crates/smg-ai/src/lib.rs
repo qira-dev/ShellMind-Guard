@@ -625,7 +625,15 @@ fn validate_rel_diff_path(raw: &str) -> Result<PathBuf> {
                 let lower = s.to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
-                    ".git" | ".shellmind-guard" | ".shellmind-guard.toml" | ".env"
+                    ".git"
+                        | ".gitignore"
+                        | ".ignore"
+                        | ".smgignore"
+                        | ".gitleaksignore"
+                        | ".gitleaks.toml"
+                        | ".shellmind-guard"
+                        | ".shellmind-guard.toml"
+                        | ".env"
                 ) || lower.starts_with(".env.")
                 {
                     bail!("Refusing diff modification to protected path '{}'", cleaned);
@@ -1156,6 +1164,20 @@ pub fn verify_patch_in_isolated_copy(params: &ApplyCheckParams<'_>) -> Result<Ap
     let _cleanup = TempDirCleanup(temp_root.clone());
 
     copy_workspace_filtered(params.project_root, &temp_root)?;
+    if !params.finding.file.is_empty()
+        && params.project_root.join(&params.finding.file).exists()
+        && !temp_root.join(&params.finding.file).exists()
+    {
+        return Ok(ApplyCheckOutcome {
+            mitigated: false,
+            summary: format!(
+                "Target file '{}' is excluded from isolated apply-check workspace; cannot verify mitigation automatically.",
+                params.finding.file
+            ),
+            modified_files: Vec::new(),
+            hunks_applied: 0,
+        });
+    }
     let report = apply_unified_diff_safely(&temp_root, params.raw_diff)?;
 
     // Reject patches that break Tree-sitter syntax (prevents parse-broken diffs from
