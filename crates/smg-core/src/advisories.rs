@@ -300,7 +300,7 @@ fn classify_dot_qualifier(part: &str) -> Option<Option<String>> {
         || q.starts_with("rc")
         || q.starts_with("cr")
         || q.starts_with("pre")
-        || split_alpha_num_ident(&q).is_some_and(|(p, _)| matches!(p, "a" | "b" | "c" | "m"))
+        || split_alpha_num_str(&q).is_some_and(|(p, _)| matches!(p, "a" | "b" | "c" | "m"))
     {
         return Some(Some(q));
     }
@@ -386,13 +386,23 @@ fn parse_semver_key(raw: &str) -> Option<SemverKey> {
     })
 }
 
-fn split_alpha_num_ident(s: &str) -> Option<(&str, u64)> {
+fn cmp_ascii_uint(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = a.trim_start_matches('0');
+    let tb = b.trim_start_matches('0');
+    ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb))
+}
+
+fn split_alpha_num_str(s: &str) -> Option<(&str, &str)> {
     let alpha_len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
     if alpha_len == 0 || alpha_len == s.len() {
         return None;
     }
-    let num = s[alpha_len..].parse::<u64>().ok()?;
-    Some((&s[..alpha_len], num))
+    let rest = &s[alpha_len..];
+    if rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some((&s[..alpha_len], rest))
+    } else {
+        None
+    }
 }
 
 fn prerelease_phase_rank(prefix: &str) -> Option<u8> {
@@ -405,36 +415,53 @@ fn prerelease_phase_rank(prefix: &str) -> Option<u8> {
     }
 }
 
-fn prerelease_phase_key(ident: &str) -> Option<(u8, Option<u64>)> {
-    if let Some((p, n)) = split_alpha_num_ident(ident) {
+fn prerelease_phase_key(ident: &str) -> Option<(u8, Option<&str>)> {
+    if let Some((p, n)) = split_alpha_num_str(ident) {
         return prerelease_phase_rank(p).map(|r| (r, Some(n)));
     }
     prerelease_phase_rank(ident).map(|r| (r, None))
 }
 
 fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
-    // Total strict weak ordering partitioning:
-    //   0: pure numeric identifiers (SemVer 2.0.0 §11.4.3 — lower than non-numeric)
+    // Mathematically total strict weak ordering via pure tier projection:
+    //   0: pure ASCII-digit identifiers (arbitrary precision, SemVer 2.0.0 §11.4.3)
     //   1: recognized release-phase identifiers (`dev` < `a|alpha` < `b|beta` < `pre|c|cr|rc|m`)
-    //   2: all other lexical identifiers
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(na), Ok(nb)) => na.cmp(&nb),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => match (prerelease_phase_key(a), prerelease_phase_key(b)) {
-            (Some((ra, na)), Some((rb, nb))) => ra.cmp(&rb).then_with(|| na.cmp(&nb)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => {
-                if let (Some((pa, na)), Some((pb, nb))) =
-                    (split_alpha_num_ident(a), split_alpha_num_ident(b))
-                    && pa == pb
-                {
-                    return na.cmp(&nb);
-                }
-                a.cmp(b)
+    //   2: all other lexical identifiers, projected to `(alpha_prefix, suffix_tier, suffix)`
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => return cmp_ascii_uint(a, b),
+        (true, false) => return std::cmp::Ordering::Less,
+        (false, true) => return std::cmp::Ordering::Greater,
+        (false, false) => {}
+    }
+    match (prerelease_phase_key(a), prerelease_phase_key(b)) {
+        (Some((ra, na)), Some((rb, nb))) => ra.cmp(&rb).then_with(|| match (na, nb) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => cmp_ascii_uint(sa, sb),
+        }),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => {
+            fn split_prefix(s: &str) -> (&str, &str) {
+                let alpha_len = s.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
+                (&s[..alpha_len], &s[alpha_len..])
             }
-        },
+            let (pa, ra) = split_prefix(a);
+            let (pb, rb) = split_prefix(b);
+            pa.cmp(pb).then_with(|| {
+                let ra_num = !ra.is_empty() && ra.bytes().all(|c| c.is_ascii_digit());
+                let rb_num = !rb.is_empty() && rb.bytes().all(|c| c.is_ascii_digit());
+                match (ra_num, rb_num) {
+                    (true, true) => cmp_ascii_uint(ra, rb),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => ra.cmp(rb),
+                }
+            })
+        }
     }
 }
 
@@ -1040,6 +1067,13 @@ pub fn parse_osv_value_into_records(val: &Value, timestamp: i64) -> Result<Vec<A
         let Some(id) = vuln.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if vuln
+            .get("withdrawn")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
         let summary = vuln
             .get("summary")
             .and_then(Value::as_str)
@@ -1083,8 +1117,45 @@ pub fn parse_osv_value_into_records(val: &Value, timestamp: i64) -> Result<Vec<A
                     let Some(events) = r.get("events").and_then(Value::as_array) else {
                         continue;
                     };
+                    // Sort OSV range events chronologically when all versions parse cleanly
+                    // so out-of-order `ranges[].events` never corrupt vulnerability intervals.
+                    let mut ordered_events: Vec<&Value> = events.iter().collect();
+                    let event_ver_key = |ev: &&Value| -> Option<(Option<SemverKey>, u8)> {
+                        if let Some(v) = ev.get("introduced").and_then(Value::as_str) {
+                            let k = if v == "0" {
+                                None
+                            } else {
+                                Some(parse_semver_key(v)?)
+                            };
+                            Some((k, 0))
+                        } else if let Some(v) = ev.get("fixed").and_then(Value::as_str) {
+                            Some((Some(parse_semver_key(v)?), 1))
+                        } else if let Some(v) = ev.get("limit").and_then(Value::as_str) {
+                            Some((Some(parse_semver_key(v)?), 1))
+                        } else if let Some(v) = ev.get("last_affected").and_then(Value::as_str) {
+                            Some((Some(parse_semver_key(v)?), 2))
+                        } else {
+                            None
+                        }
+                    };
+                    if ordered_events.len() > 1
+                        && ordered_events.iter().all(|e| event_ver_key(e).is_some())
+                    {
+                        ordered_events.sort_by(|a, b| {
+                            let (ka, ra) = event_ver_key(a).unwrap();
+                            let (kb, rb) = event_ver_key(b).unwrap();
+                            match (ka, kb) {
+                                (None, None) => ra.cmp(&rb),
+                                (None, Some(_)) => std::cmp::Ordering::Less,
+                                (Some(_), None) => std::cmp::Ordering::Greater,
+                                (Some(sa), Some(sb)) => {
+                                    cmp_semver_keys(&sa, &sb).then_with(|| ra.cmp(&rb))
+                                }
+                            }
+                        });
+                    }
                     let mut pending_intro: Option<String> = None;
-                    for ev in events {
+                    for ev in ordered_events {
                         if let Some(intro) = ev.get("introduced").and_then(Value::as_str) {
                             if let Some(prev) = pending_intro.take() {
                                 push_unique(AdvisoryRecord {
@@ -1499,5 +1570,62 @@ mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("db-wal"));
         let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn batch_x1_prerelease_total_order_and_osv_withdrawn_unsorted() {
+        // Strict weak ordering (no cycle between foo10, foo2, foo1a) and > u64::MAX
+        let items = [
+            "1",
+            "2",
+            "18446744073709551616",
+            "18446744073709551617",
+            "alpha1",
+            "beta2",
+            "foo2",
+            "foo10",
+            "foo1a",
+        ];
+        for a in items {
+            for b in items {
+                for c in items {
+                    if cmp_prerelease_ident(a, b).is_lt() && cmp_prerelease_ident(b, c).is_lt() {
+                        assert!(
+                            cmp_prerelease_ident(a, c).is_lt(),
+                            "transitivity failed: {a} < {b} < {c}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(cmp_prerelease_ident("18446744073709551616", "18446744073709551617").is_lt());
+        assert!(cmp_prerelease_ident("18446744073709551616", "alpha1").is_lt());
+
+        // Withdrawn OSV advisory must be skipped; unsorted events must pair cleanly
+        let osv_json = serde_json::json!([
+            {
+                "id": "GHSA-withdrawn-1",
+                "withdrawn": "2025-01-01T00:00:00Z",
+                "affected": [{ "package": { "ecosystem": "npm", "name": "foo" }, "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0" }] }] }]
+            },
+            {
+                "id": "GHSA-unsorted-1",
+                "affected": [{
+                    "package": { "ecosystem": "npm", "name": "bar" },
+                    "ranges": [{
+                        "type": "SEMVER",
+                        "events": [
+                            { "fixed": "2.0.0" },
+                            { "introduced": "1.0.0" }
+                        ]
+                    }]
+                }]
+            }
+        ]);
+        let recs = parse_osv_value_into_records(&osv_json, 1).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].id, "GHSA-unsorted-1");
+        assert_eq!(recs[0].introduced, "1.0.0");
+        assert_eq!(recs[0].fixed, "2.0.0");
     }
 }

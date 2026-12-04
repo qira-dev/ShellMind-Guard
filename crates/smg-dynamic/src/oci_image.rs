@@ -470,6 +470,16 @@ fn format_distro_eco_with_ver(base: &str, os_version: &str) -> String {
             return format!("Debian:{major}");
         }
     } else if base == "Ubuntu" {
+        if v.contains(':') {
+            return format!("Ubuntu:{v}");
+        }
+        let is_lts = v
+            .split_once('.')
+            .and_then(|(yy, mm)| Some((yy.parse::<u32>().ok()?, mm)))
+            .is_some_and(|(yy, mm)| yy >= 14 && yy % 2 == 0 && mm == "04");
+        if is_lts {
+            return format!("Ubuntu:{v}:LTS");
+        }
         return format!("Ubuntu:{v}");
     }
     base.to_string()
@@ -870,5 +880,25 @@ mod tests {
         assert!(ti.is_ignored("CVE-2024-99999"));
         assert!(ti.is_ignored("GHSA-abcd-1234-efgh"));
         assert!(!ti.is_ignored("CVE-2020-00001"));
+    }
+
+    #[test]
+    fn batch_x1_ubuntu_lts_osv_ecosystem_key() {
+        assert_eq!(
+            format_distro_eco_with_ver("Ubuntu", "22.04"),
+            "Ubuntu:22.04:LTS"
+        );
+        assert_eq!(
+            format_distro_eco_with_ver("Ubuntu", "24.04"),
+            "Ubuntu:24.04:LTS"
+        );
+        assert_eq!(
+            format_distro_eco_with_ver("Ubuntu", "23.10"),
+            "Ubuntu:23.10"
+        );
+        assert_eq!(
+            format_distro_eco_with_ver("Ubuntu", "22.04:LTS"),
+            "Ubuntu:22.04:LTS"
+        );
     }
 }

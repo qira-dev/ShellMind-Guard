@@ -515,7 +515,9 @@ fn docker_user_re() -> &'static Regex {
 
 fn docker_from_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^\s*FROM\s+(\S+)").expect("valid docker from re"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*FROM\s+(?:--\S+\s+)*(\S+)").expect("valid docker from re")
+    })
 }
 
 pub fn shannon_entropy(s: &str) -> f64 {
@@ -924,17 +926,29 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
         if is_python {
             let triple_count =
                 trimmed.matches("\"\"\"").count() + trimmed.matches("\'\'\'").count();
+            let has_pem_marker = trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY");
             if in_py_docstring {
                 if triple_count % 2 == 1 {
                     in_py_docstring = false;
                 }
-                continue;
-            }
-            if triple_count > 0 {
-                if triple_count % 2 == 1 {
-                    in_py_docstring = true;
+                if !has_pem_marker {
+                    continue;
                 }
-                continue;
+            } else if triple_count > 0 {
+                let starts_docstring = trimmed.starts_with("\"\"\"")
+                    || trimmed.starts_with("\'\'\'")
+                    || trimmed.starts_with("r\"\"\"")
+                    || trimmed.starts_with("r\'\'\'")
+                    || trimmed.starts_with("u\"\"\"")
+                    || trimmed.starts_with("u\'\'\'");
+                if starts_docstring {
+                    if triple_count % 2 == 1 {
+                        in_py_docstring = true;
+                    }
+                    if !has_pem_marker {
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1578,7 +1592,11 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             }
             if let Some(cap) = docker_user_re().captures(line) {
                 let user = cap[1].trim().to_ascii_lowercase();
-                if user == "root" || user == "0" || user.starts_with("root:") {
+                if user == "root"
+                    || user == "0"
+                    || user.starts_with("root:")
+                    || user.starts_with("0:")
+                {
                     docker_root_lines.push(ln);
                     if let Some(ref alias) = docker_current_stage {
                         docker_non_root_stages.remove(alias);

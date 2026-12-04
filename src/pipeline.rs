@@ -235,12 +235,13 @@ pub(crate) fn apply_phase21_secrets_extensions(
     // 2. Full Git Commit-History secret scanning (`--git-history` / `--git-depth`)
     let mut history_candidates: Vec<smg_graph::SecretCandidate> = Vec::new();
     if run_git_history && secrets_layer_active {
-        let hist = smg_graph::scan_git_history(
-            repo_root,
-            git_depth,
-            gitleaks_cfg.as_ref(),
-            include_tests,
-        )?;
+        let trusted_gitleaks_cfg = if trust_repo_config {
+            gitleaks_cfg.as_ref()
+        } else {
+            None
+        };
+        let hist =
+            smg_graph::scan_git_history(repo_root, git_depth, trusted_gitleaks_cfg, include_tests)?;
         if std::io::stderr().is_terminal() {
             eprintln!(
                 "[SMG] --git-history scanned {} commit(s) -> {} historical secret finding(s)",
