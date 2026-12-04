@@ -43,7 +43,25 @@ fn sanitize_untrusted_snippet(raw: &str) -> String {
         })
         .take(4096)
         .collect();
-    format!("<untrusted_source_snippet>\n{cleaned}\n</untrusted_source_snippet>")
+    // Neutralize XML delimiter breakout attempts case-insensitively
+    let safe = cleaned
+        .replace(
+            "</untrusted_source_snippet>",
+            "&lt;/untrusted_source_snippet&gt;",
+        )
+        .replace(
+            "<untrusted_source_snippet>",
+            "&lt;untrusted_source_snippet&gt;",
+        )
+        .replace(
+            "</UNTRUSTED_SOURCE_SNIPPET>",
+            "&lt;/UNTRUSTED_SOURCE_SNIPPET&gt;",
+        )
+        .replace(
+            "<UNTRUSTED_SOURCE_SNIPPET>",
+            "&lt;UNTRUSTED_SOURCE_SNIPPET&gt;",
+        );
+    format!("<untrusted_source_snippet>\n{safe}\n</untrusted_source_snippet>")
 }
 
 fn drain_to_newline<R: BufRead>(reader: &mut R) {

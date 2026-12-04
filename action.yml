@@ -106,7 +106,11 @@ runs:
 
         if [[ -n "${SMG_SARIF}" ]]; then
           args+=("--sarif" "${SMG_SARIF}")
-          echo "sarif_path=${SMG_SARIF}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "sarif_path<<EOF_SMG_SARIF_PATH"
+            printf '%s\n' "${SMG_SARIF}"
+            echo "EOF_SMG_SARIF_PATH"
+          } >> "${GITHUB_OUTPUT}"
         else
           echo "sarif_path=" >> "${GITHUB_OUTPUT}"
         fi
@@ -119,12 +123,20 @@ runs:
           args+=("--profile-phases")
         fi
 
+        SMG_SUMMARY_TMP=""
         if [[ "${SMG_PR_SUMMARY}" == "true" ]]; then
           args+=("--github-annotations")
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-            args+=("--pr-markdown" "${GITHUB_STEP_SUMMARY}")
+            SMG_SUMMARY_TMP="$(mktemp)"
+            args+=("--pr-markdown" "${SMG_SUMMARY_TMP}")
           fi
         fi
 
         smg --version
-        smg "${args[@]}"
+        smg_rc=0
+        smg "${args[@]}" || smg_rc=$?
+        if [[ -n "${SMG_SUMMARY_TMP}" && -f "${SMG_SUMMARY_TMP}" ]]; then
+          cat "${SMG_SUMMARY_TMP}" >> "${GITHUB_STEP_SUMMARY}"
+          rm -f "${SMG_SUMMARY_TMP}"
+        fi
+        exit "${smg_rc}"

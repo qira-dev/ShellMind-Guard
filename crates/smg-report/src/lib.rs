@@ -56,12 +56,25 @@ pub fn redact_secrets_in_text(input: &str) -> String {
         "whsec_",
         "ghp_",
         "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "glpat-",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
         "AKIA",
+        "ASIA",
         "AIza",
+        "sk-proj-",
+        "sk-ant-",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "SG.",
+        "EAAG",
     ];
     let mut out = input.to_string();
     for prefix in PREFIXES {
@@ -676,8 +689,8 @@ pub fn to_html_graph(
                 "badge-proven",
                 format!(
                     "<div class=\"proof\"><strong>Sandbox Proof:</strong> {}<br><code>{}</code></div>",
-                    escape_html(&v.evidence),
-                    escape_html(&v.replay_cmd)
+                    escape_html(&redact_secrets_in_text(&v.evidence)),
+                    escape_html(&redact_secrets_in_text(&v.replay_cmd))
                 ),
             ),
             Some(v) if v.status == VerificationStatus::Mitigated => (
@@ -685,7 +698,7 @@ pub fn to_html_graph(
                 "badge-mitigated",
                 format!(
                     "<div class=\"proof\"><strong>Mitigated:</strong> {}</div>",
-                    escape_html(&v.evidence)
+                    escape_html(&redact_secrets_in_text(&v.evidence))
                 ),
             ),
             Some(v) if v.status == VerificationStatus::Unbootable => (
@@ -693,7 +706,7 @@ pub fn to_html_graph(
                 "badge-suspect",
                 format!(
                     "<div class=\"proof\"><strong>Unbootable in Sandbox:</strong> {}</div>",
-                    escape_html(&v.evidence)
+                    escape_html(&redact_secrets_in_text(&v.evidence))
                 ),
             ),
             _ => ("SUSPECT", "badge-suspect", String::new()),
@@ -757,8 +770,8 @@ pub fn to_html_graph(
             },
             sev = escape_html(&f.severity),
             id = escape_html(&f.id),
-            title = escape_html(&f.title),
-            entry = escape_html(&f.entry_route),
+            title = escape_html(&redact_secrets_in_text(&f.title)),
+            entry = escape_html(&redact_secrets_in_text(&f.entry_route)),
             hops_w = hops_w,
             svg_nodes = svg_nodes,
             evidence_html = evidence_html
