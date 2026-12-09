@@ -476,6 +476,7 @@ pub fn run_cli() -> Result<ExitCode> {
                 deep,
                 deep_audit,
                 smt_z3,
+                profile,
                 profile_phases,
                 boot_cmd,
                 port,
@@ -574,6 +575,20 @@ pub fn run_cli() -> Result<ExitCode> {
                 run_pqc,
                 cbom.as_deref(),
             )?;
+            let effective_profile = profile.map(|p| p.to_scan_profile()).unwrap_or_else(|| {
+                ShellMindGuardConfig::load_trusted_from_dir(&path, trust_repo_config)
+                    .map(|c| c.scan.profile)
+                    .unwrap_or(smg_core::ScanProfile::Core)
+            });
+            if effective_profile == smg_core::ScanProfile::Core {
+                outcome.graph.findings.retain(|f| {
+                    smg_core::rule_enabled_in_profile(&f.rule_id, effective_profile)
+                        || (run_pqc
+                            && (f.rule_id.starts_with("SMG-PQC-")
+                                || f.rule_id == "SMG-TLS-PQC-READY"
+                                || f.rule_id == "SMG-ELF-QUANTUM-VULN"))
+                });
+            }
             apply_phase21_secrets_extensions(
                 &path,
                 &layers,

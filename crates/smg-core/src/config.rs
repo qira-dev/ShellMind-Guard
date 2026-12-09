@@ -86,6 +86,50 @@ pub struct GuardConfig {
     pub custom_routes: Vec<String>,
 }
 
+/// Scan profile controlling default noise vs. exhaustive hardening checks (`ENT-001` / `v4.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanProfile {
+    /// Default ultra-clean profile (548 certified core rules, zero informational noise).
+    #[default]
+    Core,
+    /// Exhaustive hardening profile (all 562 rules including 14 advisory/PQC/DAST-header rules).
+    Strict,
+}
+
+/// Rules certified for `--profile strict` only (`d1.3-ultra` Pass 6 certification).
+pub const STRICT_ONLY_RULES: &[&str] = &[
+    "SMG-GQL-NO-QUERY-ROOT",
+    "SMG-DAST-PERMS",
+    "SMG-DAST-NOSNIFF",
+    "SMG-DAST-REFERRER",
+    "SMG-BOOT-001",
+    "SMG-SANDBOX-UNBOOTABLE",
+    "SMG-FE-404",
+    "SMG-ELF-QUANTUM-VULN",
+    "SMG-PQC-GROVER",
+    "SMG-PQC-HNDL",
+    "SMG-PQC-SHOR",
+    "SMG-TLS-PQC-READY",
+    "SMG-HW-001",
+    "SMG-HW-003",
+];
+
+/// Returns `true` if `rule_id` belongs exclusively to the `Strict` profile.
+pub fn is_strict_only_rule(rule_id: &str) -> bool {
+    STRICT_ONLY_RULES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(rule_id))
+}
+
+/// Returns `true` if `rule_id` is enabled under the given [`ScanProfile`].
+pub fn rule_enabled_in_profile(rule_id: &str, profile: ScanProfile) -> bool {
+    match profile {
+        ScanProfile::Strict => true,
+        ScanProfile::Core => !is_strict_only_rule(rule_id),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanConfig {
     #[serde(default)]
@@ -96,6 +140,8 @@ pub struct ScanConfig {
     pub max_file_bytes: u64,
     #[serde(default)]
     pub deep_audit: bool,
+    #[serde(default)]
+    pub profile: ScanProfile,
 }
 
 impl ScanConfig {
@@ -328,6 +374,7 @@ impl Default for ScanConfig {
             max_threads: default_max_threads(),
             max_file_bytes: default_max_file_bytes(),
             deep_audit: false,
+            profile: ScanProfile::Core,
         }
     }
 }
@@ -509,6 +556,23 @@ mod tests {
         assert_eq!(cfg.max_ast_block_depth(), 64);
         assert_eq!(cfg.max_cha_targets(), 64);
         assert_eq!(cfg.max_witness_hops(), 256);
+    }
+
+    #[test]
+    fn test_phase0_ent001_scan_profile_and_ux011_path_normalization() {
+        assert_eq!(ScanConfig::default().profile, ScanProfile::Core);
+        assert_eq!(STRICT_ONLY_RULES.len(), 14);
+        assert!(is_strict_only_rule("SMG-PQC-HNDL"));
+        assert!(is_strict_only_rule("smg-dast-nosniff"));
+        assert!(!is_strict_only_rule("SMG-INJ-001"));
+        assert!(!rule_enabled_in_profile("SMG-PQC-HNDL", ScanProfile::Core));
+        assert!(rule_enabled_in_profile("SMG-PQC-HNDL", ScanProfile::Strict));
+        assert!(rule_enabled_in_profile("SMG-INJ-001", ScanProfile::Core));
+
+        assert_eq!(
+            crate::normalize_rel_path_posix_nfc(r"src\api\v1\users.rs"),
+            "src/api/v1/users.rs"
+        );
     }
 
     #[test]

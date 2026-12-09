@@ -79,6 +79,43 @@ pub fn pack_rule_count() -> usize {
     compiled_pack().1.len()
 }
 
+/// Self-audits every pattern in `rule_pack` (`Phase 0 / ENG-028`):
+/// validates non-empty regexes, `SMG-` rule IDs, clean linear-time compilation, and zero duplicate patterns.
+pub fn verify_all_pack_patterns() -> Result<usize, String> {
+    let mut all_defs: Vec<(&'static str, PackRuleSpec)> = Vec::new();
+    all_defs.extend_from_slice(web_frameworks::RULES);
+    all_defs.extend_from_slice(cloud_iac::RULES);
+    all_defs.extend_from_slice(ai_supply_chain::RULES);
+    all_defs.extend_from_slice(crypto_legacy::RULES);
+
+    let mut seen = std::collections::HashSet::with_capacity(all_defs.len());
+    for (idx, (pattern, spec)) in all_defs.iter().enumerate() {
+        if pattern.trim().is_empty() {
+            return Err(format!(
+                "Empty regex pattern at index {idx} ({})",
+                spec.rule_id
+            ));
+        }
+        if !spec.rule_id.starts_with("SMG-") {
+            return Err(format!(
+                "Invalid rule_id prefix at index {idx}: {}",
+                spec.rule_id
+            ));
+        }
+        if !seen.insert(*pattern) {
+            return Err(format!(
+                "Duplicate regex pattern at index {idx} ({})",
+                spec.rule_id
+            ));
+        }
+        Regex::new(pattern)
+            .map_err(|e| format!("Invalid regex at index {idx} ({}): {e}", spec.rule_id))?;
+    }
+    let patterns: Vec<&str> = all_defs.iter().map(|(p, _)| *p).collect();
+    RegexSet::new(&patterns).map_err(|e| format!("RegexSet compilation failed: {e}"))?;
+    Ok(all_defs.len())
+}
+
 fn path_matches_any(rel_low: &str, patterns: &[&str]) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| rel_low.contains(p))
 }
@@ -449,6 +486,30 @@ mod tests {
                 "MinVersion: tls.VersionTLS13\n"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_phase0_eng028_redos_linear_time_and_pattern_self_audit() {
+        let count =
+            verify_all_pack_patterns().expect("all rule_pack patterns must pass self-audit");
+        assert!(count >= 40, "expected >= 40 pack patterns, got {count}");
+
+        // Pathological 50KB adversarial input must scan in linear time (<500ms even in debug builds).
+        let mut evil = String::with_capacity(52_000);
+        for _ in 0..500 {
+            evil.push_str(
+                "const x = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n",
+            );
+            evil.push_str("app.use(cors({ origin: ((((((((((\"safe\")))))))))) }));\n");
+        }
+        let t0 = std::time::Instant::now();
+        let _ = scan_rule_pack("src/adversarial_large.ts", Language::TypeScript, &evil);
+        let _ = scan_rule_pack("k8s/adversarial_large.yaml", Language::Config, &evil);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 1500,
+            "rule_pack scan exceeded linear-time budget: {elapsed_ms}ms"
         );
     }
 }

@@ -9,7 +9,10 @@ pub use advisories::{
     default_advisories_db_path, is_advisory_db_stale, parse_osv_value_into_records,
     parse_semver_with_prerelease, version_matches_range,
 };
-pub use config::{AiConfig, SandboxConfig, ShellMindGuardConfig};
+pub use config::{
+    AiConfig, STRICT_ONLY_RULES, SandboxConfig, ScanProfile, ShellMindGuardConfig,
+    is_strict_only_rule, rule_enabled_in_profile,
+};
 pub use scanner::{
     IndexedFile, Language, ScanOptions, ScanSummary, has_generated_header, is_generated_file_path,
     is_test_source_path, normalize_rel_path_posix_nfc, scan_repository,

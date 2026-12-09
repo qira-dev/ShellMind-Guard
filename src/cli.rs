@@ -165,6 +165,24 @@ impl MinConfidenceArg {
     }
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ScanProfileArg {
+    /// Default ultra-clean profile (core certified rules, zero informational noise)
+    #[default]
+    Core,
+    /// Exhaustive hardening profile (includes all 14 strict advisory/PQC/DAST-header rules)
+    Strict,
+}
+
+impl ScanProfileArg {
+    pub(crate) fn to_scan_profile(self) -> smg_core::ScanProfile {
+        match self {
+            ScanProfileArg::Core => smg_core::ScanProfile::Core,
+            ScanProfileArg::Strict => smg_core::ScanProfile::Strict,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProxyAction {
     /// Print (or copy) the local MITM CA certificate for browser/system trust import
@@ -392,6 +410,12 @@ pub(crate) struct ScanCmdArgs {
         help = "Opt in to external z3 SMT-LIB2 solver subprocess under --deep-audit (default: 100% pure-Rust QF_IDL + CDCL)"
     )]
     pub(crate) smt_z3: bool,
+    #[arg(
+        long,
+        value_enum,
+        help = "Rule profile: `core` (default, zero-noise certified rules) or `strict` (includes advisory/PQC/DAST-header rules)"
+    )]
+    pub(crate) profile: Option<ScanProfileArg>,
     #[arg(
         long,
         help = "Print per-phase wall-clock timing telemetry to stderr (or set SMG_PROFILE_PHASES=1)"

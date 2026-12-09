@@ -38,7 +38,8 @@ pub use ai_mcp_model::{
 };
 pub use ast::{
     CallSite, Confidence, FileAstSummary, FrontendApiCall, GuardKind, LocalStaticFinding, SinkKind,
-    TypeImplSummary, check_source_syntax, parse_file_ast, parse_file_ast_with_hash,
+    TypeImplSummary, check_source_syntax, is_compile_time_constant_node, parse_file_ast,
+    parse_file_ast_with_hash,
 };
 pub use cfa_ssa::{
     AllocSite, CallString2, ContextKey, FieldSensitivePointsTo, KCfaContextTable, PointsToStmt,

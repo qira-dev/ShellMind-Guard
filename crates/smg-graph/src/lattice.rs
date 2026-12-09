@@ -4516,4 +4516,49 @@ func handleCharge(w http.ResponseWriter, r *http.Request) {
             res.findings
         );
     }
+
+    #[test]
+    fn test_phase0_rpt017_ux011_deterministic_sort_and_path_normalization() {
+        let mk_f = |id: &str, rule: &str, sev: &str, file: &str, line: usize| LatticeFinding {
+            id: id.into(),
+            rule_id: rule.into(),
+            severity: sev.into(),
+            title: format!("Title {id}"),
+            file: file.into(),
+            line,
+            status: "SUSPECT_UNGUARDED".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: format!("{file}:{line}"),
+            sink_kind: SinkKind::Misconfiguration,
+            missing_guard: GuardKind::ConfigPolicy,
+            witness_path: vec![TraceHop {
+                file: file.into(),
+                symbol: "fn".into(),
+                line,
+            }],
+            remediation: "Fix".into(),
+            proof_reasons: vec!["Test".into()],
+        };
+
+        let mut a = vec![
+            mk_f("1", "SMG-CFG-002", "LOW", ".\\src\\b.rs", 20),
+            mk_f("2", "SMG-AUTH-002", "CRITICAL", "src\\a.rs", 5),
+            mk_f("3", "SMG-K8S-001", "HIGH", "./k8s//pod.yaml", 10),
+        ];
+        let mut b = vec![a[2].clone(), a[0].clone(), a[1].clone()];
+
+        canonical_sort_findings(&mut a);
+        canonical_sort_findings(&mut b);
+
+        let keys = |v: &[LatticeFinding]| -> Vec<(String, String, usize)> {
+            v.iter()
+                .map(|f| (f.rule_id.clone(), f.file.clone(), f.line))
+                .collect()
+        };
+        assert_eq!(keys(&a), keys(&b), "sort must be permutation-invariant");
+        assert_eq!(a[0].severity, "CRITICAL");
+        assert_eq!(a[0].file, "src/a.rs");
+        assert_eq!(a[1].file, "k8s/pod.yaml");
+        assert_eq!(a[2].file, "src/b.rs");
+    }
 }

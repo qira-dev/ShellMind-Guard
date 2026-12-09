@@ -4029,6 +4029,93 @@ fn find_known_suffix(rel: &str, exts: &[&str], known_files: &HashSet<String>) ->
     None
 }
 
+/// Shared `AST_LITERAL_CHECK` primitive (`Phase 0 / ENG-008`):
+/// Returns `true` if a Tree-sitter expression node resolves purely to compile-time constants
+/// (string/number/boolean/null literals, parenthesized constants, unary ops, or `+` concatenation
+/// of constants) with bounded recursion depth (`<= 16`) across all Tree-sitter grammars.
+pub fn is_compile_time_constant_node(node: tree_sitter::Node<'_>, src: &[u8]) -> bool {
+    is_compile_time_constant_node_inner(node, src, 0)
+}
+
+fn is_compile_time_constant_node_inner(node: tree_sitter::Node<'_>, src: &[u8], depth: u8) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    match node.kind() {
+        "string"
+        | "string_literal"
+        | "raw_string_literal"
+        | "interpreted_string_literal"
+        | "char_literal"
+        | "character_literal"
+        | "number"
+        | "number_literal"
+        | "integer"
+        | "integer_literal"
+        | "int_literal"
+        | "float"
+        | "float_literal"
+        | "decimal_integer_literal"
+        | "hex_integer_literal"
+        | "true"
+        | "false"
+        | "boolean_literal"
+        | "null"
+        | "nil"
+        | "none"
+        | "null_literal"
+        | "undefined" => {
+            // Template/interpolated strings with `${...}` or `{...}` expressions are NOT constant.
+            let mut cursor = node.walk();
+            for ch in node.children(&mut cursor) {
+                if matches!(
+                    ch.kind(),
+                    "template_substitution" | "interpolation" | "embedded_expression"
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        "template_string" => {
+            let mut cursor = node.walk();
+            !node
+                .children(&mut cursor)
+                .any(|ch| ch.kind() == "template_substitution")
+        }
+        "parenthesized_expression" | "unary_expression" | "not_operator" => {
+            let mut cursor = node.walk();
+            let mut saw_named = false;
+            for ch in node.named_children(&mut cursor) {
+                saw_named = true;
+                if !is_compile_time_constant_node_inner(ch, src, depth + 1) {
+                    return false;
+                }
+            }
+            saw_named
+        }
+        "binary_expression" | "binary_operator" | "concatenated_string" => {
+            let text_ok = node
+                .child_by_field_name("operator")
+                .and_then(|op| op.utf8_text(src).ok())
+                .is_none_or(|op| matches!(op, "+" | "." | "-" | "*" | "/"));
+            if !text_ok {
+                return false;
+            }
+            let mut cursor = node.walk();
+            let mut count = 0usize;
+            for ch in node.named_children(&mut cursor) {
+                count += 1;
+                if !is_compile_time_constant_node_inner(ch, src, depth + 1) {
+                    return false;
+                }
+            }
+            count >= 2
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4583,5 +4670,87 @@ mod tests {
             resolve_import_target_indexed("infra/main.tf", "hcl::./modules/vpc/network", &idx),
             Some("infra/modules/vpc/network.hcl".to_string())
         );
+    }
+
+    #[test]
+    fn test_phase0_eng026_zero_panic_malformed_and_binary_inputs() {
+        let cfg = ShellMindGuardConfig::default();
+        let deeply_nested = format!("{}{}", "(".repeat(1500), ")".repeat(1500));
+        let long_minified = format!("const a = \"{}\";", "x".repeat(60_000));
+        let payloads: &[&str] = &[
+            "",
+            "\0\0\0\u{FFFD}\u{FFFD}ELF\x01\x02\x03",
+            &deeply_nested,
+            "def broken(x:\n  if True:\n    \"unterminated",
+            "function f(a, b { return `unclosed ${x",
+            "package main\nfunc main( { /* unclosed comment",
+            "fn main() { let x = r###\"unclosed",
+            &long_minified,
+        ];
+        let cases: &[(&str, Language)] = &[
+            ("a.py", Language::Python),
+            ("a.ts", Language::TypeScript),
+            ("a.js", Language::JavaScript),
+            ("a.go", Language::Go),
+            ("a.rs", Language::Rust),
+            ("a.java", Language::Java),
+            ("a.kt", Language::Kotlin),
+            ("a.cs", Language::CSharp),
+            ("a.php", Language::Php),
+            ("a.rb", Language::Ruby),
+            ("a.c", Language::C),
+            ("a.cpp", Language::Cpp),
+            ("a.swift", Language::Swift),
+            ("a.dart", Language::Dart),
+            ("a.sh", Language::Bash),
+            ("a.tf", Language::Hcl),
+            ("a.yaml", Language::Config),
+        ];
+        for (path, lang) in cases {
+            for payload in payloads {
+                let idx = IndexedFile {
+                    rel_path: (*path).to_string(),
+                    abs_path: std::path::PathBuf::from(path),
+                    language: *lang,
+                    size_bytes: payload.len() as u64,
+                    blake3_hash: blake3::hash(payload.as_bytes()).to_hex().to_string(),
+                    mtime_ns: 0,
+                    cached_bytes: Some(payload.as_bytes().to_vec()),
+                };
+                // Must NEVER panic on malformed, binary, or deeply nested inputs.
+                let _ = parse_file_ast(&idx, &cfg);
+            }
+        }
+    }
+
+    #[test]
+    fn test_phase0_eng008_compile_time_constant_node_helper() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let src = r#"
+const a = "hello" + " world";
+const b = 42;
+const c = true;
+const d = userInput + " suffix";
+"#;
+        let tree = parser.parse(src, None).unwrap();
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let mut results = Vec::new();
+        for child in root.children(&mut cursor) {
+            if child.kind() == "lexical_declaration" {
+                let mut c2 = child.walk();
+                for decl in child.children(&mut c2) {
+                    if decl.kind() == "variable_declarator"
+                        && let Some(val) = decl.child_by_field_name("value")
+                    {
+                        results.push(is_compile_time_constant_node(val, src.as_bytes()));
+                    }
+                }
+            }
+        }
+        assert_eq!(results, vec![true, true, true, false]);
     }
 }

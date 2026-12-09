@@ -47,11 +47,13 @@ fn security_severity_score(sev: &str) -> &'static str {
     }
 }
 
-/// Redacts live credential/secret tokens (`sk_live_...` -> `sk_live_****abcd`) across all
-/// report & terminal outputs (`Phase 4 / Q148`).
+/// Redacts live credential/secret tokens (`sk_live_...` -> `sk_live_****abcd`),
+/// PEM private key blocks, URI embedded passwords (`postgres://u:PASS@h`), and 3-segment JWTs
+/// across all report & terminal outputs (`Phase 0 / RPT-009`).
 pub fn redact_secrets_in_text(input: &str) -> String {
     const PREFIXES: &[&str] = &[
         "sk_live_",
+        "sk_test_",
         "rk_live_",
         "whsec_",
         "ghp_",
@@ -65,6 +67,7 @@ pub fn redact_secrets_in_text(input: &str) -> String {
         "xoxp-",
         "xoxa-",
         "xoxr-",
+        "xoxe-",
         "AKIA",
         "ASIA",
         "AIza",
@@ -73,10 +76,110 @@ pub fn redact_secrets_in_text(input: &str) -> String {
         "hf_",
         "npm_",
         "pypi-",
+        "dop_v1_",
+        "sbp_",
+        "gsk_",
+        "r8_",
+        "pcsk_",
+        "sq0atp-",
+        "sq0csp-",
+        "ya29.",
         "SG.",
         "EAAG",
     ];
     let mut out = input.to_string();
+
+    // 1. Redact PEM private key blocks linearly (zero regex backtracking).
+    let mut pem_from = 0usize;
+    while let Some(rel_begin) = out[pem_from..].find("-----BEGIN ") {
+        let begin = pem_from + rel_begin;
+        let Some(rel_hdr_end) = out[begin..].find("PRIVATE KEY-----") else {
+            pem_from = begin + 11;
+            continue;
+        };
+        let hdr_end = begin + rel_hdr_end + "PRIVATE KEY-----".len();
+        if let Some(rel_end) = out[hdr_end..].find("-----END ") {
+            let end_start = hdr_end + rel_end;
+            if let Some(rel_end_tail) = out[end_start..].find("PRIVATE KEY-----") {
+                let end_full = end_start + rel_end_tail + "PRIVATE KEY-----".len();
+                let replacement = "-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----";
+                out.replace_range(begin..end_full, replacement);
+                pem_from = begin + replacement.len();
+                continue;
+            }
+        }
+        pem_from = hdr_end;
+    }
+
+    // 2. Redact embedded credentials in DB / broker URIs (`scheme://user:PASS@host`).
+    const URI_SCHEMES: &[&str] = &[
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "amqp://",
+        "amqps://",
+    ];
+    for scheme in URI_SCHEMES {
+        let mut from = 0usize;
+        while let Some(rel) = out[from..].find(scheme) {
+            let auth_start = from + rel + scheme.len();
+            let rest = &out[auth_start..];
+            let end_rel = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+                .unwrap_or(rest.len());
+            let authority_and_path = &rest[..end_rel];
+            if let Some(at_rel) = authority_and_path.find('@') {
+                let userinfo = &authority_and_path[..at_rel];
+                if let Some(colon_rel) = userinfo.find(':') {
+                    let pass_start = auth_start + colon_rel + 1;
+                    let pass_end = auth_start + at_rel;
+                    if pass_end > pass_start && &out[pass_start..pass_end] != "****" {
+                        out.replace_range(pass_start..pass_end, "****");
+                        from = pass_start + 4;
+                        continue;
+                    }
+                }
+            }
+            from = auth_start + end_rel.max(1).min(rest.len());
+        }
+    }
+
+    // 3. Redact 3-segment JWT tokens (`eyJ...eyJ...sig`).
+    let mut jwt_from = 0usize;
+    while let Some(rel) = out[jwt_from..].find("eyJ") {
+        let start = jwt_from + rel;
+        let rest = &out[start..];
+        let mut end = start;
+        for (off, ch) in rest.char_indices() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                end = start + off + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let candidate = &out[start..end];
+        let parts: Vec<&str> = candidate.split('.').collect();
+        if parts.len() == 3
+            && parts[0].len() >= 10
+            && parts[1].starts_with("eyJ")
+            && parts[1].len() >= 10
+            && parts[2].len() >= 8
+            && !candidate.contains("****")
+        {
+            let tail = &candidate[candidate.len().saturating_sub(4)..];
+            let masked = format!("eyJ****{tail}");
+            out.replace_range(start..end, &masked);
+            jwt_from = start + masked.len();
+        } else {
+            jwt_from = end.max(start + 3);
+        }
+    }
+
+    // 4. Redact known provider token prefixes.
     for prefix in PREFIXES {
         let mut search_from = 0usize;
         while let Some(rel_idx) = out[search_from..].find(prefix) {
@@ -1107,5 +1210,47 @@ mod tests {
         assert!(pr_md.contains("sk_live_****Yz78"));
         assert!(!pr_md.contains("SMG-CFG-001"));
         assert!(pr_md.contains("1 heuristic finding(s) collapsed"));
+    }
+
+    #[test]
+    fn test_phase0_rpt009_hardened_secret_redaction() {
+        // 1. PEM private key block
+        let pem = concat!(
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsupersecretkeybytes\n-----END RSA ",
+            "PRIVATE KEY-----"
+        );
+        let red_pem = redact_secrets_in_text(pem);
+        assert!(!red_pem.contains("supersecretkeybytes"), "got: {red_pem}");
+        assert!(red_pem.contains("[REDACTED]"));
+
+        // 2. DB URI password
+        let uri = "DATABASE_URL=postgres://admin:S3cr3tP4ss!@db.internal:5432/prod";
+        let red_uri = redact_secrets_in_text(uri);
+        assert!(!red_uri.contains("S3cr3tP4ss!"), "got: {red_uri}");
+        assert!(red_uri.contains("postgres://admin:****@db.internal:5432/prod"));
+
+        // 3. Safe URI without password stays intact
+        let safe_uri = "postgres://db.internal:5432/prod";
+        assert_eq!(redact_secrets_in_text(safe_uri), safe_uri);
+
+        // 4. 3-segment JWT
+        let jwt = concat!(
+            "Bearer ",
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiJ1c2VyMTIzIn0.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        let red_jwt = redact_secrets_in_text(jwt);
+        assert!(
+            !red_jwt.contains("eyJzdWIiOiJ1c2VyMTIzIn0"),
+            "got: {red_jwt}"
+        );
+        assert!(red_jwt.contains("eyJ****sw5c"), "got: {red_jwt}");
+
+        // 5. Modern provider prefix
+        let gsk = concat!("gsk_", "aBcDeFgHiJkLmNoPqRsTuVwXyZ1234");
+        let red_gsk = redact_secrets_in_text(gsk);
+        assert_eq!(red_gsk, "gsk_****1234");
     }
 }

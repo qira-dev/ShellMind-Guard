@@ -307,7 +307,7 @@ fn upsert_type_impl(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_types_and_di(
-    node: Node,
+    root: Node,
     src: &[u8],
     lang: Language,
     type_impls: &mut Vec<TypeImplSummary>,
@@ -315,229 +315,156 @@ fn collect_types_and_di(
     di_bindings: &mut Vec<(String, String)>,
     inst_set: &mut HashSet<String>,
     type_scopes: &mut Vec<TypeScope>,
-    depth: usize,
+    initial_depth: usize,
 ) {
-    if depth >= MAX_WALK_DEPTH {
-        return;
-    }
-    let kind = node.kind();
-    let line = node.start_position().row + 1;
-    let end_line = node.end_position().row + 1;
+    // Iterative heap worklist (`Phase 0 / ENG-026`): prevents thread stack overflow on deeply
+    // nested or adversarially crafted ASTs regardless of stack frame size.
+    let mut worklist: Vec<(Node<'_>, usize)> = vec![(root, initial_depth)];
+    while let Some((node, depth)) = worklist.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+        let kind = node.kind();
+        let line = node.start_position().row + 1;
+        let end_line = node.end_position().row + 1;
 
-    // 1. RTA Instantiation sites across languages
-    match kind {
-        "new_expression" | "object_creation_expression" => {
-            if let Some(ctor) = node
-                .child_by_field_name("constructor")
-                .or_else(|| node.child_by_field_name("type"))
-                && let Some(ty) = clean_nominal_type(ntxt(ctor, src))
-            {
-                inst_set.insert(ty);
-            }
-        }
-        "struct_expression" | "composite_literal" => {
-            if let Some(ty_node) = node
-                .child_by_field_name("name")
-                .or_else(|| node.child_by_field_name("type"))
-                && let Some(ty) = clean_nominal_type(ntxt(ty_node, src))
-            {
-                inst_set.insert(ty);
-            }
-        }
-        "call_expression" | "call" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                let ftxt = ntxt(func, src).trim();
-                // Rust `JwtGuard::new(...)` or `JwtGuard::default()`
-                if let Some((ty_part, meth)) = ftxt.rsplit_once("::")
-                    && matches!(meth, "new" | "default" | "from" | "build")
-                    && let Some(ty) = clean_nominal_type(ty_part)
+        // 1. RTA Instantiation sites across languages
+        match kind {
+            "new_expression" | "object_creation_expression" => {
+                if let Some(ctor) = node
+                    .child_by_field_name("constructor")
+                    .or_else(|| node.child_by_field_name("type"))
+                    && let Some(ty) = clean_nominal_type(ntxt(ctor, src))
                 {
                     inst_set.insert(ty);
-                } else if lang == Language::Go
-                    && let Some(rest) = ftxt.rsplit('.').next()
-                    && let Some(ty_rest) = rest.strip_prefix("New")
-                    && ty_rest
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_uppercase())
-                {
-                    inst_set.insert(ty_rest.to_string());
-                } else if matches!(
-                    lang,
-                    Language::Python | Language::Kotlin | Language::Dart | Language::Swift
-                ) && let Some(leaf) = ftxt.rsplit('.').next()
-                    && leaf.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-                    && is_valid_ident(leaf)
-                {
-                    inst_set.insert(leaf.to_string());
                 }
             }
-        }
-        _ => {}
-    }
-
-    // 2. NestJS / TS DI object literal `{ provide: Token, useClass: ConcreteImpl }`
-    if matches!(lang, Language::TypeScript | Language::JavaScript) && kind == "object" {
-        let txt = ntxt(node, src);
-        if txt.contains("provide") && txt.contains("useClass") {
-            let mut provide_tok: Option<String> = None;
-            let mut use_class: Option<String> = None;
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                if ch.kind() == "pair"
-                    && let (Some(k), Some(v)) = (
-                        ch.child_by_field_name("key"),
-                        ch.child_by_field_name("value"),
-                    )
+            "struct_expression" | "composite_literal" => {
+                if let Some(ty_node) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("type"))
+                    && let Some(ty) = clean_nominal_type(ntxt(ty_node, src))
                 {
-                    let ktxt = ntxt(k, src).trim().trim_matches(['\'', '"']);
-                    let vtxt = ntxt(v, src).trim().trim_matches(['\'', '"']);
-                    if ktxt == "provide" && !vtxt.is_empty() {
-                        provide_tok = Some(vtxt.to_string());
-                    } else if ktxt == "useClass"
-                        && let Some(ty) = clean_nominal_type(vtxt)
+                    inst_set.insert(ty);
+                }
+            }
+            "call_expression" | "call" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let ftxt = ntxt(func, src).trim();
+                    // Rust `JwtGuard::new(...)` or `JwtGuard::default()`
+                    if let Some((ty_part, meth)) = ftxt.rsplit_once("::")
+                        && matches!(meth, "new" | "default" | "from" | "build")
+                        && let Some(ty) = clean_nominal_type(ty_part)
                     {
-                        use_class = Some(ty);
+                        inst_set.insert(ty);
+                    } else if lang == Language::Go
+                        && let Some(rest) = ftxt.rsplit('.').next()
+                        && let Some(ty_rest) = rest.strip_prefix("New")
+                        && ty_rest
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_uppercase())
+                    {
+                        inst_set.insert(ty_rest.to_string());
+                    } else if matches!(
+                        lang,
+                        Language::Python | Language::Kotlin | Language::Dart | Language::Swift
+                    ) && let Some(leaf) = ftxt.rsplit('.').next()
+                        && leaf.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                        && is_valid_ident(leaf)
+                    {
+                        inst_set.insert(leaf.to_string());
                     }
                 }
             }
-            if let (Some(tok), Some(cls)) = (provide_tok, use_class) {
-                inst_set.insert(cls.clone());
-                di_bindings.push((tok, cls));
-            }
+            _ => {}
         }
-    }
 
-    // 3. FastAPI DI overrides `app.dependency_overrides[orig] = override_fn`
-    if lang == Language::Python && kind == "assignment" {
-        let txt = ntxt(node, src);
-        if txt.contains("dependency_overrides[")
-            && let Some((lhs, rhs)) = txt.split_once('=')
-            && let Some(inner) = lhs
-                .split_once("dependency_overrides[")
-                .and_then(|(_, r)| r.split_once(']'))
-                .map(|(k, _)| k.trim())
-        {
-            let target = rhs.trim();
-            if is_valid_ident(inner) && is_valid_ident(target) {
-                di_bindings.push((inner.to_string(), target.to_string()));
-            }
-        }
-    }
-
-    // 4. Language-specific Type / Class / Interface / Trait / Struct / Method Receiver extraction
-    match lang {
-        Language::TypeScript | Language::JavaScript => {
-            if matches!(
-                kind,
-                "class_declaration" | "abstract_class_declaration" | "interface_declaration"
-            ) && let Some(name_n) = node.child_by_field_name("name")
-            {
-                let tname = ntxt(name_n, src).trim().to_string();
-                let is_iface = kind == "interface_declaration";
-                if is_valid_ident(&tname) {
-                    let idx =
-                        upsert_type_impl(type_impls, type_impl_map, tname.clone(), is_iface, line);
-                    let mut c = node.walk();
-                    for ch in node.children(&mut c) {
-                        if matches!(
-                            ch.kind(),
-                            "class_heritage"
-                                | "extends_clause"
-                                | "extends_type_clause"
-                                | "implements_clause"
-                        ) {
-                            extract_heritage_types(ch, src, &mut type_impls[idx].implements);
+        // 2. NestJS / TS DI object literal `{ provide: Token, useClass: ConcreteImpl }`
+        if matches!(lang, Language::TypeScript | Language::JavaScript) && kind == "object" {
+            let txt = ntxt(node, src);
+            if txt.contains("provide") && txt.contains("useClass") {
+                let mut provide_tok: Option<String> = None;
+                let mut use_class: Option<String> = None;
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "pair"
+                        && let (Some(k), Some(v)) = (
+                            ch.child_by_field_name("key"),
+                            ch.child_by_field_name("value"),
+                        )
+                    {
+                        let ktxt = ntxt(k, src).trim().trim_matches(['\'', '"']);
+                        let vtxt = ntxt(v, src).trim().trim_matches(['\'', '"']);
+                        if ktxt == "provide" && !vtxt.is_empty() {
+                            provide_tok = Some(vtxt.to_string());
+                        } else if ktxt == "useClass"
+                            && let Some(ty) = clean_nominal_type(vtxt)
+                        {
+                            use_class = Some(ty);
                         }
                     }
-                    let mut field_types = HashMap::new();
-                    extract_ts_class_fields_and_methods(
-                        node,
-                        src,
-                        &mut field_types,
-                        &mut type_impls[idx].methods,
-                    );
-                    type_scopes.push(TypeScope {
-                        type_name: tname,
-                        start_line: line,
-                        end_line,
-                        field_types,
-                    });
+                }
+                if let (Some(tok), Some(cls)) = (provide_tok, use_class) {
+                    inst_set.insert(cls.clone());
+                    di_bindings.push((tok, cls));
                 }
             }
         }
-        Language::Rust => {
-            if kind == "trait_item"
-                && let Some(name_n) = node.child_by_field_name("name")
+
+        // 3. FastAPI DI overrides `app.dependency_overrides[orig] = override_fn`
+        if lang == Language::Python && kind == "assignment" {
+            let txt = ntxt(node, src);
+            if txt.contains("dependency_overrides[")
+                && let Some((lhs, rhs)) = txt.split_once('=')
+                && let Some(inner) = lhs
+                    .split_once("dependency_overrides[")
+                    .and_then(|(_, r)| r.split_once(']'))
+                    .map(|(k, _)| k.trim())
             {
-                let tname = ntxt(name_n, src).trim().to_string();
-                if is_valid_ident(&tname) {
-                    let idx = upsert_type_impl(type_impls, type_impl_map, tname, true, line);
-                    extract_body_method_names(node, src, &mut type_impls[idx].methods);
+                let target = rhs.trim();
+                if is_valid_ident(inner) && is_valid_ident(target) {
+                    di_bindings.push((inner.to_string(), target.to_string()));
                 }
-            } else if kind == "impl_item"
-                && let Some(ty_n) = node.child_by_field_name("type")
-                && let Some(tname) = clean_nominal_type(ntxt(ty_n, src))
-            {
-                let idx = upsert_type_impl(type_impls, type_impl_map, tname.clone(), false, line);
-                if let Some(tr_n) = node.child_by_field_name("trait")
-                    && let Some(tr_name) = clean_nominal_type(ntxt(tr_n, src))
+            }
+        }
+
+        // 4. Language-specific Type / Class / Interface / Trait / Struct / Method Receiver extraction
+        match lang {
+            Language::TypeScript | Language::JavaScript => {
+                if matches!(
+                    kind,
+                    "class_declaration" | "abstract_class_declaration" | "interface_declaration"
+                ) && let Some(name_n) = node.child_by_field_name("name")
                 {
-                    push_unique(&mut type_impls[idx].implements, tr_name);
-                }
-                extract_body_method_names(node, src, &mut type_impls[idx].methods);
-                type_scopes.push(TypeScope {
-                    type_name: tname,
-                    start_line: line,
-                    end_line,
-                    field_types: HashMap::new(),
-                });
-            } else if kind == "struct_item"
-                && let Some(name_n) = node.child_by_field_name("name")
-            {
-                let tname = ntxt(name_n, src).trim().to_string();
-                if is_valid_ident(&tname) {
-                    upsert_type_impl(type_impls, type_impl_map, tname.clone(), false, line);
-                    let mut field_types = HashMap::new();
-                    extract_rust_struct_fields(node, src, &mut field_types);
-                    if !field_types.is_empty() {
-                        // Attach field types onto any matching impl scopes later via a synthetic scope or update
-                        for sc in type_scopes.iter_mut() {
-                            if sc.type_name == tname {
-                                sc.field_types.extend(field_types.clone());
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    let is_iface = kind == "interface_declaration";
+                    if is_valid_ident(&tname) {
+                        let idx = upsert_type_impl(
+                            type_impls,
+                            type_impl_map,
+                            tname.clone(),
+                            is_iface,
+                            line,
+                        );
+                        let mut c = node.walk();
+                        for ch in node.children(&mut c) {
+                            if matches!(
+                                ch.kind(),
+                                "class_heritage"
+                                    | "extends_clause"
+                                    | "extends_type_clause"
+                                    | "implements_clause"
+                            ) {
+                                extract_heritage_types(ch, src, &mut type_impls[idx].implements);
                             }
                         }
-                        type_scopes.push(TypeScope {
-                            type_name: tname,
-                            start_line: line,
-                            end_line,
-                            field_types,
-                        });
-                    }
-                }
-            }
-        }
-        Language::Go => {
-            if kind == "type_spec"
-                && let (Some(name_n), Some(ty_n)) = (
-                    node.child_by_field_name("name"),
-                    node.child_by_field_name("type"),
-                )
-            {
-                let tname = ntxt(name_n, src).trim().to_string();
-                if is_valid_ident(&tname) {
-                    if ty_n.kind() == "interface_type" {
-                        let idx = upsert_type_impl(type_impls, type_impl_map, tname, true, line);
-                        extract_go_interface_methods(ty_n, src, &mut type_impls[idx].methods);
-                    } else if ty_n.kind() == "struct_type" {
-                        let idx =
-                            upsert_type_impl(type_impls, type_impl_map, tname.clone(), false, line);
                         let mut field_types = HashMap::new();
-                        extract_go_struct_fields(
-                            ty_n,
+                        extract_ts_class_fields_and_methods(
+                            node,
                             src,
                             &mut field_types,
-                            &mut type_impls[idx].implements,
+                            &mut type_impls[idx].methods,
                         );
                         type_scopes.push(TypeScope {
                             type_name: tname,
@@ -547,117 +474,210 @@ fn collect_types_and_di(
                         });
                     }
                 }
-            } else if kind == "method_declaration"
-                && let Some(recv_n) = node.child_by_field_name("receiver")
-                && let Some((recv_var, recv_ty)) = extract_go_method_receiver(recv_n, src)
-            {
-                let idx = upsert_type_impl(type_impls, type_impl_map, recv_ty.clone(), false, line);
-                if let Some(mname_n) = node.child_by_field_name("name") {
-                    push_unique(
-                        &mut type_impls[idx].methods,
-                        ntxt(mname_n, src).trim().to_string(),
-                    );
-                }
-                let mut field_types = HashMap::new();
-                if !recv_var.is_empty() {
-                    field_types.insert(recv_var, recv_ty.clone());
-                }
-                // Inherit struct field types if already parsed
-                if let Some(existing) = type_scopes
-                    .iter()
-                    .find(|s| s.type_name == recv_ty && !s.field_types.is_empty())
-                {
-                    let cloned = existing.field_types.clone();
-                    for (k, v) in cloned {
-                        field_types.entry(k).or_insert(v);
-                    }
-                }
-                type_scopes.push(TypeScope {
-                    type_name: recv_ty,
-                    start_line: line,
-                    end_line,
-                    field_types,
-                });
             }
-        }
-        Language::Python => {
-            if kind == "class_definition"
-                && let Some(name_n) = node.child_by_field_name("name")
-            {
-                let tname = ntxt(name_n, src).trim().to_string();
-                if is_valid_ident(&tname) {
-                    let mut bases = Vec::new();
-                    if let Some(sup) = node.child_by_field_name("superclasses") {
-                        extract_heritage_types(sup, src, &mut bases);
+            Language::Rust => {
+                if kind == "trait_item"
+                    && let Some(name_n) = node.child_by_field_name("name")
+                {
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    if is_valid_ident(&tname) {
+                        let idx = upsert_type_impl(type_impls, type_impl_map, tname, true, line);
+                        extract_body_method_names(node, src, &mut type_impls[idx].methods);
                     }
-                    let is_iface = bases
-                        .iter()
-                        .any(|b| matches!(b.as_str(), "ABC" | "Protocol" | "Interface"));
+                } else if kind == "impl_item"
+                    && let Some(ty_n) = node.child_by_field_name("type")
+                    && let Some(tname) = clean_nominal_type(ntxt(ty_n, src))
+                {
                     let idx =
-                        upsert_type_impl(type_impls, type_impl_map, tname.clone(), is_iface, line);
-                    for b in bases {
-                        if !matches!(b.as_str(), "ABC" | "Protocol" | "object") {
-                            push_unique(&mut type_impls[idx].implements, b);
+                        upsert_type_impl(type_impls, type_impl_map, tname.clone(), false, line);
+                    if let Some(tr_n) = node.child_by_field_name("trait")
+                        && let Some(tr_name) = clean_nominal_type(ntxt(tr_n, src))
+                    {
+                        push_unique(&mut type_impls[idx].implements, tr_name);
+                    }
+                    extract_body_method_names(node, src, &mut type_impls[idx].methods);
+                    type_scopes.push(TypeScope {
+                        type_name: tname,
+                        start_line: line,
+                        end_line,
+                        field_types: HashMap::new(),
+                    });
+                } else if kind == "struct_item"
+                    && let Some(name_n) = node.child_by_field_name("name")
+                {
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    if is_valid_ident(&tname) {
+                        upsert_type_impl(type_impls, type_impl_map, tname.clone(), false, line);
+                        let mut field_types = HashMap::new();
+                        extract_rust_struct_fields(node, src, &mut field_types);
+                        if !field_types.is_empty() {
+                            // Attach field types onto any matching impl scopes later via a synthetic scope or update
+                            for sc in type_scopes.iter_mut() {
+                                if sc.type_name == tname {
+                                    sc.field_types.extend(field_types.clone());
+                                }
+                            }
+                            type_scopes.push(TypeScope {
+                                type_name: tname,
+                                start_line: line,
+                                end_line,
+                                field_types,
+                            });
                         }
                     }
-                    extract_body_method_names(node, src, &mut type_impls[idx].methods);
-                    let mut field_types = HashMap::new();
-                    extract_python_self_field_types(node, src, &mut field_types);
-                    type_scopes.push(TypeScope {
-                        type_name: tname,
-                        start_line: line,
-                        end_line,
-                        field_types,
-                    });
                 }
             }
-        }
-        _ => {
-            // Extension languages: Java, C#, Kotlin, Swift, Dart, PHP, C++, Ruby
-            if matches!(
-                kind,
-                "class_declaration"
-                    | "interface_declaration"
-                    | "struct_declaration"
-                    | "protocol_declaration"
-                    | "class_specifier"
-                    | "struct_specifier"
-                    | "class"
-            ) && let Some(name_n) = node.child_by_field_name("name")
-            {
-                let tname = ntxt(name_n, src).trim().to_string();
-                let is_iface = matches!(kind, "interface_declaration" | "protocol_declaration");
-                if is_valid_ident(&tname) {
+            Language::Go => {
+                if kind == "type_spec"
+                    && let (Some(name_n), Some(ty_n)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("type"),
+                    )
+                {
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    if is_valid_ident(&tname) {
+                        if ty_n.kind() == "interface_type" {
+                            let idx =
+                                upsert_type_impl(type_impls, type_impl_map, tname, true, line);
+                            extract_go_interface_methods(ty_n, src, &mut type_impls[idx].methods);
+                        } else if ty_n.kind() == "struct_type" {
+                            let idx = upsert_type_impl(
+                                type_impls,
+                                type_impl_map,
+                                tname.clone(),
+                                false,
+                                line,
+                            );
+                            let mut field_types = HashMap::new();
+                            extract_go_struct_fields(
+                                ty_n,
+                                src,
+                                &mut field_types,
+                                &mut type_impls[idx].implements,
+                            );
+                            type_scopes.push(TypeScope {
+                                type_name: tname,
+                                start_line: line,
+                                end_line,
+                                field_types,
+                            });
+                        }
+                    }
+                } else if kind == "method_declaration"
+                    && let Some(recv_n) = node.child_by_field_name("receiver")
+                    && let Some((recv_var, recv_ty)) = extract_go_method_receiver(recv_n, src)
+                {
                     let idx =
-                        upsert_type_impl(type_impls, type_impl_map, tname.clone(), is_iface, line);
-                    extract_generic_heritage(node, src, &mut type_impls[idx].implements);
-                    extract_body_method_names(node, src, &mut type_impls[idx].methods);
+                        upsert_type_impl(type_impls, type_impl_map, recv_ty.clone(), false, line);
+                    if let Some(mname_n) = node.child_by_field_name("name") {
+                        push_unique(
+                            &mut type_impls[idx].methods,
+                            ntxt(mname_n, src).trim().to_string(),
+                        );
+                    }
                     let mut field_types = HashMap::new();
-                    extract_generic_field_types(node, src, &mut field_types);
+                    if !recv_var.is_empty() {
+                        field_types.insert(recv_var, recv_ty.clone());
+                    }
+                    // Inherit struct field types if already parsed
+                    if let Some(existing) = type_scopes
+                        .iter()
+                        .find(|s| s.type_name == recv_ty && !s.field_types.is_empty())
+                    {
+                        let cloned = existing.field_types.clone();
+                        for (k, v) in cloned {
+                            field_types.entry(k).or_insert(v);
+                        }
+                    }
                     type_scopes.push(TypeScope {
-                        type_name: tname,
+                        type_name: recv_ty,
                         start_line: line,
                         end_line,
                         field_types,
                     });
                 }
             }
+            Language::Python => {
+                if kind == "class_definition"
+                    && let Some(name_n) = node.child_by_field_name("name")
+                {
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    if is_valid_ident(&tname) {
+                        let mut bases = Vec::new();
+                        if let Some(sup) = node.child_by_field_name("superclasses") {
+                            extract_heritage_types(sup, src, &mut bases);
+                        }
+                        let is_iface = bases
+                            .iter()
+                            .any(|b| matches!(b.as_str(), "ABC" | "Protocol" | "Interface"));
+                        let idx = upsert_type_impl(
+                            type_impls,
+                            type_impl_map,
+                            tname.clone(),
+                            is_iface,
+                            line,
+                        );
+                        for b in bases {
+                            if !matches!(b.as_str(), "ABC" | "Protocol" | "object") {
+                                push_unique(&mut type_impls[idx].implements, b);
+                            }
+                        }
+                        extract_body_method_names(node, src, &mut type_impls[idx].methods);
+                        let mut field_types = HashMap::new();
+                        extract_python_self_field_types(node, src, &mut field_types);
+                        type_scopes.push(TypeScope {
+                            type_name: tname,
+                            start_line: line,
+                            end_line,
+                            field_types,
+                        });
+                    }
+                }
+            }
+            _ => {
+                // Extension languages: Java, C#, Kotlin, Swift, Dart, PHP, C++, Ruby
+                if matches!(
+                    kind,
+                    "class_declaration"
+                        | "interface_declaration"
+                        | "struct_declaration"
+                        | "protocol_declaration"
+                        | "class_specifier"
+                        | "struct_specifier"
+                        | "class"
+                ) && let Some(name_n) = node.child_by_field_name("name")
+                {
+                    let tname = ntxt(name_n, src).trim().to_string();
+                    let is_iface = matches!(kind, "interface_declaration" | "protocol_declaration");
+                    if is_valid_ident(&tname) {
+                        let idx = upsert_type_impl(
+                            type_impls,
+                            type_impl_map,
+                            tname.clone(),
+                            is_iface,
+                            line,
+                        );
+                        extract_generic_heritage(node, src, &mut type_impls[idx].implements);
+                        extract_body_method_names(node, src, &mut type_impls[idx].methods);
+                        let mut field_types = HashMap::new();
+                        extract_generic_field_types(node, src, &mut field_types);
+                        type_scopes.push(TypeScope {
+                            type_name: tname,
+                            start_line: line,
+                            end_line,
+                            field_types,
+                        });
+                    }
+                }
+            }
         }
-    }
 
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        collect_types_and_di(
-            ch,
-            src,
-            lang,
-            type_impls,
-            type_impl_map,
-            di_bindings,
-            inst_set,
-            type_scopes,
-            depth + 1,
-        );
+        let prev_len = worklist.len();
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            worklist.push((ch, depth + 1));
+        }
+        worklist[prev_len..].reverse();
     }
 }
 
