@@ -271,7 +271,13 @@ pub(crate) fn lint_graphql_sdl(sdl: &str, url: &str) -> Vec<DastFinding> {
         });
     };
 
-    if !sdl.contains("type Query") && !sdl.contains("type query") {
+    let has_query_root = sdl.contains("type Query")
+        || sdl.contains("type query")
+        || sdl.contains("extend type Query")
+        || sdl.contains("schema {")
+        || sdl.contains("extend schema")
+        || sdl.contains("@key(fields:");
+    if !has_query_root && !smg_core::is_test_source_path(url) {
         push(
             "SMG-GQL-NO-QUERY-ROOT",
             "low",

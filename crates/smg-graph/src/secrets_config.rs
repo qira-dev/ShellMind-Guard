@@ -377,7 +377,7 @@ fn client_secret_env_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"\b((?:NEXT_PUBLIC|VITE|REACT_APP|NUXT_PUBLIC)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE(?:_KEY)?|DATABASE_URL|DB_PASSWORD|JWT_SECRET|ENCRYPTION_KEY|MASTER_KEY)[A-Z0-9_]*)\b"#,
+            r#"\b((?:NEXT_PUBLIC|VITE|REACT_APP|NUXT_PUBLIC|EXPO_PUBLIC|PUBLIC|GATSBY|ASTRO_PUBLIC|SVELTE_APP)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE(?:_KEY)?|DATABASE_URL|DB_PASSWORD|JWT_SECRET|ENCRYPTION_KEY|MASTER_KEY|SIGNING_KEY|WEBHOOK_SECRET|ADMIN_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|FIREBASE_PRIVATE)[A-Z0-9_]*)\b"#,
         )
         .expect("valid client secret env regex")
     })
@@ -1325,12 +1325,19 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             continue;
         }
 
-        // Public browser-bundle env prefixes (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `NUXT_PUBLIC_`) exposing private secrets
+        // Public browser-bundle env prefixes (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `NUXT_PUBLIC_`,
+        // `EXPO_PUBLIC_`, `PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `SVELTE_APP_`) exposing private secrets
         if !is_rust
+            && !smg_core::is_test_source_path(rel_path)
             && (line.contains("NEXT_PUBLIC_")
                 || line.contains("VITE_")
                 || line.contains("REACT_APP_")
-                || line.contains("NUXT_PUBLIC_"))
+                || line.contains("NUXT_PUBLIC_")
+                || line.contains("EXPO_PUBLIC_")
+                || line.contains("PUBLIC_")
+                || line.contains("GATSBY_")
+                || line.contains("ASTRO_PUBLIC_")
+                || line.contains("SVELTE_APP_"))
             && let Some(cap) = client_secret_env_re().captures(line)
         {
             findings.push(make_sec_finding(

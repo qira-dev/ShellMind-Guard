@@ -2069,7 +2069,19 @@ pub fn solve_guard_lattice_with_slice_mode(
         }
 
         for f in summaries {
+            if smg_core::is_test_source_path(&f.rel_path) {
+                continue;
+            }
             for call in &f.frontend_calls {
+                // Phase 1A (`SMG-FE-404` TUNE_REDUCE_FP): skip external URLs and unresolved
+                // template-interpolated paths (`${...}` / `{{...}}`) that cannot be matched statically.
+                if call.raw_path.starts_with("http://")
+                    || call.raw_path.starts_with("https://")
+                    || call.raw_path.contains("${")
+                    || call.raw_path.contains("{{")
+                {
+                    continue;
+                }
                 let csegs: Vec<&str> = call
                     .normalized_path
                     .split('/')

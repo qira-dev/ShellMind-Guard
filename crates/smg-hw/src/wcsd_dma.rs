@@ -686,6 +686,7 @@ pub fn analyze_dma_cache_coherency(rel_path: &str, source: &str) -> Vec<LocalSta
     ]
     .iter()
     .any(|mcu| rel_dma_low.contains(mcu))
+        || smg_core::is_test_source_path(rel_path)
     {
         return Vec::new();
     }

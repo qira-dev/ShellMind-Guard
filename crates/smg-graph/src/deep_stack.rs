@@ -1302,11 +1302,16 @@ fn is_ssti_sink_line(
         Language::Python => {
             (low.contains("render_template_string(")
                 || low.contains("jinja2.template(")
-                || low.contains("from_string(") && block_low.contains("jinja")
-                || low.contains("template(")
+                || (low.contains("from_string(")
+                    && (block_low.contains("jinja") || block_low.contains("environment")))
+                || low.contains("mako.template.template(")
+                || low.contains("tornado.template.template(")
+                || low.contains("django.template.template(")
+                || (low.contains("template(")
                     && (low.contains("jinja")
                         || low.contains("mako")
-                        || block_low.contains("jinja2")))
+                        || low.contains("chameleon")
+                        || block_low.contains("jinja2"))))
                 && !is_first_arg_static_string(trimmed, "(")
         }
         Language::TypeScript | Language::JavaScript => {
@@ -1314,19 +1319,44 @@ fn is_ssti_sink_line(
                 || low.contains("pug.render(")
                 || low.contains("handlebars.compile(")
                 || low.contains("nunjucks.renderstring(")
-                || low.contains("lodash.template("))
+                || low.contains("lodash.template(")
+                || low.contains("_.template(")
+                || low.contains("eta.renderstring(")
+                || low.contains("eta.render(")
+                || low.contains("dot.template(")
+                || low.contains("swig.render(")
+                || low.contains("liquid.parseandrender("))
                 && !is_first_arg_static_string(trimmed, "(")
         }
         Language::Go => {
             (low.contains(".parse(") && block_low.contains("template"))
                 && !is_first_arg_static_string(trimmed, "(")
         }
-        Language::Ruby => low.contains("erb.new(") && low.contains("params["),
-        Language::Java => {
-            low.contains("velocity.evaluate(")
-                || (low.contains("new template(") && low.contains("stringreader("))
+        Language::Ruby => {
+            (low.contains("erb.new(")
+                || low.contains("slim::template.new(")
+                || low.contains("haml::engine.new("))
+                && !is_first_arg_static_string(trimmed, "(")
         }
-        Language::CSharp => low.contains("razor.runcompile("),
+        Language::Php => {
+            (low.contains("->createtemplate(")
+                || low.contains("blade::render(")
+                || (low.contains("->display(") && low.contains("string:")))
+                && !is_first_arg_static_string(trimmed, "(")
+        }
+        Language::Java | Language::Kotlin => {
+            (low.contains("velocity.evaluate(")
+                || (low.contains("new template(") && low.contains("stringreader("))
+                || (low.contains("parseexpression(") && block_low.contains("spel"))
+                || (low.contains(".process(") && block_low.contains("templateengine")))
+                && !is_first_arg_static_string(trimmed, "(")
+        }
+        Language::CSharp => {
+            (low.contains("razor.runcompile(")
+                || low.contains("razorlight")
+                || (low.contains("template.parse(") && block_low.contains("scriban")))
+                && !is_first_arg_static_string(trimmed, "(")
+        }
         _ => false,
     }
 }

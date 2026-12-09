@@ -627,7 +627,14 @@ pub fn run_tls_audit(target: &str) -> Result<TlsAuditReport> {
             .and_then(|v| v.parse::<u64>().ok())
             .is_some_and(|secs| secs == 0),
     };
-    if hsts_disabled_or_missing && !protocols_supported.is_empty() {
+    let host_low = host.trim().to_ascii_lowercase();
+    let is_local_test_host = matches!(
+        host_low.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    ) || host_low.ends_with(".local")
+        || host_low.ends_with(".localhost")
+        || host_low.ends_with(".test");
+    if hsts_disabled_or_missing && !protocols_supported.is_empty() && !is_local_test_host {
         findings.push(TlsFinding {
             id: "SMG-TLS-HSTS".into(),
             severity: "MEDIUM".into(),

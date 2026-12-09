@@ -197,7 +197,12 @@ fn scan_graphql_ws_grpc(
         || low_full.contains("makeexecutableschema")
         || low_full.contains("graphene.schema(")
         || low_full.contains("graphqlview.as_view(")
-        || low_full.contains("strawberry.schema(");
+        || low_full.contains("strawberry.schema(")
+        || low_full.contains("mercurius")
+        || low_full.contains("async_graphql::schema")
+        || low_full.contains("ariadne")
+        || low_full.contains("gqlgen")
+        || low_full.contains("hotchocolate");
 
     if is_gql_server {
         for (idx, line) in lines.iter().enumerate() {
@@ -236,6 +241,9 @@ fn scan_graphql_ws_grpc(
                 || low.contains("graphene.schema(")
                 || low.contains("graphqlview.as_view(")
                 || low.contains("strawberry.schema(")
+                || low.contains("mercurius")
+                || low.contains("async_graphql::schema::build(")
+                || low.contains("make_executable_schema(")
             {
                 let win_low = block_window(lines, idx, 6, 12).to_ascii_lowercase();
                 let has_depth_guard = win_low.contains("depthlimit")
@@ -273,7 +281,7 @@ fn scan_graphql_ws_grpc(
         || low_full.contains("ws.use(");
     for (idx, line) in lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
-        let is_ws_handler = (low.contains("wss.on(")
+        let is_ws_handler = ((low.contains("wss.on(")
             || low.contains("ws.on(")
             || low.contains("io.on(")
             || low.contains("socket.on("))
@@ -284,7 +292,10 @@ fn scan_graphql_ws_grpc(
                 || low.contains("'exec'")
                 || low.contains("\"exec\"")
                 || low.contains("'run'")
-                || low.contains("\"run\""));
+                || low.contains("\"run\"")))
+            || low.contains("@app.websocket(")
+            || low.contains("@router.websocket(")
+            || low.contains("upgrader.upgrade(");
         if is_ws_handler {
             let win_low = block_window(lines, idx, 4, 14).to_ascii_lowercase();
             let has_sink = win_low.contains("exec(")
@@ -324,6 +335,8 @@ fn scan_graphql_ws_grpc(
     if low_full.contains("grpc.")
         || low_full.contains("grpcmethod")
         || low_full.contains("serverinterceptor")
+        || low_full.contains("tonic::transport::server")
+        || low_full.contains("grpc.newserver(")
     {
         let has_interceptor = low_full.contains("authinterceptor")
             || low_full.contains("grpcauthguard")
