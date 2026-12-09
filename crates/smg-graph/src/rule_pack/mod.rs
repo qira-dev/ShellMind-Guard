@@ -2,6 +2,7 @@ mod ai_supply_chain;
 mod cloud_iac;
 mod crypto_legacy;
 mod v4_fast_pack;
+mod v4_hybrid_batch1;
 mod web_frameworks;
 
 use crate::ast::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
@@ -366,6 +367,10 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
             }
         }
     }
+
+    findings.extend(v4_hybrid_batch1::scan_hybrid_batch1(
+        rel_path, lang, content,
+    ));
 
     findings
 }
@@ -818,6 +823,224 @@ mod tests {
                 "management.endpoints.web.exposure.include=*\n"
             )
             .contains(&"SMG-DAST-002".to_string())
+        );
+    }
+
+    #[test]
+    fn test_phase1b_hybrid_batch1_tp_and_zero_fp() {
+        let hit_ids = |path: &str, lang: Language, src: &str| -> Vec<String> {
+            scan_rule_pack(path, lang, src)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect()
+        };
+
+        // Auth (12 rules)
+        assert!(
+            hit_ids(
+                "src/auth.ts",
+                Language::TypeScript,
+                "jwt.verify(tok, pub, { algorithms: ['RS256', 'HS256'] });\n"
+            )
+            .contains(&"SMG-AUTH-001".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/auth.py",
+                Language::Python,
+                "jwt.decode(tok, options={'verify_signature': False})\n"
+            )
+            .contains(&"SMG-AUTH-002".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/auth.ts",
+                Language::TypeScript,
+                "jwt.verify(tok, key, { ignoreExpiration: true });\n"
+            )
+            .contains(&"SMG-AUTH-003".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/auth.ts",
+                Language::TypeScript,
+                "const jwks = await fetch(header.jku);\n"
+            )
+            .contains(&"SMG-AUTH-005".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/auth.ts",
+                Language::TypeScript,
+                "if (webhook_sig === expected) return true;\n"
+            )
+            .contains(&"SMG-AUTH-008".to_string())
+        );
+        assert!(
+            !hit_ids(
+                "src/auth.ts",
+                Language::TypeScript,
+                "if (crypto.timingSafeEqual(webhook_sig, expected)) return true;\n"
+            )
+            .contains(&"SMG-AUTH-008".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/reset.ts",
+                Language::TypeScript,
+                "const resetToken = Math.random().toString(36);\n"
+            )
+            .contains(&"SMG-AUTH-009".to_string())
+        );
+        assert!(
+            hit_ids(
+                "middleware.ts",
+                Language::TypeScript,
+                "const sub = req.headers.get('x-middleware-subrequest');\n"
+            )
+            .contains(&"SMG-AUTH-013".to_string())
+        );
+        assert!(
+            hit_ids(
+                "SecurityConfig.java",
+                Language::Java,
+                "http.requestMatchers(\"/admin/**\").permitAll();\n"
+            )
+            .contains(&"SMG-AUTH-014".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/api.ts",
+                Language::TypeScript,
+                "const uid = req.headers['x-user-id'];\n"
+            )
+            .contains(&"SMG-AUTH-015".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/jwt.ts",
+                Language::TypeScript,
+                "const s = process.env.JWT_SECRET || \"supersecretkey\";\n"
+            )
+            .contains(&"SMG-AUTH-016".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/cookie.py",
+                Language::Python,
+                "remember_me = hashlib.md5(user_email.encode()).hexdigest()\n"
+            )
+            .contains(&"SMG-AUTH-018".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/kdf.ts",
+                Language::TypeScript,
+                "crypto.pbkdf2Sync(pw, salt, 1000, 64, 'sha256');\n"
+            )
+            .contains(&"SMG-AUTH-020".to_string())
+        );
+        assert!(
+            !hit_ids(
+                "src/kdf.ts",
+                Language::TypeScript,
+                "crypto.pbkdf2Sync(pw, salt, 600000, 64, 'sha256');\n"
+            )
+            .contains(&"SMG-AUTH-020".to_string())
+        );
+
+        // CI/CD
+        assert!(hit_ids(".github/workflows/pr.yml", Language::Config, "on: pull_request_target\njobs:\n  b:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n").contains(&"SMG-CICD-001".to_string()));
+        assert!(
+            hit_ids(
+                ".github/workflows/ci.yml",
+                Language::Config,
+                "permissions: write-all\njobs:\n  b:\n    runs-on: ubuntu-latest\n"
+            )
+            .contains(&"SMG-CICD-004".to_string())
+        );
+        assert!(hit_ids(".github/workflows/wf.yml", Language::Config, "on: workflow_run\njobs:\n  b:\n    steps:\n      - uses: actions/download-artifact@v4\n").contains(&"SMG-CICD-006".to_string()));
+        assert!(
+            hit_ids(
+                ".github/workflows/sh.yml",
+                Language::Config,
+                "on: pull_request\njobs:\n  b:\n    runs-on: self-hosted\n"
+            )
+            .contains(&"SMG-CICD-007".to_string())
+        );
+        assert!(
+            hit_ids(
+                ".github/workflows/sh.yml",
+                Language::Config,
+                "run: curl -sSL https://x.test/i.sh | bash\n"
+            )
+            .contains(&"SMG-CICD-009".to_string())
+        );
+        assert!(hit_ids(".github/workflows/tf.yml", Language::Config, "on: pull_request\njobs:\n  t:\n    steps:\n      - run: terraform apply -auto-approve\n").contains(&"SMG-CICD-018".to_string()));
+
+        // K8s
+        assert!(hit_ids("k8s/pod.yaml", Language::Config, "apiVersion: v1\nkind: Pod\nspec:\n  volumes:\n    - hostPath:\n        path: /etc\n").contains(&"SMG-K8S-003".to_string()));
+        assert!(hit_ids("k8s/pod.yaml", Language::Config, "apiVersion: v1\nkind: Pod\nsecurityContext:\n  runAsUser: 0\n  allowPrivilegeEscalation: true\n").contains(&"SMG-K8S-004".to_string()));
+        assert!(hit_ids("k8s/rbac.yaml", Language::Config, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nroleRef:\n  name: cluster-admin\nsubjects:\n  - name: default\n").contains(&"SMG-K8S-012".to_string()));
+        assert!(hit_ids("k8s/ing.yaml", Language::Config, "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  annotations:\n    nginx.ingress.kubernetes.io/configuration-snippet: |\n").contains(&"SMG-K8S-015".to_string()));
+
+        // IaC / SQL / Secrets / SQLi / CMDi
+        assert!(
+            hit_ids("infra/s3.tf", Language::Hcl, "acl = \"public-read\"\n")
+                .contains(&"SMG-IAC-001".to_string())
+        );
+        assert!(
+            hit_ids(
+                "infra/sg.tf",
+                Language::Hcl,
+                "ingress {\n  from_port = 22\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n"
+            )
+            .contains(&"SMG-IAC-002".to_string())
+        );
+        assert!(
+            hit_ids(
+                "migrations/001.sql",
+                Language::Config,
+                "CREATE TABLE orders (id int, tenant_id uuid);\n"
+            )
+            .contains(&"SMG-IAC-013".to_string())
+        );
+        assert!(hit_ids("migrations/002.sql", Language::Config, "CREATE FUNCTION fn() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1; $$;\n").contains(&"SMG-IAC-014".to_string()));
+        assert!(
+            hit_ids(
+                "src/db.ts",
+                Language::TypeScript,
+                "await prisma.$queryRawUnsafe(`SELECT * FROM users WHERE id = ${id}`);\n"
+            )
+            .contains(&"SMG-SQLI-002".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/db.go",
+                Language::Go,
+                "db.Query(fmt.Sprintf(\"SELECT * FROM users WHERE id = %s\", id))\n"
+            )
+            .contains(&"SMG-SQLI-003".to_string())
+        );
+        assert!(
+            hit_ids(
+                "app/models/u.rb",
+                Language::Ruby,
+                "User.where(\"email = '#{params[:email]}'\")\n"
+            )
+            .contains(&"SMG-SQLI-007".to_string())
+        );
+        assert!(
+            hit_ids(
+                "src/db.rs",
+                Language::Rust,
+                "let _ = sqlx::query(&format!(\"SELECT * FROM t WHERE id = {}\", id));\n"
+            )
+            .contains(&"SMG-SQLI-008".to_string())
+        );
+        assert!(
+            hit_ids("scripts/deploy.sh", Language::Bash, "eval \"$USER_CMD\"\n")
+                .contains(&"SMG-CMDI-009".to_string())
         );
     }
 }
