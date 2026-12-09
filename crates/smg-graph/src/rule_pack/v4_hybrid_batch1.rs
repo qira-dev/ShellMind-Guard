@@ -1138,14 +1138,19 @@ pub(crate) fn scan_hybrid_batch1(
                     }
                     end += 1;
                 }
-                let item = lines[start..=end].join("\n").to_ascii_lowercase();
+                let item_lines = &lines[start..=end];
+                let item = item_lines.join("\n").to_ascii_lowercase();
                 let is_cluster = full_low.contains("kind: clusterrole");
-                let sensitive_res = item.contains("\"*\"")
-                    || item.contains("'*'")
-                    || item.contains("secrets")
-                    || item.contains("pods")
-                    || item.contains("roles")
-                    || item.contains("clusterroles");
+                let sensitive_res = item_lines.iter().any(|il| {
+                    let ill = il.to_ascii_lowercase();
+                    ill.contains("resources:")
+                        && (ill.contains("\"*\"")
+                            || ill.contains("'*'")
+                            || ill.contains("secrets")
+                            || ill.contains("pods")
+                            || ill.contains("roles")
+                            || ill.contains("clusterroles"))
+                });
                 (low.contains("resources:") && (low.contains("\"*\"") || low.contains("'*'")))
                     || (low.contains("verbs:")
                         && (low.contains("\"*\"") || low.contains("'*'"))
