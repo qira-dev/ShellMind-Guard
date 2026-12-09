@@ -164,7 +164,7 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
         return Vec::new();
     }
     let rel_low = rel_path.replace('\\', "/").to_ascii_lowercase();
-    if rel_low.contains("crates/smg-graph/src/rule_pack/") {
+    if rel_low.contains("smg-graph/src/rule_pack/") {
         return Vec::new();
     }
 

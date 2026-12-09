@@ -887,6 +887,10 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
             fname,
             ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
         )
+        || rel_path
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("smg-graph/src/rule_pack/")
     {
         return Vec::new();
     }

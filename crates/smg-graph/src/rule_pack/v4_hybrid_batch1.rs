@@ -496,7 +496,14 @@ pub(crate) fn scan_hybrid_batch1(
             }
         }
 
-        if is_comment(trimmed, lang) || trimmed.contains("Regex::new(") {
+        if is_comment(trimmed, lang)
+            || trimmed.contains("Regex::new(")
+            || (is_rust
+                && (trimmed.contains(".contains(\"")
+                    || trimmed.contains(".replace(\"")
+                    || trimmed.contains(".starts_with(\"")
+                    || trimmed.contains(".ends_with(\"")))
+        {
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
