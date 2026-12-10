@@ -7,26 +7,26 @@
 class ShellmindGuard < Formula
   desc "Multi-file cross-language SAST, sandbox exploit prover, and read-only MCP security engine"
   homepage "https://github.com/qira-dev/ShellMind-Guard"
-  version "3.0.9"
+  version "4.0.0"
   license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-aarch64.tar.gz"
-      sha256 "2b447d07f45e869067c35a05f65d20eac6425e845b9041879fd53289f169f238"
+      sha256 "d07d807b6697144c5e3655815975945fbc67ee6758854bc5b9abfec075fc10f9"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-macos-x86_64.tar.gz"
-      sha256 "e5dc2404ff8d330a16044fd7b73b0314cb23c192e8ae640095ef9d54fb84e5f3"
+      sha256 "6899c76caca752e7baae07dd270f9fd4511505aca11f3fb2f569cb585b3af1a7"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-aarch64.tar.gz"
-      sha256 "b56ccd041088fddae9b6e2c67d08b98652c1c12eaa0e27afd2eadb27d437d0f0"
+      sha256 "75e8af052b78216599bcea345a138a95ae4cb08bdbf1c054fe05a9a8780602e4"
     else
       url "https://github.com/qira-dev/ShellMind-Guard/releases/download/v#{version}/shellmind-guard-linux-x86_64.tar.gz"
-      sha256 "26442dfc3fac9684f45db3f8b622281c74c288657fc763c6ca5129b8fa09d629"
+      sha256 "a2874e3b76b816e2c01be11ed78127e81ec9cf6415a365c8a3418c9929d8f16d"
     end
   end
 
