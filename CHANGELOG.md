@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [4.0.1] - 2026-12-10
+
+### Security, Engine & Cross-OS Hardening (19-Form Ultra-Maximum Deep Audit — `81 / 81` Findings Remediated)
+- **Core, Graph, Taint, Lattice & SMT (`smg-core`, `smg-graph`):** Remediated all Form 1–4E findings across scanner, config, advisories, YAML, AST/CFG/scope/taint/lattice, v4 rule packs, `v4_engine`, `compound_chains`, secrets, git history, deps, and IaC; added SMT hex/bin/oct literal parsing (`F3-01`), preserved duplicate actual-argument aliasing in interprocedural SMT propagation (`F3-02`), scoped Python MCP docstring poisoning checks to tool-decorated functions, and uncovered a 3-hop unauthenticated `SqlWrite` in the Rust golden fixture.
+- **Frontier Scanners (`smg-web3`, `smg-hw`, `smg-pqc`):** Replaced heuristic X.509 DER scanning with structured RFC 5280 ASN.1 DER TLV walking and full UTC `(year, month, day)` expiry checks (`F5B-04`); upgraded `strip_cfg_test_items` in `ultra_web3.rs` with cross-line lexer tracking for multi-line raw strings (`r#"..."#`), regular strings, nested block comments, and char literals so `#[cfg(test)]` fixtures cannot trigger false positives while preserving production code after test modules.
+- **Sandbox, Dynamic, DAST, Proxy & CDP (`smg-sandbox`, `smg-dynamic`):** Fixed macOS/BSD `O_NONBLOCK` inheritance on `TcpListener::accept()` + explicit `flush()`/`shutdown(Shutdown::Write)` in `oob_server.rs`; unified depth-4 `.git`/`.env*` masking across Linux bwrap, macOS Seatbelt, and Windows WSL2 (`F6-01`); decoded chunked HTTP/1.1 bodies before failure-envelope checks (`F6-02`); hardened IDOR `FAIL_BFLA`, OCI `index.json` layer ordering, Nuclei template aliases/caps, DAST cookie allowlist (`F9B-01`), GraphQL JSON introspection validation (`F9B-02`), CDP `IpAddr` SSRF & same-origin headers (`F9B-03`), and MITM `Transfer-Encoding` fail-closed `501` (`F9B-04`).
+- **CLI, Pipeline, AI, TUI, Reports & CI (`src/`, `smg-ai`, `smg-tui`, `smg-report`, `action.yml`):** Enforced `min_confidence` & `ScanProfile` inside `execute_scan_pipeline_full` (`F7A-01`), added frontier replay fallback (`F7A-02`), enforced `fail_on` in `tls --starttls` (`F7A-03`), handled `BrokenPipe` cleanly (`F7A-04`), blocked cloud metadata/NAT64/IPv4-mapped IPv6 ranges in `smg-ai` & `proxy_tui` (`F7A-05`/`F9B-05`), upgraded TUI to Baseline v2 + wired `virtualized_window`/`compound_chains_summary` (`F7B-01`/`F7B-04`), hardened MCP tag neutralization & PR/HTML redaction (`F7B-02`/`F7B-03`), and randomized `GITHUB_OUTPUT` heredoc delimiter + CR/LF rejection in `action.yml` (`F8-01`–`03`).
+
 ## [4.0.0] - 2026-12-10
 
 ### Added & Upgraded (Master Rule Expansion & Core Engine v4 — `541` Canonical Rules, `32` Layers, `337` Compound Chains)

@@ -210,6 +210,9 @@ pub fn start_oob_server(listen: SocketAddr, log_path: Option<PathBuf>) -> Result
                         drop(stream);
                         continue;
                     }
+                    // macOS/BSD inherits O_NONBLOCK from the non-blocking TcpListener on accept();
+                    // force the accepted stream back to blocking mode before reading HTTP headers.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                     let store = tcp_store.clone();
@@ -314,6 +317,7 @@ fn handle_tcp_callback(
                     break;
                 }
             }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -370,6 +374,8 @@ fn handle_tcp_callback(
             body.len()
         );
         let _ = std::io::Write::write_all(stream, resp.as_bytes());
+        let _ = std::io::Write::flush(stream);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
@@ -389,6 +395,8 @@ fn handle_tcp_callback(
         stream,
         b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nsmg-oob\n",
     );
+    let _ = std::io::Write::flush(stream);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 // ---------------------------------------------------------------------------

@@ -323,16 +323,16 @@ Cold full-repository static scans (`smg scan <repo> --json`) measured on a 4-Cor
 
 ### 1. One-Command Install (Tag-Pinned + SHA256-Verified)
 
-Both installer scripts are pinned to an immutable release tag (`v4.0.0`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
+Both installer scripts are pinned to an immutable release tag (`v4.0.1`) and verify the downloaded archive against the release `SHA256SUMS.txt` manifest before installing `smg` and `shellmind-guard`:
 
 **Linux & macOS:**
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v4.0.0/install.sh | bash -s -- --version v4.0.0
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v4.0.1/install.sh | bash -s -- --version v4.0.1
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v4.0.0/install.ps1))) -Version v4.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qira-dev/ShellMind-Guard/v4.0.1/install.ps1))) -Version v4.0.1
 ```
 
 ### 1b. GitHub Action (One-Line CI & SARIF Security Tab)
@@ -352,7 +352,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: qira-dev/ShellMind-Guard@v4.0.0
+      - uses: qira-dev/ShellMind-Guard@v4.0.1
         with:
           path: .
           ci: true
