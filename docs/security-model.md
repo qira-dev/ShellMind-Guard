@@ -1,4 +1,4 @@
-# ShellMind Guard Security Model (`v3.0.9`)
+# ShellMind Guard Security Model (`v4.0.0`)
 
 ## Core Invariants
 1. **Zero Cloud / Zero Telemetry by Default:** Static analysis, SMT/CDCL solving, offline OSV advisories, SARIF/OpenVEX/CycloneDX export, and `smg mcp` run 100% locally with zero outbound network requests.

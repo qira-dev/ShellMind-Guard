@@ -1,4 +1,4 @@
-# Reproducible Benchmarks & Honest Limitations (`v3.0.9`)
+# Reproducible Benchmarks & Honest Limitations (`v4.0.0`)
 
 ## 10-Repo Real-World Verification Suite
 All benchmarks run offline with `smg scan <repo> --profile-phases` on pinned open-source repositories:

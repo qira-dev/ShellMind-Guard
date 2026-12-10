@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [4.0.0] - 2026-12-10
+
+### Added & Upgraded (Master Rule Expansion & Core Engine v4 — `541` Canonical Rules, `32` Layers, `337` Compound Chains)
+- **Core Engine Prerequisites (`Phase 0`):** Added `--profile core|strict` (`14` strict-only rules isolated from default CI), unified `PATH_GLOB_EXCLUDE`, `is_compile_time_constant_node` AST literal check, ReDoS linear-time pattern self-audit (`verify_all_pack_patterns`), iterative heap worklist in `call_hierarchy::collect_types_and_di` (zero-panic/stack-overflow), hardened secret redaction (`RPT-009`), and deterministic POSIX NFC path normalization (`RPT-017`/`UX-011`).
+- **Quick Zero-FP Wins & Hybrid AST Packs (`Phases 1A–1C`):** Tuned 4 existing rules for zero-FP and expanded 3 blind spots; implemented 36 fast-pack rules (`v4_fast_pack.rs`), 53 Batch-1 hybrid AST rules (`v4_hybrid_batch1.rs`), and 88 Batch-2 hybrid/Tree-sitter AST rules (`v4_hybrid_batch2.rs`), growing `RULE_CATALOG` from `177` → `348`.
+- **Taint/CFG/SMT Engine v4 & Breadth Pack (`Phases 2A–2B`):** Built `crates/smg-graph/src/v4_engine.rs` (import-alias resolver, constant string folding, dominating sanitizer + custom `.smg.toml` sanitizers, minified-file detector, polyglot comment stripper, calibrated confidence scoring) + `150ms` Z3 timeout guard (`smt.rs`) + `min_confidence` config (`config.rs`); upgraded 16 existing rules and implemented 165 deep taint/CFG/breadth rules (`v4_wave2_taint_breadth.rs`, `RULE_CATALOG`: `348` → `513`).
+- **Specialist Engines & Rules (`Phase 3`):** Implemented 28 specialist rules across 12 layers (`v4_wave3_specialist.rs`, `RULE_CATALOG`: `513` → `541`), added AI eval/red-team harness exemption (`ai_mcp_model.rs`) and UI-preference cookie exemption (`smg-dynamic/src/dast_audit.rs`).
+- **Cross-Layer Compound Attack Chains, SARIF 4.0 & TUI (`Phase 4`):** Implemented all **337** cross-layer compound attack chains (`229 CRITICAL` + `108 HIGH`) + `correlate_compound_chains` (`compound_chains.rs`), SARIF `schemaVersion: "4.0"` + `compoundAttackChains`, PR Markdown compound-chain summary (excluding heuristics), `suggest_safe_autofix_diff` (`smg-report`), and O(1) `virtualized_window` + `compound_chains_summary` (`smg-tui`).
+
 ## [3.0.9] - 2026-12-05
 
 ### Security & Core Engine Hardening (4-Frontier-AI Deep Audit Batches `X1`–`X6`)

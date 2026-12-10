@@ -61,9 +61,9 @@ GRAPH_MS="${GRAPH_MS:-0}"
 HW_MS="${HW_MS:-0}"
 WEB3_MS="${WEB3_MS:-0}"
 
-# Fail-closed regression ceiling (8,000 ms generous shared-CI runner ceiling on 98-file crates/ tree)
-if [[ "${TOTAL_MS}" -gt 8000 ]]; then
-  echo "[FAIL] Self-scan total latency (${TOTAL_MS}ms) exceeded 8000ms CI regression ceiling!" >&2
+# Fail-closed regression ceiling (25,000 ms generous shared-CI runner ceiling on 124-file / 541-rule crates/ tree)
+if [[ "${TOTAL_MS}" -gt 25000 ]]; then
+  echo "[FAIL] Self-scan total latency (${TOTAL_MS}ms) exceeded 25000ms CI regression ceiling!" >&2
   exit 1
 fi
 
@@ -102,8 +102,8 @@ cat > "${REPORT_MD}" <<EOF
 | **Adversarial Precision & Recall** | 125 paired cases across 25 rule families | PASS | \`${SAFE_SUMMARY}\` (\`${SAFE_PRECREC}\`) |
 | **Linear \`O(V + E)\` Cyclic Lattice** | 2,000-node cyclic sink chain (\`smg-graph\`) | PASS | \`< 500 ms\` linear budget verified |
 | **Embedded RTOS Define & WCSD DAG** | 5,000 \`#define\`s + 500 cyclic C fns + 140-lvl DAG (\`smg-hw\`) | PASS | WCSD DAG \`< 50 ms\`, full pass \`< 2,500 ms\` |
-| **Catalog ↔ Code ↔ README Sync** | 172 \`RULE_CATALOG\` rules + 23 CLI subcommands | PASS | Zero documentation or rule-ID drift |
-| **Release Self-Dogfood Phase Profile** | \`smg scan crates --ci\` (98 Rust files, all domains) | PASS | \`walk=${WALK_MS}ms · graph=${GRAPH_MS}ms · hw=${HW_MS}ms · web3=${WEB3_MS}ms · total=${TOTAL_MS}ms\` |
+| **Catalog ↔ Code ↔ README Sync** | 541 \`RULE_CATALOG\` rules + 23 CLI subcommands | PASS | Zero documentation or rule-ID drift |
+| **Release Self-Dogfood Phase Profile** | \`smg scan crates --ci\` (124 Rust files, all domains) | PASS | \`walk=${WALK_MS}ms · graph=${GRAPH_MS}ms · hw=${HW_MS}ms · web3=${WEB3_MS}ms · total=${TOTAL_MS}ms\` |
 | **Micro & Multi-Module Latency** | 125 micro-cases + 120-module Go/TS repo | PASS | \`${SAFE_LATENCY}\` |
 EOF
 

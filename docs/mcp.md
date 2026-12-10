@@ -2,7 +2,7 @@
 
 `smg mcp` exposes ShellMind Guard's deterministic 18-language security verifier to AI coding agents (Claude Code, Cursor, Windsurf, AntiGravity) over stdio JSON-RPC 2.0 (`2024-11-05` & `2025-03-26`).
 
-## Security Defaults (`v3.0.9`)
+## Security Defaults (`v4.0.0`)
 - **Strictly Read-Only by default:** Only `shellmind_guard_scan` and `shellmind_guard_explain_finding` are exposed, both marked `annotations.readOnlyHint: true`.
 - **Explicit write opt-in:** `shellmind_guard_init` requires starting the server with `smg mcp --allow-write`.
 - **No executable git hooks over MCP:** Installing `.git/hooks/pre-commit` over MCP is permanently disabled. Run `smg hook install` directly in your terminal.
