@@ -403,6 +403,34 @@ pub(crate) fn passive_header_findings(page: &PageResponse) -> Vec<DastFinding> {
         );
     }
     for cookie in header_all(&page.headers, "Set-Cookie") {
+        let name = cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split('=').next())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        // DYN-013: Exempt harmless client-side UI preference cookies (zero FP on theme/locale/consent).
+        let name_low = name.to_ascii_lowercase();
+        let is_ui_pref_cookie = matches!(
+            name_low.as_str(),
+            "theme"
+                | "lang"
+                | "language"
+                | "locale"
+                | "tz"
+                | "timezone"
+                | "color_scheme"
+                | "dark_mode"
+                | "sidebar"
+                | "cookie_consent"
+                | "consent"
+                | "gdpr"
+                | "banner_dismissed"
+        ) || name_low.starts_with("ui_");
+        if is_ui_pref_cookie {
+            continue;
+        }
         let lower = cookie.to_ascii_lowercase();
         let mut issues = Vec::new();
         if !lower.contains("httponly") {
@@ -415,12 +443,6 @@ pub(crate) fn passive_header_findings(page: &PageResponse) -> Vec<DastFinding> {
             issues.push("SameSite");
         }
         if !issues.is_empty() {
-            let name = cookie
-                .split(';')
-                .next()
-                .and_then(|pair| pair.split('=').next())
-                .unwrap_or("")
-                .to_string();
             push(
                 "SMG-DAST-COOKIE",
                 "medium",

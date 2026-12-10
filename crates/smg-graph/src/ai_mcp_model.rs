@@ -164,7 +164,23 @@ fn line_mentions_ident(line: &str, ident: &str) -> bool {
 }
 
 /// 1. Indirect Prompt Injection Taint Graph (`RAG/Web/Email -> Prompt -> LLM -> Tool/Exec`).
+// SPC-022: Zero-FP exemption for AI evaluation / red-team benchmark harnesses
+// so security evaluation suites do not trigger prompt-injection rules.
+pub fn is_ai_eval_or_redteam_harness(rel_path: &str) -> bool {
+    let low = rel_path.replace('\\', "/").to_ascii_lowercase();
+    low.contains("/evals/")
+        || low.contains("/redteam/")
+        || low.contains("/red_team/")
+        || low.contains("/prompt_bench/")
+        || low.contains("/jailbreak_tests/")
+        || low.starts_with("evals/")
+        || low.starts_with("redteam/")
+}
+
 pub fn analyze_indirect_prompt_injection(rel_path: &str, source: &str) -> Vec<LocalStaticFinding> {
+    if is_ai_eval_or_redteam_harness(rel_path) {
+        return Vec::new();
+    }
     const LLM_SINKS: &[&str] = &[
         ".completions.create(",
         ".messages.create(",
