@@ -4,6 +4,7 @@ mod crypto_legacy;
 mod v4_fast_pack;
 mod v4_hybrid_batch1;
 mod v4_hybrid_batch2;
+mod v4_wave2_taint_breadth;
 mod web_frameworks;
 
 use crate::ast::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
@@ -373,6 +374,9 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
         rel_path, lang, content,
     ));
     findings.extend(v4_hybrid_batch2::scan_hybrid_batch2(
+        rel_path, lang, content,
+    ));
+    findings.extend(v4_wave2_taint_breadth::scan_wave2_taint_breadth(
         rel_path, lang, content,
     ));
     findings.extend(crate::v4_engine::scan_v4_upgraded_taint_rules(
