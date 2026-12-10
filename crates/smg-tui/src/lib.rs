@@ -240,6 +240,27 @@ impl CategoryFilter {
 
 pub type TuiRescanHook = std::sync::Arc<dyn Fn(&Path) -> Result<GraphAnalysisResult> + Send + Sync>;
 
+/// UX-001: O(1) virtualized slice window for zero-lag browsing of 10,000+ findings.
+pub fn virtualized_window(total: usize, selected: usize, viewport_rows: usize) -> (usize, usize) {
+    if total == 0 || viewport_rows == 0 {
+        return (0, 0);
+    }
+    let clamped_sel = selected.min(total - 1);
+    let half = viewport_rows / 2;
+    let start = clamped_sel
+        .saturating_sub(half)
+        .min(total.saturating_sub(viewport_rows));
+    let end = (start + viewport_rows).min(total);
+    (start, end)
+}
+
+/// UX-002: Live cross-layer compound attack chains summary for the TUI Chains view.
+pub fn compound_chains_summary(
+    findings: &[smg_graph::LatticeFinding],
+) -> Vec<smg_graph::CompoundAttackChain> {
+    smg_graph::correlate_compound_chains(findings)
+}
+
 #[derive(Clone)]
 pub struct TuiLaunchConfig {
     pub boot_cmd: Option<String>,
@@ -4018,5 +4039,37 @@ mod tests {
         assert!(mod_row.right.as_deref().unwrap().contains("$1"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_phase4_tui_virtualized_window_and_compound_chains() {
+        // UX-001: 25,000 findings virtualized into 40-row viewport in O(1)
+        let (s, e) = virtualized_window(25_000, 12_345, 40);
+        assert_eq!(e - s, 40);
+        assert!(s <= 12_345 && 12_345 < e);
+        assert_eq!(virtualized_window(0, 0, 40), (0, 0));
+
+        // UX-002: Compound chains summary correlates auth + sqli on same route
+        let mk = |rule_id: &str, severity: &str, line: usize| LatticeFinding {
+            id: rule_id.into(),
+            rule_id: rule_id.into(),
+            severity: severity.into(),
+            title: rule_id.into(),
+            file: "src/pay.ts".into(),
+            line,
+            status: "SUSPECT_UNGUARDED".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: "POST /pay".into(),
+            sink_kind: SinkKind::SqlInjection,
+            missing_guard: GuardKind::Auth,
+            witness_path: vec![],
+            remediation: "Fix".into(),
+            proof_reasons: vec![],
+        };
+        let chains = compound_chains_summary(&[
+            mk("SMG-AUTH-001", "HIGH", 10),
+            mk("SMG-SQLI-001", "CRITICAL", 20),
+        ]);
+        assert!(chains.iter().any(|c| c.severity == "CRITICAL"));
     }
 }

@@ -4,6 +4,7 @@ pub mod ast;
 pub mod call_hierarchy;
 pub mod cfa_ssa;
 pub mod cfg;
+pub mod compound_chains;
 pub mod deep_stack;
 pub mod deps;
 pub mod formal;
@@ -45,6 +46,9 @@ pub use ast::{
 pub use cfa_ssa::{
     AllocSite, CallString2, ContextKey, FieldSensitivePointsTo, KCfaContextTable, PointsToStmt,
     SsaDefUseGraph, SsaOp, SsaVar,
+};
+pub use compound_chains::{
+    COMPOUND_CHAIN_SPECS, CompoundAttackChain, CompoundChainSpec, correlate_compound_chains,
 };
 pub use deps::{
     ReachableVulnStatus, assess_dependency_reachability, assess_dependency_vex_tier_with_auto_vex,

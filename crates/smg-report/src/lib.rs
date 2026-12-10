@@ -304,12 +304,81 @@ where
         md.push_str("</details>\n");
     }
 
+    // RPT-003: Cross-Layer Compound Attack Chains section (confirmed/proven findings only)
+    let confirmed_findings: Vec<LatticeFinding> = findings
+        .iter()
+        .filter(|f| !matches!(f.confidence, Confidence::Heuristic))
+        .cloned()
+        .collect();
+    let chains = smg_graph::correlate_compound_chains(&confirmed_findings);
+    if !chains.is_empty() {
+        md.push_str("\n### Cross-Layer Compound Attack Chains\n\n");
+        md.push_str("| Severity | Chain | Linked Rules | Pattern | Fix-First |\n");
+        md.push_str("|---|---|---|---|---|\n");
+        for c in chains.iter().take(15) {
+            md.push_str(&format!(
+                "| **{}** | `{} -> {}` | `{}` + `{}` | `{}` | `{}` |\n",
+                c.severity, c.layer_a, c.layer_b, c.rule_a, c.rule_b, c.attack_pattern, c.fix_first
+            ));
+        }
+        md.push('\n');
+    }
+
     if hidden_heuristic > 0 {
         md.push_str(&format!(
             "\n_{hidden_heuristic} heuristic finding(s) collapsed — pass `--min-confidence heuristic` to view all._\n"
         ));
     }
     md
+}
+
+/// RPT-004: Deterministic safe unified-diff patch generator for `SAFE_AUTOFIX` rules
+/// (K8s securityContext flags, TLS verification flags, safe config settings).
+pub fn suggest_safe_autofix_diff(
+    rule_id: &str,
+    rel_path: &str,
+    line: usize,
+    source_line: &str,
+) -> Option<String> {
+    let norm = smg_core::normalize_rel_path_posix_nfc(rel_path);
+    let replacement = match rule_id.to_ascii_uppercase().as_str() {
+        "SMG-K8S-001" | "SMG-K8S-004" if source_line.contains("privileged: true") => {
+            source_line.replace("privileged: true", "privileged: false")
+        }
+        "SMG-K8S-005" if source_line.contains("allowPrivilegeEscalation: true") => source_line
+            .replace(
+                "allowPrivilegeEscalation: true",
+                "allowPrivilegeEscalation: false",
+            ),
+        "SMG-K8S-002" if source_line.contains("runAsNonRoot: false") => {
+            source_line.replace("runAsNonRoot: false", "runAsNonRoot: true")
+        }
+        "SMG-K8S-007" if source_line.contains("automountServiceAccountToken: true") => source_line
+            .replace(
+                "automountServiceAccountToken: true",
+                "automountServiceAccountToken: false",
+            ),
+        "SMG-CRYPTO-006" | "SMG-TLS-INSECURE"
+            if source_line.contains(concat!("verify=", "False")) =>
+        {
+            source_line.replace(concat!("verify=", "False"), "verify=True")
+        }
+        "SMG-CRYPTO-006" | "SMG-TLS-INSECURE"
+            if source_line.contains("rejectUnauthorized: false") =>
+        {
+            source_line.replace("rejectUnauthorized: false", "rejectUnauthorized: true")
+        }
+        "SMG-TLS-WEAK-CIPHER" if source_line.contains("VersionTLS10") => {
+            source_line.replace("VersionTLS10", "VersionTLS13")
+        }
+        _ => return None,
+    };
+    if replacement == source_line {
+        return None;
+    }
+    Some(format!(
+        "--- a/{norm}\n+++ b/{norm}\n@@ -{line},1 +{line},1 @@\n-{source_line}\n+{replacement}\n"
+    ))
 }
 
 fn sarif_cwe_tag_for_rule(rule_id: &str) -> &'static str {
@@ -549,6 +618,7 @@ pub fn to_sarif_json(findings: &[LatticeFinding], verified: &[VerifiedFinding]) 
         .collect();
 
     let digest = compute_attestation_digest(findings, verified);
+    let compound_chains = smg_graph::correlate_compound_chains(findings);
     let sarif = json!({
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
@@ -562,7 +632,10 @@ pub fn to_sarif_json(findings: &[LatticeFinding], verified: &[VerifiedFinding]) 
                 }
             },
             "properties": {
-                "blake3ReportDigest": digest
+                "schemaVersion": "4.0",
+                "blake3ReportDigest": digest,
+                "compoundChainsCount": compound_chains.len(),
+                "compoundAttackChains": compound_chains
             },
             "results": results
         }]
@@ -1252,5 +1325,61 @@ mod tests {
         let gsk = concat!("gsk_", "aBcDeFgHiJkLmNoPqRsTuVwXyZ1234");
         let red_gsk = redact_secrets_in_text(gsk);
         assert_eq!(red_gsk, "gsk_****1234");
+    }
+
+    #[test]
+    fn test_phase4_compound_chains_sarif_pr_and_safe_autofix() {
+        let f_auth = LatticeFinding {
+            id: "SMG-AUTH-001".into(),
+            rule_id: "SMG-AUTH-001".into(),
+            severity: "HIGH".into(),
+            title: "Missing auth".into(),
+            file: "src/orders.ts".into(),
+            line: 10,
+            status: "SUSPECT_UNGUARDED".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: "POST /orders".into(),
+            sink_kind: smg_graph::SinkKind::AuthMutation,
+            missing_guard: smg_graph::GuardKind::Auth,
+            witness_path: vec![],
+            remediation: "Add auth".into(),
+            proof_reasons: vec![],
+        };
+        let f_sqli = LatticeFinding {
+            id: "SMG-SQLI-001".into(),
+            rule_id: "SMG-SQLI-001".into(),
+            severity: "CRITICAL".into(),
+            title: "SQL injection".into(),
+            file: "src/orders.ts".into(),
+            line: 25,
+            status: "SUSPECT_UNGUARDED".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: "POST /orders".into(),
+            sink_kind: smg_graph::SinkKind::SqlInjection,
+            missing_guard: smg_graph::GuardKind::SqlSanitizer,
+            witness_path: vec![],
+            remediation: "Parameterize query".into(),
+            proof_reasons: vec![],
+        };
+        let findings = vec![f_auth, f_sqli];
+
+        let sarif = to_sarif_json(&findings, &[]);
+        assert!(sarif.contains("\"schemaVersion\": \"4.0\""));
+        assert!(sarif.contains("\"compoundAttackChains\""));
+        assert!(sarif.contains("AUTH_TO_DATA_OR_ADMIN"));
+
+        let pr_md = to_pr_markdown_summary(&findings, &[]);
+        assert!(pr_md.contains("### Cross-Layer Compound Attack Chains"));
+        assert!(pr_md.contains("`auth -> sqli`"));
+
+        let diff = suggest_safe_autofix_diff(
+            "SMG-K8S-001",
+            "k8s\\deploy.yaml",
+            14,
+            "          privileged: true",
+        )
+        .expect("SAFE_AUTOFIX diff expected");
+        assert!(diff.contains("--- a/k8s/deploy.yaml"));
+        assert!(diff.contains("+          privileged: false"));
     }
 }
