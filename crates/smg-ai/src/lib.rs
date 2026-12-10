@@ -167,12 +167,44 @@ fn ensure_rustls_provider() {
 
 fn is_imds_or_link_local_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.octets() == [100, 100, 100, 200] // Alibaba Cloud IMDS
+                || v4.octets() == [192, 0, 0, 192] // Oracle Cloud IMDS
+        }
         IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds_v6 = segs[0] == 0xfd00 && segs[1] == 0x0ec2;
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            is_link_local
+                || is_aws_imds_v6
+                || is_nat64
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_imds_or_link_local_ip(IpAddr::V4(v4)))
         }
     }
+}
+
+fn is_denied_resolved_ip(ip: IpAddr, allow_loopback_target: bool, is_loopback_name: bool) -> bool {
+    if is_imds_or_link_local_ip(ip) || ip.is_unspecified() {
+        return true;
+    }
+    if !allow_loopback_target && !is_loopback_name && ip.is_loopback() {
+        return true;
+    }
+    if let IpAddr::V6(v6) = ip
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return is_denied_resolved_ip(IpAddr::V4(v4), allow_loopback_target, is_loopback_name);
+    }
+    false
 }
 
 fn is_imds_or_link_local_host(host: &str) -> bool {
@@ -306,21 +338,7 @@ fn build_pinned_http_client(
         let is_loopback_name = is_loopback_host(clean_host);
         for sa in &resolved {
             let ip = sa.ip();
-            let denied = match ip {
-                IpAddr::V4(v4) => {
-                    v4.is_link_local()
-                        || v4.is_unspecified()
-                        || (!allow_loopback_target && !is_loopback_name && v4.is_loopback())
-                }
-                IpAddr::V6(v6) => {
-                    let seg0 = v6.segments()[0];
-                    let is_ll = (seg0 & 0xffc0) == 0xfe80;
-                    is_ll
-                        || v6.is_unspecified()
-                        || (!allow_loopback_target && !is_loopback_name && v6.is_loopback())
-                }
-            };
-            if denied {
+            if is_denied_resolved_ip(ip, allow_loopback_target, is_loopback_name) {
                 bail!(
                     "AI endpoint host '{clean_host}' resolved to denied IP {ip} (DNS rebinding / IMDS protection)"
                 );
@@ -1484,5 +1502,32 @@ Here is the minimal fix:
         assert!(apply_unified_diff_safely(&temp_root, protected_diff).is_err());
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn f7a05_blocks_non_aws_imds_nat64_and_ipv4_mapped_ipv6_rebinding() {
+        for denied_ip in [
+            "100.100.100.200",
+            "192.0.0.192",
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+        ] {
+            let ip: IpAddr = denied_ip.parse().unwrap();
+            assert!(
+                is_imds_or_link_local_ip(ip),
+                "must deny IMDS/NAT64 IP {denied_ip}"
+            );
+            assert!(
+                is_denied_resolved_ip(ip, true, false),
+                "must deny resolved IMDS IP {denied_ip} even when loopback is allowed"
+            );
+        }
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(
+            is_denied_resolved_ip(mapped_loopback, false, false),
+            "must deny IPv4-mapped loopback ::ffff:127.0.0.1 for remote host"
+        );
     }
 }

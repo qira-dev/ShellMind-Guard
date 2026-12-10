@@ -556,6 +556,7 @@ pub fn check_interprocedural_feasibility(
     use_z3: bool,
 ) -> SmtVerdict {
     let mut subst: HashMap<String, String> = HashMap::new();
+    let mut aliased_formals: Vec<(String, String)> = Vec::new();
     let mut merged: Vec<PathConstraint> = Vec::with_capacity(
         caller_constraints.len() + callee_constraints.len() + formal_params.len(),
     );
@@ -587,6 +588,17 @@ pub fn check_interprocedural_feasibility(
                     eq: true,
                 });
             }
+        } else if let Some(prev_frm) = subst.get(act) {
+            if prev_frm != frm {
+                // Same caller argument passed to multiple formals (e.g. `foo(x, x)`):
+                // preserve first mapping, assert `prev_frm == frm`, and propagate caller constraints.
+                merged.push(PathConstraint::VarCmp {
+                    lhs: prev_frm.clone(),
+                    op: CmpOp::Eq,
+                    rhs: frm.to_string(),
+                });
+                aliased_formals.push((act.to_string(), frm.to_string()));
+            }
         } else {
             // Map caller variable name directly to callee formal parameter name
             subst.insert(act.to_string(), frm.to_string());
@@ -596,6 +608,13 @@ pub fn check_interprocedural_feasibility(
     for c in caller_constraints {
         merged.push(substitute_constraint(c, &subst, "__caller_"));
     }
+    for (act, alias_frm) in aliased_formals {
+        let mut alias_subst = subst.clone();
+        alias_subst.insert(act, alias_frm);
+        for c in caller_constraints {
+            merged.push(substitute_constraint(c, &alias_subst, "__caller_"));
+        }
+    }
     merged.extend(callee_constraints.iter().cloned());
 
     solve_path_constraints(&merged, use_z3)
@@ -604,6 +623,67 @@ pub fn check_interprocedural_feasibility(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f3_02_interprocedural_preserves_duplicate_actual_arg_aliasing() {
+        let caller = vec![PathConstraint::IntCmp {
+            var: "x".into(),
+            op: CmpOp::Gt,
+            value: 0,
+        }];
+        let actuals = vec!["x".to_string(), "x".to_string()];
+        let formals = vec!["a".to_string(), "b".to_string()];
+        // 1. Constraint on first formal `a <= 0` must contradict caller `x > 0`
+        let v1 = check_interprocedural_feasibility(
+            &caller,
+            &actuals,
+            &formals,
+            &[PathConstraint::IntCmp {
+                var: "a".into(),
+                op: CmpOp::Le,
+                value: 0,
+            }],
+            false,
+        );
+        assert!(
+            v1.is_unsat(),
+            "expected UNSAT for a <= 0 with x > 0, got {v1:?}"
+        );
+
+        // 2. Constraint on second formal `b <= 0` must also contradict caller `x > 0`
+        let v2 = check_interprocedural_feasibility(
+            &caller,
+            &actuals,
+            &formals,
+            &[PathConstraint::IntCmp {
+                var: "b".into(),
+                op: CmpOp::Le,
+                value: 0,
+            }],
+            false,
+        );
+        assert!(
+            v2.is_unsat(),
+            "expected UNSAT for b <= 0 with x > 0, got {v2:?}"
+        );
+
+        // 3. Callee guard `a != b` must contradict aliasing equality `a == b`
+        let v3 = check_interprocedural_feasibility(
+            &[],
+            &actuals,
+            &formals,
+            &[PathConstraint::VarCmp {
+                lhs: "a".into(),
+                op: CmpOp::Neq,
+                rhs: "b".into(),
+            }],
+            false,
+        );
+        assert!(
+            v3.is_unsat(),
+            "expected UNSAT for a != b on foo(x, x), got {v3:?}"
+        );
+    }
 
     #[test]
     fn qf_bv_proves_bitmask_shift_and_unsigned_bound_contradictions() {

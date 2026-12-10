@@ -355,7 +355,11 @@ fn analyze_shell_unit(
                     tainted_vars.remove(&lhs);
                 }
             }
-            continue;
+            // Audit F2C-02: Do not skip sink checks when RHS contains a command substitution
+            // (`VAR=$(...)` or ``VAR=`...` ``); fall through so inner eval/curl/psql/rm sinks fire.
+            if !rhs.contains("$(") && !rhs.contains('`') {
+                continue;
+            }
         }
 
         // Sanitized command escaping (`printf -v out '%q' "$var"`)
@@ -751,7 +755,11 @@ fn is_fixed_url_origin(unq: &str, fixed_origins: &HashSet<String>) -> bool {
 }
 
 fn is_eval_or_shell_c_sink(low: &str) -> bool {
-    if (low.starts_with("eval ") || low.contains("; eval ") || low.contains("&& eval "))
+    if (low.starts_with("eval ")
+        || low.contains("; eval ")
+        || low.contains("&& eval ")
+        || low.contains("$(eval ")
+        || low.contains("`eval "))
         && low.contains('$')
     {
         return true;
@@ -764,14 +772,24 @@ fn is_eval_or_shell_c_sink(low: &str) -> bool {
 }
 
 fn is_db_cli_sql_sink(stmt: &str, low: &str) -> bool {
-    let is_db_client = (low.starts_with("psql ") || low.contains(" psql "))
+    let is_db_client = (low.starts_with("psql ")
+        || low.contains(" psql ")
+        || low.contains("$(psql ")
+        || low.contains("`psql "))
         && (low.contains(" -c ") || low.contains("--command"))
         || ((low.starts_with("mysql ")
             || low.contains(" mysql ")
+            || low.contains("$(mysql ")
+            || low.contains("`mysql ")
             || low.starts_with("mariadb ")
-            || low.contains(" mariadb "))
+            || low.contains(" mariadb ")
+            || low.contains("$(mariadb ")
+            || low.contains("`mariadb "))
             && (low.contains(" -e ") || low.contains("--execute")))
-        || (low.starts_with("sqlite3 ") || low.contains(" sqlite3 "));
+        || (low.starts_with("sqlite3 ")
+            || low.contains(" sqlite3 ")
+            || low.contains("$(sqlite3 ")
+            || low.contains("`sqlite3 "));
     if !is_db_client || !stmt.contains('$') {
         return false;
     }

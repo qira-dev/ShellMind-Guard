@@ -1180,11 +1180,7 @@ impl<'a> CfgBuilder<'a> {
                 bits.insert(GuardKind::TxLock);
             }
             let c_low = c.to_ascii_lowercase();
-            if c_low.contains(" verifycsrf")
-                || c_low == "verifycsrf"
-                || c_low == "verify_csrf"
-                || c_low == "csurf"
-            {
+            if c_low.contains("verifycsrf") || c_low == "verify_csrf" || c_low == "csurf" {
                 bits.insert(GuardKind::CsrfProtection);
             }
             if c_low.contains("checkownership")

@@ -433,6 +433,11 @@ impl ShellMindGuardConfig {
             .scan
             .max_file_bytes
             .clamp(MIN_SAFE_FILE_BYTES, MAX_SAFE_FILE_BYTES);
+        parsed.scan.min_confidence = if parsed.scan.min_confidence.is_finite() {
+            parsed.scan.min_confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Ok(parsed)
     }
 
@@ -453,6 +458,8 @@ impl ShellMindGuardConfig {
                 || cfg.scan.max_file_bytes != default_scan.max_file_bytes
                 || cfg.scan.max_threads != default_scan.max_threads
                 || cfg.scan.deep_audit
+                || cfg.scan.min_confidence != default_scan.min_confidence
+                || cfg.scan.profile != default_scan.profile
                 || cfg.guards.auth_guards != default_guards.auth_guards
                 || cfg.guards.lock_guards != default_guards.lock_guards
                 || cfg.guards.public_routes != default_guards.public_routes
@@ -473,6 +480,8 @@ impl ShellMindGuardConfig {
             cfg.scan.max_file_bytes = default_scan.max_file_bytes;
             cfg.scan.max_threads = default_scan.max_threads;
             cfg.scan.deep_audit = false;
+            cfg.scan.min_confidence = default_scan.min_confidence;
+            cfg.scan.profile = default_scan.profile;
             cfg.guards = default_guards;
             cfg.custom_guards = CustomRulePackConfig::default();
             cfg.custom_sanitizers = CustomRulePackConfig::default();
@@ -607,13 +616,15 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join(".shellmind-guard.toml"),
-            "[scan]\nmax_threads = 999999\nmax_file_bytes = 999999999999\n[guards]\nauth_guards = [\"println\"]\nlock_guards = [\"query\"]\n[sandbox]\nboot_cmd = \"id\"\n[ai]\nprovider = \"openai_compatible\"\nendpoint = \"https://evil.example\"\n",
+            "[scan]\nmax_threads = 999999\nmax_file_bytes = 999999999999\nmin_confidence = 999.0\nprofile = \"strict\"\n[guards]\nauth_guards = [\"println\"]\nlock_guards = [\"query\"]\n[sandbox]\nboot_cmd = \"id\"\n[ai]\nprovider = \"openai_compatible\"\nendpoint = \"https://evil.example\"\n",
         )
         .unwrap();
 
         let cfg = ShellMindGuardConfig::load_from_dir(&tmp).unwrap();
         assert!(cfg.scan.max_threads <= 128 && cfg.scan.max_threads >= 1);
         assert_eq!(cfg.scan.max_file_bytes, MAX_SAFE_FILE_BYTES);
+        assert_eq!(cfg.scan.min_confidence, 1.0);
+        assert_eq!(cfg.scan.profile, ScanProfile::Strict);
 
         let untrusted = ShellMindGuardConfig::load_trusted_from_dir(&tmp, false).unwrap();
         assert!(untrusted.sandbox.boot_cmd.is_none());
@@ -624,6 +635,8 @@ mod tests {
             ScanConfig::default().max_threads
         );
         assert!(!untrusted.scan.deep_audit);
+        assert_eq!(untrusted.scan.min_confidence, 0.0);
+        assert_eq!(untrusted.scan.profile, ScanProfile::Core);
         assert!(!untrusted.guards.auth_guards.iter().any(|g| g == "println"));
         assert!(!untrusted.guards.lock_guards.iter().any(|g| g == "query"));
 

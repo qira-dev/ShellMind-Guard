@@ -167,6 +167,26 @@ fn has_positive_bound_for(code_low: &str, param_name: &str) -> bool {
         || scope.contains("is_finite(")
         || scope.contains("isnan(")
         || scope.contains("is_nan(");
+    let scope_lines: Vec<&str> = scope.lines().collect();
+    let has_scoped_validator = scope_lines.iter().enumerate().any(|(i, line)| {
+        let has_inline = line.contains(".positive(")
+            || line.contains("gt=0")
+            || line.contains("ge=1")
+            || line.contains("nonzero");
+        if has_inline && contains_word_bounded_expr(line, &p) {
+            return true;
+        }
+        // Java/Kotlin `@Min(1)` / `@Positive` annotations typically sit on the line immediately before the field/param
+        if (line.contains("@min(1") || line.contains("@positive"))
+            && (contains_word_bounded_expr(line, &p)
+                || scope_lines
+                    .get(i + 1)
+                    .is_some_and(|next| contains_word_bounded_expr(next, &p)))
+        {
+            return true;
+        }
+        false
+    });
     contains_word_bounded_expr(scope, &format!("{p} > 0"))
         || contains_word_bounded_expr(scope, &format!("{p} >= 1"))
         || scope.contains(&format!("0 < {p}"))
@@ -174,12 +194,7 @@ fn has_positive_bound_for(code_low: &str, param_name: &str) -> bool {
             && (contains_word_bounded_expr(scope, &format!("{p} <= 0"))
                 || contains_word_bounded_expr(scope, &format!("{p} < 1"))
                 || contains_word_bounded_expr(scope, &format!("{p} < 0"))))
-        || scope.contains(".positive(")
-        || scope.contains("gt=0")
-        || scope.contains("ge=1")
-        || scope.contains("@min(1")
-        || scope.contains("@positive")
-        || scope.contains("nonzero")
+        || has_scoped_validator
 }
 
 fn add_unique_param(params: &mut Vec<RouteParamSpec>, cand: RouteParamSpec) {
@@ -637,6 +652,7 @@ fn parse_openapi_yaml_lite(rel_path: &str, source: &str) -> Vec<RouteSchema> {
     let mut cur_prop_excl_min_true = false;
     let mut in_properties = false;
     let mut props_indent = 0usize;
+    let mut prop_child_indent: Option<usize> = None;
     let mut seen_param_name: Option<String> = None;
     let mut seen_param_in: Option<String> = None;
 
@@ -726,6 +742,7 @@ fn parse_openapi_yaml_lite(rel_path: &str, source: &str) -> Vec<RouteSchema> {
                 cur_method = Some(up);
                 cur_line = ln;
                 in_properties = false;
+                prop_child_indent = None;
                 cur_prop_name = None;
                 cur_prop_min_nonneg = false;
                 cur_prop_excl_min_true = false;
@@ -736,27 +753,33 @@ fn parse_openapi_yaml_lite(rel_path: &str, source: &str) -> Vec<RouteSchema> {
             if clean_key == "properties" && cur_method.is_some() {
                 in_properties = true;
                 props_indent = indent;
+                prop_child_indent = None;
                 cur_prop_name = None;
                 cur_prop_min_nonneg = false;
                 cur_prop_excl_min_true = false;
                 continue;
             }
-            if in_properties && indent == props_indent + 2 {
-                cur_prop_name = Some(clean_key.to_string());
-                cur_prop_min_nonneg = false;
-                cur_prop_excl_min_true = false;
-                let fin = is_financial_param_name(clean_key);
-                add_unique_param(
-                    &mut cur_params,
-                    RouteParamSpec {
-                        name: clean_key.to_string(),
-                        location: "body".into(),
-                        type_hint: infer_param_type(clean_key, None),
-                        is_financial: fin,
-                        has_positive_bound: false,
-                    },
-                );
-                continue;
+            // Audit F2B-03: Dynamically record the first child key indentation under `properties:`
+            // so 3-space or 4-space formatted OpenAPI YAML files extract all properties.
+            if in_properties && indent > props_indent {
+                let expected = *prop_child_indent.get_or_insert(indent);
+                if indent == expected {
+                    cur_prop_name = Some(clean_key.to_string());
+                    cur_prop_min_nonneg = false;
+                    cur_prop_excl_min_true = false;
+                    let fin = is_financial_param_name(clean_key);
+                    add_unique_param(
+                        &mut cur_params,
+                        RouteParamSpec {
+                            name: clean_key.to_string(),
+                            location: "body".into(),
+                            type_hint: infer_param_type(clean_key, None),
+                            is_financial: fin,
+                            has_positive_bound: false,
+                        },
+                    );
+                    continue;
+                }
             }
         }
 
@@ -766,6 +789,7 @@ fn parse_openapi_yaml_lite(rel_path: &str, source: &str) -> Vec<RouteSchema> {
             && !trimmed.starts_with('-')
         {
             in_properties = false;
+            prop_child_indent = None;
             cur_prop_name = None;
             cur_prop_min_nonneg = false;
             cur_prop_excl_min_true = false;

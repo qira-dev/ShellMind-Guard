@@ -204,23 +204,50 @@ fn should_skip_history_path(rel_path: &str, include_tests: bool) -> bool {
     false
 }
 
-fn match_token_for_rule<'a>(rule_id: &str, tokens: &'a [String]) -> &'a str {
+fn match_token_for_rule<'a>(rule_id: &str, title: &str, tokens: &'a [String]) -> &'a str {
     if tokens.len() <= 1 {
         return tokens.first().map(String::as_str).unwrap_or("");
     }
+    let title_low = title.to_ascii_lowercase();
     let pred: fn(&str) -> bool = match rule_id {
         "SMG-SEC-AWS" => |t| t.starts_with("AKIA") || t.starts_with("ASIA"),
         "SMG-SEC-GITHUB" => |t| {
             t.starts_with("ghp_")
                 || t.starts_with("gho_")
+                || t.starts_with("ghu_")
                 || t.starts_with("ghs_")
+                || t.starts_with("ghr_")
                 || t.starts_with("github_pat_")
         },
-        "SMG-SEC-STRIPE" => |t| t.starts_with("sk_live_") || t.starts_with("rk_live_"),
+        "SMG-SEC-STRIPE" => {
+            |t| t.starts_with("sk_live_") || t.starts_with("rk_live_") || t.starts_with("whsec_")
+        }
         "SMG-SEC-SLACK" => |t| t.starts_with("xox"),
-        "SMG-SEC-OPENAI" => |t| t.starts_with("sk-"),
+        "SMG-SEC-OPENAI" => |t| t.starts_with("sk-") && !t.starts_with("sk-ant-"),
         "SMG-SEC-ANTHROPIC" => |t| t.starts_with("sk-ant-"),
         "SMG-SEC-GCP" => |t| t.starts_with("AIza"),
+        "SMG-SEC-APIKEY" => {
+            if title_low.contains("slack") {
+                |t| t.starts_with("xox")
+            } else if title_low.contains("anthropic") {
+                |t| t.starts_with("sk-ant-")
+            } else if title_low.contains("openai") {
+                |t| t.starts_with("sk-") && !t.starts_with("sk-ant-")
+            } else if title_low.contains("google")
+                || title_low.contains("gcp")
+                || title_low.contains("firebase")
+            {
+                |t| t.starts_with("AIza")
+            } else if title_low.contains("gitlab") {
+                |t| t.starts_with("glpat-")
+            } else if title_low.contains("hugging") {
+                |t| t.starts_with("hf_")
+            } else if title_low.contains("sendgrid") {
+                |t| t.starts_with("SG.")
+            } else {
+                |_| false
+            }
+        }
         _ => |_| false,
     };
     tokens
@@ -423,7 +450,7 @@ pub fn scan_git_history(
             if !f.rule_id.starts_with("SMG-SEC-") {
                 continue;
             }
-            let primary_tok = match_token_for_rule(&f.rule_id, &extracted_tokens);
+            let primary_tok = match_token_for_rule(&f.rule_id, &f.title, &extracted_tokens);
             if let Some(cfg) = gitleaks_cfg
                 && (cfg.is_fingerprint_ignored(
                     Some(&cur_commit.sha),

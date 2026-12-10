@@ -803,13 +803,16 @@ fn analyze_function_locks(
                     continue;
                 }
                 // C++ `std::mutex::lock()` returns void; any `.lock()` whose return value is used is `std::weak_ptr::lock()` (GAP-111).
+                // Audit F2C-03: Match `->` only AFTER `lock()` (`.lock()->` / `->lock()->`) so pointer-accessed
+                // mutexes like `this->mu.lock()` or `state->mu.lock()` are never discarded.
                 if lang == Language::Cpp
                     && method_name == "lock"
                     && (trimmed.contains('=')
                         || trimmed.starts_with("if ")
                         || trimmed.starts_with("if(")
                         || trimmed.starts_with("return ")
-                        || trimmed.contains("->"))
+                        || trimmed.contains(".lock()->")
+                        || trimmed.contains("->lock()->"))
                 {
                     continue;
                 }

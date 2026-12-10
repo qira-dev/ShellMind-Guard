@@ -493,29 +493,42 @@ pub fn analyze_mcp_tool_poisoning(rel_path: &str, source: &str) -> Vec<LocalStat
     ];
     let mut cfg_test = CfgTestSkipper::default();
     let is_python = rel_path.ends_with(".py");
-    let content_low = source.to_ascii_lowercase();
-    let is_mcp_py_file = is_python
-        && (content_low.contains("@mcp.tool")
-            || content_low.contains("fastmcp")
-            || content_low.contains("mcp.server")
-            || content_low.contains("mcp_server")
-            || content_low.contains("from mcp"));
     let mut in_py_docstring = false;
+    let mut pending_mcp_tool_decorator = false;
+    let mut active_fn_is_mcp_tool = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if is_python && !is_mcp_py_file {
-            let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
-            if in_py_docstring {
-                if triple_count % 2 == 1 {
-                    in_py_docstring = false;
+        if is_python {
+            if !in_py_docstring {
+                if trimmed.starts_with("@mcp.tool")
+                    || trimmed.starts_with("@server.tool")
+                    || trimmed.starts_with("@app.tool")
+                    || trimmed.starts_with("@tool")
+                {
+                    pending_mcp_tool_decorator = true;
+                } else if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+                    active_fn_is_mcp_tool = pending_mcp_tool_decorator;
+                    pending_mcp_tool_decorator = false;
                 }
-                continue;
             }
-            if triple_count > 0 {
-                if triple_count % 2 == 1 {
-                    in_py_docstring = true;
+            // In Python MCP servers (`FastMCP` / `@mcp.tool()`), docstrings on tool-decorated
+            // functions are exposed verbatim to the LLM as tool descriptions; skip docstrings
+            // on non-tool helper functions to prevent false positives.
+            if !active_fn_is_mcp_tool {
+                let triple_count =
+                    trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
+                if in_py_docstring {
+                    if triple_count % 2 == 1 {
+                        in_py_docstring = false;
+                    }
+                    continue;
                 }
-                continue;
+                if triple_count > 0 {
+                    if triple_count % 2 == 1 {
+                        in_py_docstring = true;
+                    }
+                    continue;
+                }
             }
         }
         if is_rust && cfg_test.should_skip_line(line) {

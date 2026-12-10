@@ -2,9 +2,7 @@
 //! Wave 2 (`Breadth`) Rules (`d1.3-ultra` certified) across 28 layers.
 
 use crate::ast::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
-use crate::v4_engine::{
-    has_dominating_sanitizer_in_block, is_minified_or_vendored_file, strip_comments_for_prefilter,
-};
+use crate::v4_engine::{is_minified_or_vendored_file, strip_comments_for_prefilter};
 use smg_core::Language;
 use std::collections::HashSet;
 
@@ -80,6 +78,7 @@ pub fn scan_wave2_taint_breadth(
         || is_yaml;
 
     let stripped = strip_comments_for_prefilter(content, lang);
+    let orig_lines: Vec<&str> = content.lines().collect();
     let lines: Vec<&str> = stripped.lines().collect();
     let full_low = stripped.to_ascii_lowercase();
     let has_mcp_or_tool = full_low.contains("mcp") || full_low.contains("tool_call");
@@ -99,8 +98,12 @@ pub fn scan_wave2_taint_breadth(
 
     let mut out = Vec::new();
     let mut seen: HashSet<(&'static str, usize)> = HashSet::new();
+    let mut cfg_test_skipper = super::RustCfgTestSkipper::default();
 
     for (idx, raw) in lines.iter().enumerate() {
+        if is_rust && cfg_test_skipper.should_skip(raw) {
+            continue;
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -117,16 +120,21 @@ pub fn scan_wave2_taint_breadth(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
-        if low.contains("# nosec")
-            || low.contains("//nolint")
-            || low.contains("// nolint")
-            || low.contains("smg-ignore")
-            || low.contains("smg:ignore")
+        let orig_low = orig_lines
+            .get(idx)
+            .map(|l| l.to_ascii_lowercase())
+            .unwrap_or_default();
+        if orig_low.contains("# nosec")
+            || orig_low.contains("//nolint")
+            || orig_low.contains("// nolint")
+            || orig_low.contains("smg-ignore")
+            || orig_low.contains("smg:ignore")
         {
             continue;
         }
         let ln = idx + 1;
-        let has_dom_san = || has_dominating_sanitizer_in_block(&lines, idx, "", &[]);
+        let has_dom_san =
+            || crate::v4_engine::has_dominating_sanitizer_for_sink_line(&lines, idx, &[]);
 
         // SMG-CICD-005 (cicd)
         if is_yaml

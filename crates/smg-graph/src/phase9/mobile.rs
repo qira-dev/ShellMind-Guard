@@ -1110,20 +1110,6 @@ fn scan_swift_mobile(
                 "Use `FileProtectionType.complete` or `completeUntilFirstUserAuthentication`.",
             ));
         }
-        if trimmed.contains("UIWebView(") {
-            out.push(make_phase9_finding(
-                "SMG-MOB-IPC",
-                "MEDIUM",
-                "Deprecated insecure iOS `UIWebView` used instead of `WKWebView`".into(),
-                rel_path,
-                ln,
-                "UIWebView",
-                SinkKind::MobileSecurity,
-                GuardKind::MobilePolicy,
-                Confidence::Confirmed,
-                "Migrate from `UIWebView` to `WKWebView` with isolated process sandboxing.",
-            ));
-        }
         if low.contains("uipasteboard.general") && sensitive_key_re().is_match(trimmed) {
             out.push(make_phase9_finding(
                 "SMG-MOB-STORAGE",

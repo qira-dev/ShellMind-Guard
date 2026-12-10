@@ -4525,6 +4525,8 @@ fn analyze_statement_block_depth(
             sk,
             "for_statement"
                 | "for_in_statement"
+                | "enhanced_for_statement"
+                | "foreach_statement"
                 | "while_statement"
                 | "for_expression"
                 | "while_expression"
@@ -4535,6 +4537,42 @@ fn analyze_statement_block_depth(
             let pre_fd = env.field_direct.clone();
             let pre_fp = env.field_params.clone();
             let mut loop_env = env.clone();
+            // Audit F2B-01: Propagate iterable taint from `for ... of/in/range` headers
+            // onto loop induction variables before analyzing the loop body.
+            let mut loop_lhs = stmt
+                .child_by_field_name("left")
+                .or_else(|| stmt.child_by_field_name("pattern"))
+                .or_else(|| stmt.child_by_field_name("name"));
+            let mut loop_rhs = stmt
+                .child_by_field_name("right")
+                .or_else(|| stmt.child_by_field_name("value"));
+            if loop_lhs.is_none() || loop_rhs.is_none() {
+                let mut hwalk = stmt.walk();
+                for ch in stmt.children(&mut hwalk) {
+                    if ch.kind() == "range_clause" {
+                        loop_lhs = loop_lhs.or_else(|| ch.child_by_field_name("left"));
+                        loop_rhs = loop_rhs.or_else(|| ch.child_by_field_name("right"));
+                    }
+                }
+            }
+            if let (Some(lhs_n), Some(rhs_n)) = (loop_lhs, loop_rhs) {
+                let (d_mask, p_mask) = ast_eval_masks(rhs_n, src, &loop_env);
+                if d_mask != 0 || p_mask != 0 {
+                    let mut lhs_idents = HashSet::new();
+                    collect_param_idents(lhs_n, src, &mut lhs_idents);
+                    for var in lhs_idents {
+                        if var == "_" {
+                            continue;
+                        }
+                        if d_mask != 0 {
+                            *loop_env.direct.entry(var.clone()).or_insert(0) |= d_mask;
+                        }
+                        if p_mask != 0 {
+                            *loop_env.params.entry(var).or_insert(0) |= p_mask;
+                        }
+                    }
+                }
+            }
             let mut sub = stmt.walk();
             for ch in stmt.children(&mut sub) {
                 if matches!(ch.kind(), "statement_block" | "block") {

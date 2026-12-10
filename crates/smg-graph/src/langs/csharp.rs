@@ -256,7 +256,7 @@ fn handle_minimal_api(
     route_prefix: &str,
     scope_guards: &HashSet<GuardKind>,
 ) -> bool {
-    let full_txt = strip_comments(node_text(node, ctx.src));
+    let _full_txt = strip_comments(node_text(node, ctx.src));
     // Unwrap outer fluent chains like `app.MapPost(...).RequireAuthorization().Produces(200)`
     let mut target = node;
     loop {
@@ -300,18 +300,27 @@ fn handle_minimal_api(
 
     let line_start = node.start_position().row + 1;
     let line_end = node.end_position().row + 1;
+    let lambda_opt = find_lambda_node(args);
+    let outer_attr_txt = super::strip_span_from_outer_text(node, lambda_opt, ctx.src);
     let mut guards = scope_guards.clone();
     if let Some(parent) = node.parent() {
-        let ptxt = strip_comments(node_text(parent, ctx.src));
+        let ptxt = super::strip_span_from_outer_text(parent, lambda_opt, ctx.src);
         guards.extend(super::detect_text_guards(&ptxt, ctx.cfg, &PROFILE));
     }
-    guards.extend(super::detect_text_guards(&full_txt, ctx.cfg, &PROFILE));
-    if full_txt.to_ascii_lowercase().contains(".allowanonymous(") {
+    guards.extend(super::detect_text_guards(
+        &outer_attr_txt,
+        ctx.cfg,
+        &PROFILE,
+    ));
+    if outer_attr_txt
+        .to_ascii_lowercase()
+        .contains(".allowanonymous(")
+    {
         guards.remove(&GuardKind::Auth);
     }
 
     let sym_id = format!("cs:route:{}:{}", ctx.rel_path, line_start);
-    if let Some(lambda) = find_lambda_node(args) {
+    if let Some(lambda) = lambda_opt {
         let mut sym = build_analyzed_symbol(
             ctx,
             &PROFILE,
@@ -320,7 +329,7 @@ fn handle_minimal_api(
             SymbolKind::Route,
             line_start,
             line_end,
-            &full_txt,
+            &outer_attr_txt,
             "",
             Some(lambda),
             lambda,

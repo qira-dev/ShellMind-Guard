@@ -4,9 +4,7 @@
 //! zero-FP exemptions (`SPC-013`, `SPC-014`, `SPC-017`, `SPC-018`, `SPC-021`, `SPC-022`).
 
 use crate::ast::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
-use crate::v4_engine::{
-    has_dominating_sanitizer_in_block, is_minified_or_vendored_file, strip_comments_for_prefilter,
-};
+use crate::v4_engine::{is_minified_or_vendored_file, strip_comments_for_prefilter};
 use smg_core::Language;
 use std::collections::HashSet;
 
@@ -78,6 +76,7 @@ pub fn scan_wave3_specialist(
     }
 
     let stripped = strip_comments_for_prefilter(content, lang);
+    let orig_lines: Vec<&str> = content.lines().collect();
     let lines: Vec<&str> = stripped.lines().collect();
     let full_low = stripped.to_ascii_lowercase();
 
@@ -140,10 +139,17 @@ pub fn scan_wave3_specialist(
 
     let mut out = Vec::new();
     let mut seen: HashSet<(&'static str, usize)> = HashSet::new();
+    let mut cfg_test_skipper = super::RustCfgTestSkipper::default();
 
     for (idx, raw) in lines.iter().enumerate() {
+        if is_rust && cfg_test_skipper.should_skip(raw) {
+            continue;
+        }
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || ((lang == Language::Sql || rel_path.to_ascii_lowercase().ends_with(".sql"))
+                && trimmed.starts_with("--"))
+        {
             continue;
         }
         if is_rust
@@ -158,16 +164,21 @@ pub fn scan_wave3_specialist(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
-        if low.contains("# nosec")
-            || low.contains("//nolint")
-            || low.contains("// nolint")
-            || low.contains("smg-ignore")
-            || low.contains("smg:ignore")
+        let orig_low = orig_lines
+            .get(idx)
+            .map(|l| l.to_ascii_lowercase())
+            .unwrap_or_default();
+        if orig_low.contains("# nosec")
+            || orig_low.contains("//nolint")
+            || orig_low.contains("// nolint")
+            || orig_low.contains("smg-ignore")
+            || orig_low.contains("smg:ignore")
         {
             continue;
         }
         let ln = idx + 1;
-        let has_dom_san = || has_dominating_sanitizer_in_block(&lines, idx, "", &[]);
+        let has_dom_san =
+            || crate::v4_engine::has_dominating_sanitizer_for_sink_line(&lines, idx, &[]);
 
         // 1. SMG-SQLI-014 (sqli): Stored procedure dynamic EXECUTE format() without %I/%L
         if (low.contains("execute format(")

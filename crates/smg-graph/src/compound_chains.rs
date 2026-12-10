@@ -2768,123 +2768,191 @@ fn service_root(path: &str) -> String {
     let trimmed = norm.trim_start_matches("./");
     let mut parts = trimmed.split('/');
     match (parts.next(), parts.next()) {
-        (Some(a), Some(b)) if matches!(a, "services" | "apps" | "packages" | "crates") => {
+        (Some(a), Some(b))
+            if matches!(
+                a,
+                "services" | "apps" | "packages" | "crates" | "modules" | "libs" | "plugins"
+            ) =>
+        {
             format!("{a}/{b}")
         }
+        (Some(a), Some(_)) if !a.is_empty() => a.to_string(),
         _ => "repo-root".to_string(),
     }
 }
 
-fn shared_anchor(signal: &str, a: &LatticeFinding, b: &LatticeFinding) -> Option<String> {
-    if a.file == b.file && a.line == b.line && a.rule_id == b.rule_id {
-        return None;
-    }
-    match signal {
-        "SHARED_ROUTE_OR_HANDLER" => {
-            if !a.entry_route.is_empty() && a.entry_route == b.entry_route {
-                return Some(format!("route:{}", a.entry_route));
-            }
-            if a.file == b.file {
-                return Some(format!("file:{}", a.file));
-            }
-            None
+fn is_low_or_info_severity(sev: &str) -> bool {
+    matches!(sev.to_ascii_uppercase().as_str(), "LOW" | "INFO" | "NOTE")
+}
+
+#[derive(Default)]
+struct LayerAnchorIndex<'a> {
+    by_route: BTreeMap<String, &'a LatticeFinding>,
+    by_file: BTreeMap<String, &'a LatticeFinding>,
+    by_callgraph_hop: BTreeMap<String, &'a LatticeFinding>,
+    by_dir: BTreeMap<String, &'a LatticeFinding>,
+    by_service: BTreeMap<String, &'a LatticeFinding>,
+}
+
+impl<'a> LayerAnchorIndex<'a> {
+    fn insert(&mut self, f: &'a LatticeFinding) {
+        if !f.entry_route.is_empty() {
+            self.by_route.entry(f.entry_route.clone()).or_insert(f);
         }
-        "SHARED_CALL_GRAPH_PATH" => {
-            if a.file == b.file {
-                return Some(format!("file:{}", a.file));
-            }
-            let hops_a: HashSet<&str> = a.witness_path.iter().map(|h| h.file.as_str()).collect();
-            for hop in &b.witness_path {
-                if hops_a.contains(hop.file.as_str()) {
-                    return Some(format!("callgraph:{}", hop.file));
-                }
-            }
-            None
-        }
-        "SHARED_DATA_MODEL_OR_SECRET" => {
-            if a.file == b.file {
-                return Some(format!("file:{}", a.file));
-            }
-            if dir_prefix(&a.file) == dir_prefix(&b.file) {
-                return Some(format!("module:{}", dir_prefix(&a.file)));
-            }
-            None
-        }
-        "SHARED_SERVICE_OR_MANIFEST" => {
-            let root_a = service_root(&a.file);
-            let root_b = service_root(&b.file);
-            if root_a == root_b {
-                return Some(format!("service:{root_a}"));
-            }
-            None
-        }
-        _ => {
-            if a.file == b.file {
-                Some(format!("file:{}", a.file))
-            } else {
-                None
+        self.by_file.entry(f.file.clone()).or_insert(f);
+        for hop in &f.witness_path {
+            if !hop.file.is_empty() {
+                self.by_callgraph_hop.entry(hop.file.clone()).or_insert(f);
             }
         }
+        self.by_dir.entry(dir_prefix(&f.file)).or_insert(f);
+        self.by_service.entry(service_root(&f.file)).or_insert(f);
     }
 }
 
 /// Correlates single-layer findings into cross-layer compound attack chains (`ENG-021`)
-/// with deterministic root-cause deduplication (`ENG-022`).
+/// with deterministic root-cause deduplication (`ENG-022`) using O(N) anchor pre-indexing.
 pub fn correlate_compound_chains(findings: &[LatticeFinding]) -> Vec<CompoundAttackChain> {
     if findings.len() < 2 {
         return Vec::new();
     }
 
-    let mut by_layer: BTreeMap<String, Vec<&LatticeFinding>> = BTreeMap::new();
-    for f in findings {
+    let mut sorted_findings: Vec<&LatticeFinding> = findings.iter().collect();
+    sorted_findings.sort_by(|a, b| {
+        let rank = |s: &str| match s.to_ascii_uppercase().as_str() {
+            "CRITICAL" => 0u8,
+            "HIGH" => 1u8,
+            "MEDIUM" => 2u8,
+            "LOW" => 3u8,
+            _ => 4u8,
+        };
+        rank(&a.severity)
+            .cmp(&rank(&b.severity))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    let mut by_layer: BTreeMap<String, LayerAnchorIndex<'_>> = BTreeMap::new();
+    for f in sorted_findings {
         by_layer
             .entry(canonical_layer(&f.rule_id))
             .or_default()
-            .push(f);
+            .insert(f);
     }
 
     let mut out = Vec::new();
-    let mut seen_root_cause: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_root_cause: HashSet<(String, String, String, String)> = HashSet::new();
+
+    let mut emit_matches = |idx: usize,
+                            spec: &CompoundChainSpec,
+                            map_a: &BTreeMap<String, &LatticeFinding>,
+                            map_b: &BTreeMap<String, &LatticeFinding>,
+                            prefix: &str| {
+        let (small, large, swapped) = if map_a.len() <= map_b.len() {
+            (map_a, map_b, false)
+        } else {
+            (map_b, map_a, true)
+        };
+        for (k, f_small) in small {
+            if let Some(f_large) = large.get(k) {
+                let (fa, fb) = if swapped {
+                    (*f_large, *f_small)
+                } else {
+                    (*f_small, *f_large)
+                };
+                if fa.file == fb.file && fa.line == fb.line && fa.rule_id == fb.rule_id {
+                    continue;
+                }
+                // Do not escalate LOW/INFO component findings into CRITICAL compound attack chains
+                if spec.severity == "CRITICAL"
+                    && (is_low_or_info_severity(&fa.severity)
+                        || is_low_or_info_severity(&fb.severity))
+                {
+                    continue;
+                }
+                // Preserve primary-anchor precedence so a pair matched on route/file does not
+                // emit a redundant secondary file/callgraph/module anchor.
+                if prefix == "file:"
+                    && spec.signal == "SHARED_ROUTE_OR_HANDLER"
+                    && !fa.entry_route.is_empty()
+                    && fa.entry_route == fb.entry_route
+                {
+                    continue;
+                }
+                if (prefix == "callgraph:" || prefix == "module:") && fa.file == fb.file {
+                    continue;
+                }
+                let anchor = format!("{prefix}{k}");
+                let (lo_layer, hi_layer) = if spec.layer_a <= spec.layer_b {
+                    (spec.layer_a, spec.layer_b)
+                } else {
+                    (spec.layer_b, spec.layer_a)
+                };
+                let dedup_key = (
+                    lo_layer.to_string(),
+                    hi_layer.to_string(),
+                    anchor.clone(),
+                    spec.attack_pattern.to_string(),
+                );
+                if seen_root_cause.insert(dedup_key) {
+                    out.push(CompoundAttackChain {
+                        chain_id: format!(
+                            "SMG-CHAIN-{:03}-{}-{}",
+                            idx + 1,
+                            spec.layer_a.to_ascii_uppercase(),
+                            spec.layer_b.to_ascii_uppercase()
+                        ),
+                        severity: spec.severity.to_string(),
+                        layer_a: spec.layer_a.to_string(),
+                        layer_b: spec.layer_b.to_string(),
+                        rule_a: fa.rule_id.clone(),
+                        rule_b: fb.rule_id.clone(),
+                        file_a: fa.file.clone(),
+                        line_a: fa.line,
+                        file_b: fb.file.clone(),
+                        line_b: fb.line,
+                        anchor_signal: spec.signal.to_string(),
+                        anchor,
+                        attack_pattern: spec.attack_pattern.to_string(),
+                        fix_first: spec.fix_first.to_string(),
+                    });
+                }
+            }
+        }
+    };
 
     for (idx, spec) in COMPOUND_CHAIN_SPECS.iter().enumerate() {
-        let Some(list_a) = by_layer.get(spec.layer_a) else {
+        let Some(idx_a) = by_layer.get(spec.layer_a) else {
             continue;
         };
-        let Some(list_b) = by_layer.get(spec.layer_b) else {
+        let Some(idx_b) = by_layer.get(spec.layer_b) else {
             continue;
         };
-        for fa in list_a {
-            for fb in list_b {
-                if let Some(anchor) = shared_anchor(spec.signal, fa, fb) {
-                    let dedup_key = (
-                        spec.layer_a.to_string(),
-                        spec.layer_b.to_string(),
-                        anchor.clone(),
-                    );
-                    if seen_root_cause.insert(dedup_key) {
-                        out.push(CompoundAttackChain {
-                            chain_id: format!(
-                                "SMG-CHAIN-{:03}-{}-{}",
-                                idx + 1,
-                                spec.layer_a.to_ascii_uppercase(),
-                                spec.layer_b.to_ascii_uppercase()
-                            ),
-                            severity: spec.severity.to_string(),
-                            layer_a: spec.layer_a.to_string(),
-                            layer_b: spec.layer_b.to_string(),
-                            rule_a: fa.rule_id.clone(),
-                            rule_b: fb.rule_id.clone(),
-                            file_a: fa.file.clone(),
-                            line_a: fa.line,
-                            file_b: fb.file.clone(),
-                            line_b: fb.line,
-                            anchor_signal: spec.signal.to_string(),
-                            anchor,
-                            attack_pattern: spec.attack_pattern.to_string(),
-                            fix_first: spec.fix_first.to_string(),
-                        });
-                    }
-                }
+        match spec.signal {
+            "SHARED_ROUTE_OR_HANDLER" => {
+                emit_matches(idx, spec, &idx_a.by_route, &idx_b.by_route, "route:");
+                emit_matches(idx, spec, &idx_a.by_file, &idx_b.by_file, "file:");
+            }
+            "SHARED_CALL_GRAPH_PATH" => {
+                emit_matches(idx, spec, &idx_a.by_file, &idx_b.by_file, "file:");
+                emit_matches(
+                    idx,
+                    spec,
+                    &idx_a.by_callgraph_hop,
+                    &idx_b.by_callgraph_hop,
+                    "callgraph:",
+                );
+            }
+            "SHARED_DATA_MODEL_OR_SECRET" => {
+                emit_matches(idx, spec, &idx_a.by_file, &idx_b.by_file, "file:");
+                emit_matches(idx, spec, &idx_a.by_dir, &idx_b.by_dir, "module:");
+            }
+            "SHARED_SERVICE_OR_MANIFEST" => {
+                emit_matches(idx, spec, &idx_a.by_service, &idx_b.by_service, "service:");
+            }
+            _ => {
+                emit_matches(idx, spec, &idx_a.by_file, &idx_b.by_file, "file:");
             }
         }
     }

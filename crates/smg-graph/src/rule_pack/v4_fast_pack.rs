@@ -705,7 +705,7 @@ pub(super) const RULES: &[(&str, PackRuleSpec)] = &[
             remediation: "Remove `NSAllowsArbitraryLoads` or restrict exceptions via `NSExceptionDomains` over TLS 1.2+.",
             langs: CONFIG_ONLY,
             line_exempt_any: &["<false/>"],
-            file_exempt_any: &["<false/>"],
+            file_exempt_any: &[],
             path_require_any: &["info.plist"],
             symbol: "mob_ios_ats",
         },

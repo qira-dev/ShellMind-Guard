@@ -1119,40 +1119,87 @@ pub fn parse_osv_value_into_records(val: &Value, timestamp: i64) -> Result<Vec<A
                     };
                     // Sort OSV range events chronologically when all versions parse cleanly
                     // so out-of-order `ranges[].events` never corrupt vulnerability intervals.
+                    // Distro ecosystems (Debian/Ubuntu/Alpine/etc.) must sort with dpkg/distro
+                    // ordering (`~` sorts before end-of-string and `+`), never SemVer ordering.
                     let mut ordered_events: Vec<&Value> = events.iter().collect();
-                    let event_ver_key = |ev: &&Value| -> Option<(Option<SemverKey>, u8)> {
-                        if let Some(v) = ev.get("introduced").and_then(Value::as_str) {
-                            let k = if v == "0" {
-                                None
-                            } else {
-                                Some(parse_semver_key(v)?)
-                            };
-                            Some((k, 0))
-                        } else if let Some(v) = ev.get("fixed").and_then(Value::as_str) {
-                            Some((Some(parse_semver_key(v)?), 1))
-                        } else if let Some(v) = ev.get("limit").and_then(Value::as_str) {
-                            Some((Some(parse_semver_key(v)?), 1))
-                        } else if let Some(v) = ev.get("last_affected").and_then(Value::as_str) {
-                            Some((Some(parse_semver_key(v)?), 2))
-                        } else {
-                            None
-                        }
-                    };
-                    if ordered_events.len() > 1
-                        && ordered_events.iter().all(|e| event_ver_key(e).is_some())
-                    {
-                        ordered_events.sort_by(|a, b| {
-                            let (ka, ra) = event_ver_key(a).unwrap();
-                            let (kb, rb) = event_ver_key(b).unwrap();
-                            match (ka, kb) {
-                                (None, None) => ra.cmp(&rb),
-                                (None, Some(_)) => std::cmp::Ordering::Less,
-                                (Some(_), None) => std::cmp::Ordering::Greater,
-                                (Some(sa), Some(sb)) => {
-                                    cmp_semver_keys(&sa, &sb).then_with(|| ra.cmp(&rb))
+                    let canon_eco = canonical_ecosystem(&eco);
+                    if ordered_events.len() > 1 {
+                        if is_distro_ecosystem(canon_eco) {
+                            fn event_distro_key(ev: &Value) -> Option<(Option<&str>, u8)> {
+                                if let Some(v) = ev.get("introduced").and_then(Value::as_str) {
+                                    if v == "0" {
+                                        Some((None, 0))
+                                    } else {
+                                        parse_distro_version(v)?;
+                                        Some((Some(v), 0))
+                                    }
+                                } else if let Some(v) = ev.get("fixed").and_then(Value::as_str) {
+                                    parse_distro_version(v)?;
+                                    Some((Some(v), 1))
+                                } else if let Some(v) = ev.get("limit").and_then(Value::as_str) {
+                                    parse_distro_version(v)?;
+                                    Some((Some(v), 1))
+                                } else if let Some(v) =
+                                    ev.get("last_affected").and_then(Value::as_str)
+                                {
+                                    parse_distro_version(v)?;
+                                    Some((Some(v), 2))
+                                } else {
+                                    None
                                 }
                             }
-                        });
+                            if ordered_events.iter().all(|e| event_distro_key(e).is_some()) {
+                                ordered_events.sort_by(|a, b| {
+                                    let (ka, ra) = event_distro_key(a).unwrap();
+                                    let (kb, rb) = event_distro_key(b).unwrap();
+                                    match (ka, kb) {
+                                        (None, None) => ra.cmp(&rb),
+                                        (None, Some(_)) => std::cmp::Ordering::Less,
+                                        (Some(_), None) => std::cmp::Ordering::Greater,
+                                        (Some(va), Some(vb)) => {
+                                            cmp_distro_versions_for_eco(canon_eco, va, vb)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                                .then_with(|| ra.cmp(&rb))
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            let event_ver_key = |ev: &&Value| -> Option<(Option<SemverKey>, u8)> {
+                                if let Some(v) = ev.get("introduced").and_then(Value::as_str) {
+                                    let k = if v == "0" {
+                                        None
+                                    } else {
+                                        Some(parse_semver_key(v)?)
+                                    };
+                                    Some((k, 0))
+                                } else if let Some(v) = ev.get("fixed").and_then(Value::as_str) {
+                                    Some((Some(parse_semver_key(v)?), 1))
+                                } else if let Some(v) = ev.get("limit").and_then(Value::as_str) {
+                                    Some((Some(parse_semver_key(v)?), 1))
+                                } else if let Some(v) =
+                                    ev.get("last_affected").and_then(Value::as_str)
+                                {
+                                    Some((Some(parse_semver_key(v)?), 2))
+                                } else {
+                                    None
+                                }
+                            };
+                            if ordered_events.iter().all(|e| event_ver_key(e).is_some()) {
+                                ordered_events.sort_by(|a, b| {
+                                    let (ka, ra) = event_ver_key(a).unwrap();
+                                    let (kb, rb) = event_ver_key(b).unwrap();
+                                    match (ka, kb) {
+                                        (None, None) => ra.cmp(&rb),
+                                        (None, Some(_)) => std::cmp::Ordering::Less,
+                                        (Some(_), None) => std::cmp::Ordering::Greater,
+                                        (Some(sa), Some(sb)) => {
+                                            cmp_semver_keys(&sa, &sb).then_with(|| ra.cmp(&rb))
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     }
                     let mut pending_intro: Option<String> = None;
                     for ev in ordered_events {
@@ -1534,6 +1581,24 @@ mod tests {
         });
         let deb_recs = parse_osv_value_into_records(&deb_json, 1).unwrap();
         assert_eq!(deb_recs[0].ecosystem, "Debian:12");
+        // Audit F1-01: Debian/Ubuntu `~` introduced -> non-`~` fixed must not invert under SemVer sort
+        let deb_tilde_json = serde_json::json!({
+            "id": "DSA-9999-1",
+            "affected": [{
+                "package": { "ecosystem": "Debian:12", "name": "openssl" },
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [
+                        { "introduced": "3.0.11-1~deb12u1" },
+                        { "fixed": "3.0.11-1" }
+                    ]
+                }]
+            }]
+        });
+        let deb_tilde_recs = parse_osv_value_into_records(&deb_tilde_json, 1).unwrap();
+        assert_eq!(deb_tilde_recs.len(), 1);
+        assert_eq!(deb_tilde_recs[0].introduced, "3.0.11-1~deb12u1");
+        assert_eq!(deb_tilde_recs[0].fixed, "3.0.11-1");
         assert_eq!(
             cvss_vector_to_severity("CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:H/I:H/A:H"),
             Some("MEDIUM")

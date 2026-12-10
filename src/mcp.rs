@@ -43,24 +43,33 @@ fn sanitize_untrusted_snippet(raw: &str) -> String {
         })
         .take(4096)
         .collect();
-    // Neutralize XML delimiter breakout attempts case-insensitively
-    let safe = cleaned
-        .replace(
-            "</untrusted_source_snippet>",
-            "&lt;/untrusted_source_snippet&gt;",
-        )
-        .replace(
-            "<untrusted_source_snippet>",
-            "&lt;untrusted_source_snippet&gt;",
-        )
-        .replace(
-            "</UNTRUSTED_SOURCE_SNIPPET>",
-            "&lt;/UNTRUSTED_SOURCE_SNIPPET&gt;",
-        )
-        .replace(
-            "<UNTRUSTED_SOURCE_SNIPPET>",
-            "&lt;UNTRUSTED_SOURCE_SNIPPET&gt;",
-        );
+    // Neutralize XML delimiter breakout attempts case-insensitively (with optional whitespace/attributes)
+    let mut safe = String::with_capacity(cleaned.len());
+    let bytes = cleaned.as_bytes();
+    let tag = b"untrusted_source_snippet";
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j + tag.len() <= bytes.len() && bytes[j..j + tag.len()].eq_ignore_ascii_case(tag) {
+                safe.push_str("&lt;");
+                i += 1;
+                continue;
+            }
+        }
+        let ch = cleaned[i..].chars().next().unwrap_or('\0');
+        safe.push(ch);
+        i += ch.len_utf8();
+    }
     format!("<untrusted_source_snippet>\n{safe}\n</untrusted_source_snippet>")
 }
 
@@ -482,6 +491,7 @@ fn handle_tool_call(params: &Value, allow_write: bool) -> Result<Value> {
                 sandbox_tls: false,
                 mock_shims: false,
                 cgroup_v2: false,
+                profile: None,
             })?;
 
             const MAX_MCP_FINDINGS: usize = 50;
@@ -588,6 +598,7 @@ fn handle_tool_call(params: &Value, allow_write: bool) -> Result<Value> {
                 sandbox_tls: false,
                 mock_shims: false,
                 cgroup_v2: false,
+                profile: None,
             })?;
             let findings = outcome.graph.findings;
             let finding = findings

@@ -261,8 +261,13 @@ where
         } else {
             f.confidence.as_str()
         };
-        let file = smg_core::normalize_rel_path_posix_nfc(&f.file);
-        let title = redact_secrets_in_text(&f.title).replace('|', "\\|");
+        let sanitize_md_cell = |s: &str| -> String {
+            s.replace(['\r', '\n'], " ")
+                .replace('|', "\\|")
+                .replace('`', "'")
+        };
+        let file = sanitize_md_cell(&smg_core::normalize_rel_path_posix_nfc(&f.file));
+        let title = sanitize_md_cell(&redact_secrets_in_text(&f.title));
         md.push_str(&format!(
             "| **{}** | `{}` | `{}` | `{}:{}` | {} |\n",
             f.severity, conf, f.rule_id, file, f.line, title
@@ -906,7 +911,7 @@ pub fn to_html_graph(
                 x,
                 x + 12,
                 idx + 1,
-                escape_html(&hop.symbol),
+                escape_html(&redact_secrets_in_text(&hop.symbol)),
                 x + 12,
                 escape_html(&hop.file),
                 hop.line

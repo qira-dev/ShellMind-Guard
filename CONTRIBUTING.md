@@ -42,7 +42,7 @@ cargo check -p shellmind-guard --no-default-features --features enterprise --loc
    - Global cross-file linking and `solve_guard_lattice` **must always execute fresh in RAM** so modifying a shared middleware (`auth.ts`) immediately updates downstream callers (`routes.ts`).
 4. **Fail-Closed Untrusted Repository & Network Hygiene:**
    - `trust_repo_config` defaults to `false`: untrusted `.shellmind-guard.toml` files and `.gitleaks.toml` allowlists must **never** suppress findings, widen `ignore_paths`, execute `[sandbox] boot_cmd`, or trigger `[ai]` network calls unless `--trust-repo-config` is explicitly passed.
-   - Every live network engine (`src/dast_audit.rs`, `src/sqli_audit.rs`, `src/idor_audit.rs`, `src/templates_audit.rs`, `src/http_audit.rs`, `src/proxy.rs`, `crates/smg-ai`) must enforce DNS pinning and **unconditionally block cloud IMDS / link-local (`169.254.0.0/16`, `fe80::/10`) and loopback smuggling**, even when `--allow-remote` is passed.
+   - Every live network engine (`crates/smg-dynamic/src/dast_audit.rs`, `crates/smg-dynamic/src/sqli_audit.rs`, `crates/smg-dynamic/src/idor_audit.rs`, `crates/smg-dynamic/src/templates_audit.rs`, `crates/smg-dynamic/src/http_audit.rs`, `crates/smg-dynamic/src/proxy.rs`, `crates/smg-ai`) must enforce DNS pinning and **unconditionally block cloud IMDS / link-local (`169.254.0.0/16`, `fe80::/10`) and loopback smuggling**, even when `--allow-remote` is passed.
    - GitHub Actions workflows under `.github/workflows/` must pin third-party actions to full 40-character commit SHAs and set `persist-credentials: false` with `permissions: contents: read`.
 5. **Cross-OS Determinism & Graceful Async Socket Lifecycle:**
    - Normalize path separators (`replace('\\', "/")`) across Windows/Unix and sort `HashMap` keys before building fallback suffix indexes so scan outputs are 100% deterministic across runs.
@@ -75,7 +75,7 @@ cargo check -p shellmind-guard --no-default-features --features enterprise --loc
 CI automatically cross-checks every emitted `SMG-*` rule ID against `RULE_CATALOG` and `README.md` via [`tests/readme_catalog_sync.rs`](tests/readme_catalog_sync.rs). Follow all 4 steps whenever adding or renaming a rule:
 
 1. **Implement the Detector & Sanitizer Disproof:**
-   - Add the static/AST/frontier check in the appropriate module (`crates/smg-graph/src/*`, `crates/smg-hw/src/*`, `crates/smg-web3/src/*`, `crates/smg-pqc/src/*`, or `src/*_audit.rs`).
+   - Add the static/AST/frontier check in the appropriate module (`crates/smg-graph/src/*`, `crates/smg-hw/src/*`, `crates/smg-web3/src/*`, `crates/smg-pqc/src/*`, or `crates/smg-dynamic/src/*_audit.rs`).
    - Assign an honest `Confidence` tier (`Proven` only for mathematical/bytecode/exact structural invariants; `Confirmed` for unguarded route-to-sink witness paths; `Heuristic` for local patterns).
 2. **Register `RuleDoc` in `RULE_CATALOG`:**
    - Add a complete `RuleDoc` entry (`rule_id`, `layer`, `severity`, `title`, `description`, `vulnerable_example`, `fixed_example`, `remediation`) in [`crates/smg-graph/src/rules.rs`](crates/smg-graph/src/rules.rs).

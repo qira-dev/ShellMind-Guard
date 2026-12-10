@@ -1773,7 +1773,28 @@ fn is_valid_var_expr(s: &str) -> bool {
 
 fn parse_int_literal(s: &str) -> Option<i64> {
     let t = s.trim().replace('_', "");
-    t.parse::<i64>().ok()
+    let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t.as_str())
+    };
+    let (radix, digits) =
+        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (16, h)
+        } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            (2, b)
+        } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            (8, o)
+        } else {
+            return t.parse::<i64>().ok();
+        };
+    if digits.is_empty() {
+        return None;
+    }
+    let val = i64::from_str_radix(digits, radix).ok()?;
+    if neg { val.checked_neg() } else { Some(val) }
 }
 
 fn parse_string_literal(s: &str) -> Option<String> {
@@ -2271,6 +2292,25 @@ function handleLoop(req, x, n) {
             "Inner loop break must not mark outer if-branch as always exiting: {:#?}",
             loop_break_fallthrough.findings
         );
+    }
+
+    #[test]
+    fn f3_01_parse_int_literal_handles_hex_bin_oct() {
+        assert_eq!(parse_int_literal("0xff"), Some(255));
+        assert_eq!(parse_int_literal("0X10"), Some(16));
+        assert_eq!(parse_int_literal("-0x10"), Some(-16));
+        assert_eq!(parse_int_literal("0b1010_0101"), Some(165));
+        assert_eq!(parse_int_literal("0o755"), Some(0o755));
+        assert_eq!(parse_int_literal("-42"), Some(-42));
+        assert_eq!(parse_int_literal("0x"), None);
+        // Verify hex bitmask dead-branch pruning via Tnum
+        let dead = parse_condition_expr("(x & 0xff) > 255").unwrap();
+        assert!(solve_path_constraints(&[dead], false).is_unsat());
+        let hex_eq = vec![
+            parse_condition_expr("flags == 0x10").unwrap(),
+            parse_condition_expr("flags == 0x20").unwrap(),
+        ];
+        assert!(solve_path_constraints(&hex_eq, false).is_unsat());
     }
 
     #[test]

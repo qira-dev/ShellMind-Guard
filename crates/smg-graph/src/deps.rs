@@ -710,21 +710,21 @@ const OFFLINE_ADVISORIES: &[Advisory] = &[
     // Maven / JVM
     Advisory {
         ecosystem: Ecosystem::Maven,
-        package: "log4j-core",
+        package: "org.apache.logging.log4j:log4j-core",
         fixed_below: Some((2, 17, 1)),
         severity: "CRITICAL",
         reason: "Log4Shell JNDI remote code execution (< 2.17.1)",
     },
     Advisory {
         ecosystem: Ecosystem::Maven,
-        package: "spring-beans",
+        package: "org.springframework:spring-beans",
         fixed_below: Some((5, 3, 18)),
         severity: "CRITICAL",
         reason: "Spring4Shell data binding RCE (< 5.3.18)",
     },
     Advisory {
         ecosystem: Ecosystem::Maven,
-        package: "jackson-databind",
+        package: "com.fasterxml.jackson.core:jackson-databind",
         fixed_below: Some((2, 13, 4)),
         severity: "HIGH",
         reason: "Polymorphic deserialization / DoS advisories (< 2.13.4)",
@@ -954,7 +954,14 @@ fn check_single_offline_advisory(
     }
 
     for adv in OFFLINE_ADVISORIES {
-        if adv.ecosystem != ecosystem || adv.package != norm {
+        let pkg_matches = adv.package == norm
+            || (ecosystem == Ecosystem::Maven
+                && !norm.contains(':')
+                && adv
+                    .package
+                    .rsplit_once(':')
+                    .is_some_and(|(_, art)| art == norm));
+        if adv.ecosystem != ecosystem || !pkg_matches {
             continue;
         }
         let offline_fixed_key = adv
@@ -3348,5 +3355,44 @@ app.post('/api/profile', requireAuth, (req, res) => {
             "com.fasterxml.jackson.core:jackson-databind"
         );
         assert_eq!(pom_deps[0].version, "2.13.4");
+
+        // F4A-01 regression: offline Maven advisories must match full groupId:artifactId coordinates
+        let mut out = Vec::new();
+        let vuln_entry = (
+            "org.apache.logging.log4j:log4j-core".to_string(),
+            "2.14.1".to_string(),
+            4usize,
+        );
+        check_single_offline_advisory(
+            Ecosystem::Maven,
+            &vuln_entry,
+            "org.apache.logging.log4j:log4j-core",
+            "pom.xml",
+            None,
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|f| f.rule_id == "SMG-DEP-001"),
+            "Expected offline Log4Shell finding for org.apache.logging.log4j:log4j-core@2.14.1, got: {out:#?}"
+        );
+        // Safe patched version must not fire
+        let mut safe_out = Vec::new();
+        let safe_entry = (
+            "org.apache.logging.log4j:log4j-core".to_string(),
+            "2.17.1".to_string(),
+            4usize,
+        );
+        check_single_offline_advisory(
+            Ecosystem::Maven,
+            &safe_entry,
+            "org.apache.logging.log4j:log4j-core",
+            "pom.xml",
+            None,
+            &mut safe_out,
+        );
+        assert!(
+            safe_out.is_empty(),
+            "Patched log4j-core@2.17.1 must not fire"
+        );
     }
 }

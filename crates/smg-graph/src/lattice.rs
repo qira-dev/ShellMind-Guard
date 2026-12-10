@@ -1072,27 +1072,65 @@ pub fn solve_guard_lattice_with_slice_mode(
         }
     }
 
-    // Apply cross-file subpath auth prefixes (`app.use('/admin', requireAuth)`) across all Route nodes
-    let mut global_auth_prefixes: Vec<String> = Vec::new();
+    // Audit F2A-02: Scope cross-file subpath auth prefixes (`app.use('/admin', requireAuth)`)
+    // to the same service/package root so monorepo sibling services never inherit unrelated auth
+    // middleware; bare `/` prefixes apply only within the defining file.
+    fn auth_prefix_service_root(rel_path: &str) -> String {
+        let norm = rel_path.replace('\\', "/");
+        let mut parts = norm.split('/').filter(|s| !s.is_empty());
+        if let (Some(first), Some(second)) = (parts.next(), parts.next())
+            && matches!(
+                first,
+                "services"
+                    | "packages"
+                    | "apps"
+                    | "crates"
+                    | "modules"
+                    | "microservices"
+                    | "backends"
+                    | "frontends"
+                    | "workers"
+                    | "lambdas"
+            )
+        {
+            return format!("{first}/{second}");
+        }
+        String::new()
+    }
+    let mut scoped_auth_prefixes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut same_file_root_auth: HashSet<String> = HashSet::new();
     for f in summaries {
+        let svc_root = auth_prefix_service_root(&f.rel_path);
         for p in &f.route_prefixes {
             if let Some(sub) = p.strip_prefix("__AUTH_PREFIX__:")
                 && !sub.is_empty()
-                && !global_auth_prefixes.iter().any(|x| x == sub)
             {
-                global_auth_prefixes.push(sub.to_string());
+                if sub == "/" {
+                    same_file_root_auth.insert(f.rel_path.clone());
+                } else {
+                    let entry = scoped_auth_prefixes.entry(svc_root.clone()).or_default();
+                    if !entry.iter().any(|x| x == sub) {
+                        entry.push(sub.to_string());
+                    }
+                }
             }
         }
     }
-    if !global_auth_prefixes.is_empty() {
+    if !scoped_auth_prefixes.is_empty() || !same_file_root_auth.is_empty() {
         for idx in graph.node_indices() {
             if graph[idx].kind == SymbolKind::Route
                 && let Some(ref rp) = graph[idx].route_path
-                && global_auth_prefixes
-                    .iter()
-                    .any(|ap| rp == ap || rp.starts_with(&format!("{}/", ap.trim_end_matches('/'))))
             {
-                graph[idx].guards.insert(GuardKind::Auth);
+                let same_file_match = same_file_root_auth.contains(&graph[idx].rel_path);
+                let svc_root = auth_prefix_service_root(&graph[idx].rel_path);
+                let prefix_match = scoped_auth_prefixes.get(&svc_root).is_some_and(|prefixes| {
+                    prefixes.iter().any(|ap| {
+                        rp == ap || rp.starts_with(&format!("{}/", ap.trim_end_matches('/')))
+                    })
+                });
+                if same_file_match || prefix_match {
+                    graph[idx].guards.insert(GuardKind::Auth);
+                }
             }
         }
     }
@@ -1607,6 +1645,9 @@ pub fn solve_guard_lattice_with_slice_mode(
             false
         };
 
+    const MAX_SINKS_PER_ROUTE_RULE: usize = 16;
+    let mut route_rule_sink_counts: HashMap<(usize, &'static str), usize> = HashMap::new();
+
     for idx in graph.node_indices() {
         let vi = idx.index();
         let sym = &graph[idx];
@@ -1616,11 +1657,24 @@ pub fn solve_guard_lattice_with_slice_mode(
         if reachable[vi]
             && let Some(sink_kind) = sym.sink_kind
         {
+            let auth_root_ok = auth_parents.root.get(vi).and_then(|r| *r).is_some_and(|r| {
+                route_rule_sink_counts
+                    .get(&(r.index(), "SMG-AUTH-001"))
+                    .copied()
+                    .unwrap_or(0)
+                    < MAX_SINKS_PER_ROUTE_RULE
+            });
             if !active_guards.contains(GuardKind::Auth)
+                && auth_root_ok
                 && can_improve_witness(&best_by_key, &graph, &auth_parents, idx, "SMG-AUTH-001")
                 && let Some((entry_name, witness)) = reconstruct_witness(&graph, &auth_parents, idx)
                 && !is_public_route(&entry_name, public_routes)
             {
+                if let Some(r) = auth_parents.root[vi] {
+                    *route_rule_sink_counts
+                        .entry((r.index(), "SMG-AUTH-001"))
+                        .or_insert(0) += 1;
+                }
                 let poly_ambig =
                     witness_is_polymorphically_ambiguous(&auth_parents, idx, GuardKind::Auth);
                 let mut reasons = vec![
@@ -1638,8 +1692,8 @@ pub fn solve_guard_lattice_with_slice_mode(
                         rule_id: "SMG-AUTH-001".into(),
                         severity: "HIGH".into(),
                         title: format!("Unauthenticated path to {:?} in `{}`", sink_kind, sym.name),
-                        file: String::new(),
-                        line: 0,
+                        file: sym.rel_path.clone(),
+                        line: sym.line_start,
                         status: "SUSPECT_UNGUARDED".into(),
                         confidence: if poly_ambig {
                             Confidence::Heuristic
@@ -1656,13 +1710,26 @@ pub fn solve_guard_lattice_with_slice_mode(
                 );
             }
 
+            let race_root_ok = lock_parents.root.get(vi).and_then(|r| *r).is_some_and(|r| {
+                route_rule_sink_counts
+                    .get(&(r.index(), "SMG-RACE-001"))
+                    .copied()
+                    .unwrap_or(0)
+                    < MAX_SINKS_PER_ROUTE_RULE
+            });
             if matches!(
                 sink_kind,
                 SinkKind::PaymentMutation | SinkKind::BalanceUpdate
             ) && !active_guards.contains(GuardKind::TxLock)
+                && race_root_ok
                 && can_improve_witness(&best_by_key, &graph, &lock_parents, idx, "SMG-RACE-001")
                 && let Some((entry_name, witness)) = reconstruct_witness(&graph, &lock_parents, idx)
             {
+                if let Some(r) = lock_parents.root[vi] {
+                    *route_rule_sink_counts
+                        .entry((r.index(), "SMG-RACE-001"))
+                        .or_insert(0) += 1;
+                }
                 let poly_ambig =
                     witness_is_polymorphically_ambiguous(&lock_parents, idx, GuardKind::TxLock);
                 let mut reasons = vec![
@@ -1683,8 +1750,8 @@ pub fn solve_guard_lattice_with_slice_mode(
                             "Missing transaction/lock guard before `{}` (Double-Spend Risk)",
                             sym.name
                         ),
-                        file: String::new(),
-                        line: 0,
+                        file: sym.rel_path.clone(),
+                        line: sym.line_start,
                         status: "SUSPECT_UNGUARDED".into(),
                         confidence: if poly_ambig {
                             Confidence::Heuristic
@@ -1897,8 +1964,8 @@ pub fn solve_guard_lattice_with_slice_mode(
                         "Potential IDOR: authenticated resource query in `{}` lacks ownership filter",
                         sym.name
                     ),
-                    file: String::new(),
-                    line: 0,
+                    file: sym.rel_path.clone(),
+                    line: sym.db_crud_line.unwrap_or(sym.line_start),
                     status: "SUSPECT_UNGUARDED".into(),
                     confidence: Confidence::Confirmed,
                     entry_route: entry_name,

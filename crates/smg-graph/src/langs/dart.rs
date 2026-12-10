@@ -2,7 +2,7 @@ use super::{
     ExtractContext, LangProfile, build_analyzed_symbol, extract_param_idents,
     find_first_string_literal, http_verb_from_ident, join_route_prefix, strip_quotes,
 };
-use crate::ast::{ImportRef, SymbolInfo, SymbolKind, node_text, strip_comments};
+use crate::ast::{ImportRef, SymbolInfo, SymbolKind, node_text};
 use tree_sitter::Node;
 
 pub(crate) const PROFILE: LangProfile = LangProfile {
@@ -232,11 +232,12 @@ fn handle_shelf_route(node: Node, ctx: &mut ExtractContext<'_>) -> bool {
 
     let line_start = node.start_position().row + 1;
     let line_end = node.end_position().row + 1;
-    let full_txt = strip_comments(node_text(node, ctx.src));
-    let guards = super::detect_text_guards(&full_txt, ctx.cfg, &PROFILE);
+    let fn_expr_opt = find_function_expression(args);
+    let outer_attr_txt = super::strip_span_from_outer_text(node, fn_expr_opt, ctx.src);
+    let guards = super::detect_text_guards(&outer_attr_txt, ctx.cfg, &PROFILE);
     let sym_id = format!("dart:route:{}:{}", ctx.rel_path, line_start);
 
-    if let Some(fn_expr) = find_function_expression(args) {
+    if let Some(fn_expr) = fn_expr_opt {
         let mut sym = build_analyzed_symbol(
             ctx,
             &PROFILE,
@@ -245,7 +246,7 @@ fn handle_shelf_route(node: Node, ctx: &mut ExtractContext<'_>) -> bool {
             SymbolKind::Route,
             line_start,
             line_end,
-            &full_txt,
+            &outer_attr_txt,
             "",
             Some(fn_expr),
             fn_expr,

@@ -207,34 +207,14 @@ pub fn scan_hybrid_batch2(
         || rel_low.ends_with(".vue")
         || rel_low.ends_with(".svelte");
 
-    let mut in_cfg_test = false;
-    let mut brace_depth: i32 = 0;
-    let mut saw_brace = false;
+    let mut cfg_test_skipper = super::RustCfgTestSkipper::default();
 
     for (idx, &line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
 
-        if is_rust {
-            if !in_cfg_test && trimmed.starts_with("#[cfg(test)]") {
-                in_cfg_test = true;
-                brace_depth = 0;
-                saw_brace = false;
-            }
-            if in_cfg_test {
-                for b in trimmed.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                if saw_brace && brace_depth <= 0 {
-                    in_cfg_test = false;
-                }
-                continue;
-            }
+        if is_rust && cfg_test_skipper.should_skip(line) {
+            continue;
         }
 
         if is_comment_or_meta(trimmed, lang) {
@@ -609,7 +589,6 @@ pub fn scan_hybrid_batch2(
         if let Some(caps) = pbkdf2_weak_re().captures(trimmed)
             && let Ok(iters) = caps[1].parse::<u64>()
             && iters < 100_000
-            && !low.contains("hmac")
             && !low.contains("bcrypt")
         {
             push_dedup(

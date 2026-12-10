@@ -65,6 +65,74 @@ pub fn build_macos_seatbelt_profile_with_extras(
     build_macos_seatbelt_profile_scoped(abs_root, port, extra_ro_paths, extra_ports, None)
 }
 
+/// Recursively discovers `.git` entries and `.env*` files (excluding `.env.example` / `.env.sample`)
+/// up to depth 4 under `abs_root`, returning sorted relative paths `(dirs, files)`.
+pub(crate) fn collect_sensitive_app_paths(abs_root: &Path) -> (Vec<String>, Vec<String>) {
+    fn walk(
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        dirs: &mut Vec<String>,
+        files: &mut Vec<String>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let low = name_str.to_ascii_lowercase();
+            let rel = if rel_prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel_prefix}/{name_str}")
+            };
+            if low == ".git" {
+                if ft.is_dir() {
+                    dirs.push(rel);
+                } else if ft.is_file() {
+                    files.push(rel);
+                }
+                continue;
+            }
+            if (low == ".env" || low.starts_with(".env."))
+                && low != ".env.example"
+                && low != ".env.sample"
+            {
+                if ft.is_file() {
+                    files.push(rel);
+                } else if ft.is_dir() {
+                    dirs.push(rel);
+                }
+                continue;
+            }
+            if ft.is_dir()
+                && !matches!(
+                    low.as_str(),
+                    "node_modules" | "target" | "vendor" | ".venv" | "venv"
+                )
+            {
+                walk(&entry.path(), &rel, depth + 1, dirs, files);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    walk(abs_root, "", 0, &mut dirs, &mut files);
+    dirs.sort();
+    files.sort();
+    (dirs, files)
+}
+
 pub fn build_macos_seatbelt_profile_scoped(
     abs_root: &Path,
     port: u16,
@@ -99,17 +167,35 @@ pub fn build_macos_seatbelt_profile_scoped(
             ));
         }
     }
+    let (sens_dirs, sens_files) = collect_sensitive_app_paths(abs_root);
+    let mut deny_sensitive_clauses = String::new();
+    for rel_dir in &sens_dirs {
+        let p = abs_root.join(rel_dir);
+        deny_sensitive_clauses.push_str(&format!(
+            "(deny file-read* (subpath \"{}\"))\n",
+            escape_sbpl(&p)
+        ));
+    }
+    for rel_file in &sens_files {
+        let p = abs_root.join(rel_file);
+        deny_sensitive_clauses.push_str(&format!(
+            "(deny file-read* (literal \"{}\"))\n",
+            escape_sbpl(&p)
+        ));
+    }
     format!(
         "(version 1)\n\
          (deny default)\n\
          (allow process-exec process-fork signal (target same-sandbox))\n\
          (allow file-read* (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/bin\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\") (subpath \"{root}\"){extra_ro})\n\
+         {deny_sensitive}\
          (allow file-write* {write_clause})\n\
          (allow network-bind (local ip \"localhost:{port}\"){extra_bind})\n\
          (allow network-outbound (remote ip \"localhost:{port}\") (remote ip \"127.0.0.1:{port}\"){extra_out})\n",
         root = escaped_root,
         port = port,
         extra_ro = extra_ro_clauses,
+        deny_sensitive = deny_sensitive_clauses,
         write_clause = write_clause,
         extra_bind = extra_bind_clauses,
         extra_out = extra_out_clauses,
@@ -261,63 +347,13 @@ mod imp {
     /// Masks `/app/.git` and any `/app/.env*` files (except `.env.example`/`.env.sample`)
     /// inside Linux `bwrap` so an untrusted target app cannot exfiltrate repo secrets or git credentials.
     fn mask_sensitive_app_paths(cmd: &mut Command, abs_root: &Path) {
-        fn walk_mask(cmd: &mut Command, dir: &Path, rel_prefix: &str, depth: usize) {
-            if depth > 4 {
-                return;
-            }
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                let low = name_str.to_ascii_lowercase();
-                let container_path = if rel_prefix.is_empty() {
-                    format!("/app/{name_str}")
-                } else {
-                    format!("/app/{rel_prefix}/{name_str}")
-                };
-                if low == ".git" {
-                    if ft.is_dir() {
-                        cmd.args(["--tmpfs", &container_path]);
-                    } else if ft.is_file() {
-                        cmd.args(["--ro-bind", "/dev/null", &container_path]);
-                    }
-                    continue;
-                }
-                if (low == ".env" || low.starts_with(".env."))
-                    && low != ".env.example"
-                    && low != ".env.sample"
-                {
-                    if ft.is_file() {
-                        cmd.args(["--ro-bind", "/dev/null", &container_path]);
-                    } else if ft.is_dir() {
-                        cmd.args(["--tmpfs", &container_path]);
-                    }
-                    continue;
-                }
-                if ft.is_dir()
-                    && !matches!(
-                        low.as_str(),
-                        "node_modules" | "target" | "vendor" | ".venv" | "venv"
-                    )
-                {
-                    let next_prefix = if rel_prefix.is_empty() {
-                        name_str.to_string()
-                    } else {
-                        format!("{rel_prefix}/{name_str}")
-                    };
-                    walk_mask(cmd, &entry.path(), &next_prefix, depth + 1);
-                }
-            }
+        let (dirs, files) = super::collect_sensitive_app_paths(abs_root);
+        for rel in dirs {
+            cmd.args(["--tmpfs", &format!("/app/{rel}")]);
         }
-        walk_mask(cmd, abs_root, "", 0);
+        for rel in files {
+            cmd.args(["--ro-bind", "/dev/null", &format!("/app/{rel}")]);
+        }
     }
 
     fn build_base_bwrap_cmd(bwrap_bin: &Path, abs_root: &Path, port: u16) -> Command {
@@ -1197,16 +1233,12 @@ mod imp {
             "NODE_ENV",
             "test",
         ]);
-        if abs_root.join(".git").exists() {
-            cmd.args(["--tmpfs", "/app/.git"]);
+        let (sens_dirs, sens_files) = super::collect_sensitive_app_paths(&abs_root);
+        for rel in sens_dirs {
+            cmd.args(["--tmpfs", &format!("/app/{rel}")]);
         }
-        if let Ok(entries) = std::fs::read_dir(&abs_root) {
-            for ent in entries.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.starts_with(".env") && ent.path().is_file() {
-                    cmd.args(["--ro-bind", "/dev/null", &format!("/app/{name}")]);
-                }
-            }
+        for rel in sens_files {
+            cmd.args(["--ro-bind", "/dev/null", &format!("/app/{rel}")]);
         }
         if let Some(ref wf) = wsl_finding {
             cmd.args([
@@ -1503,5 +1535,31 @@ mod tests {
             status.success(),
             "Lightweight child must run under 512MB RLIMIT_AS"
         );
+    }
+
+    #[test]
+    fn f601_macos_seatbelt_and_shared_helper_mask_nested_git_and_dotenv() {
+        let root = std::env::temp_dir().join(format!("smg_f601_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("services/api")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join(".env.example"), "SECRET=example").unwrap();
+        std::fs::write(root.join("services/api/.env.local"), "TOKEN=2").unwrap();
+        std::fs::write(root.join("services/api/.git"), "gitdir: ../..").unwrap();
+
+        let (dirs, files) = collect_sensitive_app_paths(&root);
+        assert_eq!(dirs, vec![".git"]);
+        assert_eq!(
+            files,
+            vec![".env", "services/api/.env.local", "services/api/.git"]
+        );
+
+        let sbpl = build_macos_seatbelt_profile(&root, 49123);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(sbpl.contains("(deny file-read* (subpath \""));
+        assert!(sbpl.contains(".git\"))"));
+        assert!(sbpl.contains("services/api/.env.local\"))"));
+        assert!(!sbpl.contains(".env.example"));
     }
 }

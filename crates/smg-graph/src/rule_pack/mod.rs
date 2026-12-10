@@ -152,7 +152,85 @@ fn is_comment_or_doc_line(trimmed: &str, lang: Language) -> bool {
 }
 
 /// Executes unified `OnceLock<RegexSet>` multi-domain checks across web frameworks, cloud/IaC, AI supply chain, and crypto/TLS in one linear pass.
+#[derive(Default)]
+pub(super) struct RustCfgTestSkipper {
+    in_cfg_test: bool,
+    brace_depth: i32,
+    saw_brace: bool,
+}
+
+impl RustCfgTestSkipper {
+    /// Returns `true` when `line` belongs to a `#[cfg(test)]` item/module and should be skipped.
+    /// Correctly exits on out-of-line `#[cfg(test)] mod tests;` declarations and ignores braces
+    /// inside string literals or `//` line comments.
+    pub(super) fn should_skip(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if !self.in_cfg_test && trimmed.starts_with("#[cfg(test)]") {
+            self.in_cfg_test = true;
+            self.brace_depth = 0;
+            self.saw_brace = false;
+        }
+        if !self.in_cfg_test {
+            return false;
+        }
+        let bytes = line.as_bytes();
+        let mut bi = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut saw_semi_outside = false;
+        while bi < bytes.len() {
+            let b = bytes[bi];
+            if esc {
+                esc = false;
+                bi += 1;
+                continue;
+            }
+            if b == b'\\' && in_str {
+                esc = true;
+                bi += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = !in_str;
+                bi += 1;
+                continue;
+            }
+            if !in_str {
+                if b == b'/' && bytes.get(bi + 1) == Some(&b'/') {
+                    break;
+                }
+                if b == b'{' {
+                    self.brace_depth += 1;
+                    self.saw_brace = true;
+                } else if b == b'}' {
+                    self.brace_depth -= 1;
+                    if self.saw_brace && self.brace_depth <= 0 {
+                        self.in_cfg_test = false;
+                        break;
+                    }
+                } else if b == b';' {
+                    saw_semi_outside = true;
+                }
+            }
+            bi += 1;
+        }
+        if self.in_cfg_test && !self.saw_brace && !trimmed.starts_with("#[") && saw_semi_outside {
+            self.in_cfg_test = false;
+        }
+        true
+    }
+}
+
 pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<LocalStaticFinding> {
+    scan_rule_pack_with_sanitizers(rel_path, lang, content, &[])
+}
+
+pub fn scan_rule_pack_with_sanitizers(
+    rel_path: &str,
+    lang: Language,
+    content: &str,
+    custom_sanitizers: &[String],
+) -> Vec<LocalStaticFinding> {
     if smg_core::is_test_source_path(rel_path) {
         return Vec::new();
     }
@@ -180,6 +258,8 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
     let lines: Vec<&str> = content.lines().collect();
     let mut full_low_cache: Option<String> = None;
     let mut findings = Vec::new();
+    let mut in_capabilities = false;
+    let mut capabilities_indent = 0usize;
     let mut in_capabilities_add = false;
     let mut cap_add_indent = 0usize;
 
@@ -256,6 +336,13 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
         {
             let indent = effective_line.len() - effective_line.trim_start().len();
             let low = eff_trimmed.to_ascii_lowercase();
+            if in_capabilities
+                && indent <= capabilities_indent
+                && !eff_trimmed.is_empty()
+                && !eff_trimmed.starts_with('-')
+            {
+                in_capabilities = false;
+            }
             if in_capabilities_add
                 && indent <= cap_add_indent
                 && !eff_trimmed.is_empty()
@@ -263,12 +350,21 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
             {
                 in_capabilities_add = false;
             }
+            if low.starts_with("capabilities:") {
+                in_capabilities = true;
+                capabilities_indent = indent;
+            }
             if low.starts_with("cap_add:") {
                 in_capabilities_add = true;
                 cap_add_indent = indent;
-            } else if low.starts_with("add:") && idx > 0 {
-                let prev = lines[idx - 1].to_ascii_lowercase();
-                if prev.contains("capabilities:")
+            } else if low.starts_with("add:") {
+                let prev = if idx > 0 {
+                    lines[idx - 1].to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                if in_capabilities
+                    || prev.contains("capabilities:")
                     || low.contains("sys_admin")
                     || low.contains("net_admin")
                 {
@@ -301,6 +397,19 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
             }
             if spec.symbol == "k8s_cap_add" && !in_capabilities_add {
                 continue;
+            }
+            if spec.symbol == "mob_ios_ats" {
+                let next_val = lines
+                    .get(idx + 1..(idx + 3).min(lines.len()))
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .find(|l| !l.is_empty());
+                let is_true = line_low.contains("<true/>")
+                    || next_val.as_deref().is_some_and(|v| v.contains("<true/>"));
+                if !is_true {
+                    continue;
+                }
             }
             // React `.tsx`/`.jsx` UI modal prop `requireConfirmation = false` is not an MCP agent config (GAP-82).
             if spec.symbol == "mcp_auto_approve"
@@ -387,7 +496,7 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
         rel_path,
         lang,
         content,
-        &[],
+        custom_sanitizers,
     ));
 
     findings

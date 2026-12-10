@@ -41,6 +41,12 @@ pub fn strip_utf8_bom(s: &str) -> &str {
     s.strip_prefix('\u{FEFF}').unwrap_or(s)
 }
 
+/// Computes the canonical Baseline v2 BLAKE3 hex hash of a whitespace-normalized source line.
+pub fn whitespace_normalized_line_hash(line: &str) -> String {
+    let norm = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    blake3::hash(norm.as_bytes()).to_hex().to_string()
+}
+
 const MAX_TOTAL_CACHED_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +239,11 @@ pub struct ScanSummary {
 pub fn is_generated_file_path(rel_path: &str) -> bool {
     let low = rel_path.replace('\\', "/").to_ascii_lowercase();
     let fname = low.rsplit('/').next().unwrap_or(&low);
+    let under_source_pkg = low
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|seg| matches!(seg, "src" | "lib" | "app" | "internal" | "pkg" | "cmd"));
     fname.ends_with(".pb.go")
         || fname.ends_with("_pb2.py")
         || fname.ends_with("_pb2_grpc.py")
@@ -248,16 +259,14 @@ pub fn is_generated_file_path(rel_path: &str) -> bool {
         || fname.ends_with(".min.cjs")
         || fname.ends_with(".bundle.js")
         || fname.ends_with("-bundle.js")
-        || low.starts_with("dist/")
-        || low.contains("/dist/")
+        || (!under_source_pkg && (low.starts_with("dist/") || low.contains("/dist/")))
         || low.starts_with("build/generated/")
         || low.contains("/generated/")
         || low.starts_with("testvectors/")
         || low.starts_with("testvectors_v1/")
         || low.contains("/testvectors/")
         || low.contains("/testvectors_v1/")
-        || low.starts_with("patches/")
-        || low.contains("/patches/")
+        || (!under_source_pkg && (low.starts_with("patches/") || low.contains("/patches/")))
 }
 
 /// Detects standard compiler/protobuf generated headers or unified diff patches within the first 512 bytes.
@@ -324,7 +333,8 @@ pub fn is_minified_js_content(lang: Language, bytes: &[u8]) -> bool {
     if cur_len > max_line {
         max_line = cur_len;
     }
-    max_line >= 2000 || (sample.len() / lines.max(1)) >= 400
+    let avg_line = sample.len() / lines.max(1);
+    avg_line >= 400 || (lines <= 5 && max_line >= 2000)
 }
 
 fn is_skipped_test_filename(fname: &str) -> bool {
@@ -471,9 +481,65 @@ pub fn is_test_source_path(rel_path: &str) -> bool {
         || fname.ends_with(".poku.tsx")
         || fname.ends_with("_spec.rb")
         || fname.ends_with("_test.rb")
+        || fname.ends_with("test.java")
+        || fname.ends_with("tests.java")
+        || fname.ends_with("test.kt")
+        || fname.ends_with("tests.kt")
+        || fname.ends_with("test.cs")
+        || fname.ends_with("tests.cs")
+        || fname.ends_with("test.php")
+        || fname.ends_with("tests.php")
+        || fname.ends_with("_test.dart")
+        || fname.ends_with("tests.swift")
+        || fname.ends_with("_test.c")
+        || fname.ends_with("_test.cpp")
+        || fname.ends_with("_test.cc")
+        || fname.ends_with("_test.sh")
+        || fname.ends_with(".bats")
         || fname.ends_with(".t.sol")
         || fname.ends_with("mock.sol")
         || fname.ends_with("harness.sol")
+}
+
+/// Audit F1-05: Fast prefix check so test files containing live high-confidence secret
+/// tokens are surfaced for secret scanning while clean test files remain skipped.
+fn test_file_has_live_secret_marker(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.take(64 * 1024).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    const MARKERS: &[&[u8]] = &[
+        b"ghp_",
+        b"gho_",
+        b"ghu_",
+        b"ghs_",
+        b"github_pat_",
+        b"sk_live_",
+        b"rk_live_",
+        b"AKIA",
+        b"ASIA",
+        b"AIza",
+        b"xoxb-",
+        b"xoxp-",
+        b"glpat-",
+        b"npm_",
+        b"pypi-",
+        b"SG.",
+        b"sk-ant-",
+        b"sk-proj-",
+        b"BEGIN RSA PRIVATE KEY",
+        b"BEGIN OPENSSH PRIVATE KEY",
+        b"BEGIN EC PRIVATE KEY",
+        b"BEGIN PRIVATE KEY",
+        b"BEGIN PGP PRIVATE KEY BLOCK",
+    ];
+    MARKERS
+        .iter()
+        .any(|m| buf.windows(m.len()).any(|w| w == *m))
 }
 
 fn should_visit_entry(
@@ -500,7 +566,10 @@ fn should_visit_entry(
     ) {
         return false;
     }
-    if !include_tests && matches!(name.as_ref(), "__tests__" | "testdata") {
+    if !include_tests
+        && matches!(name.as_ref(), "__tests__" | "testdata")
+        && entry.file_type().is_some_and(|ft| ft.is_dir())
+    {
         return false;
     }
     if let Ok(rel) = entry.path().strip_prefix(root) {
@@ -621,7 +690,10 @@ pub fn scan_repository_with_options(
         total_seen.fetch_add(1, Ordering::Relaxed);
         let path = entry.path();
         let fname = entry.file_name().to_string_lossy();
-        if !include_tests && is_skipped_test_filename(&fname) {
+        if !include_tests
+            && is_skipped_test_filename(&fname)
+            && !test_file_has_live_secret_marker(path)
+        {
             skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -767,8 +839,10 @@ pub fn scan_repository_with_options(
                     return None;
                 }
                 if !include_generated
-                    && language != Language::Manifest
-                    && (has_generated_header(&bytes) || is_minified_js_content(language, &bytes))
+                    && ((language != Language::Manifest
+                        && language != Language::Config
+                        && has_generated_header(&bytes))
+                        || is_minified_js_content(language, &bytes))
                 {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -892,7 +966,10 @@ pub fn scan_repository_metadata_signature_with_options(
         }
         let path = entry.path();
         let fname = entry.file_name().to_string_lossy();
-        if !include_tests && is_skipped_test_filename(&fname) {
+        if !include_tests
+            && is_skipped_test_filename(&fname)
+            && !test_file_has_live_secret_marker(path)
+        {
             continue;
         }
         if let Some(lang) = Language::from_path(path)
@@ -1020,6 +1097,23 @@ mod tests {
             .expect("pyproject.toml must be indexed");
         assert_eq!(pyproj.language, Language::Manifest);
 
+        // Audit F1-02: single long line (e.g. inline SVG) must not mark formatted JS as minified
+        let mut formatted_js = String::from("const svg = '");
+        formatted_js.push_str(&"A".repeat(2100));
+        formatted_js.push_str("';\n");
+        for i in 0..120 {
+            formatted_js.push_str(&format!("const v{i} = {i};\n"));
+        }
+        assert!(
+            !is_minified_js_content(Language::JavaScript, formatted_js.as_bytes()),
+            "Formatted JS file with one long line must not be dropped as minified"
+        );
+        let real_minified = format!("/* license */\n{}\n", "a();".repeat(1500));
+        assert!(
+            is_minified_js_content(Language::JavaScript, real_minified.as_bytes()),
+            "True minified bundle must still be detected"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1027,7 +1121,7 @@ mod tests {
     fn test_scanner_skips_generated_stubs_by_default_with_override() {
         let tmp = std::env::temp_dir().join(format!("smg_gen_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("src/patches")).unwrap();
         fs::write(tmp.join("src/api.pb.go"), "package api\nfunc Call() {}\n").unwrap();
         fs::write(
             tmp.join("src/custom_gen.go"),
@@ -1035,10 +1129,21 @@ mod tests {
         )
         .unwrap();
         fs::write(tmp.join("src/app.ts"), "export const x = 1;\n").unwrap();
+        fs::write(tmp.join("src/patches/hotfix.py"), "x = 1\n").unwrap();
+        fs::write(
+            tmp.join("config.yaml"),
+            "# @generated by helm - do not edit\ntoken: abc\n",
+        )
+        .unwrap();
 
         let cfg = ShellMindGuardConfig::default();
         let def_res = scan_repository(&tmp, &cfg).unwrap();
         let rels: Vec<&str> = def_res.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(rels.contains(&"src/patches/hotfix.py"));
+        assert!(rels.contains(&"config.yaml"));
+        assert!(is_generated_file_path("patches/001.patch"));
+        assert!(is_generated_file_path("dist/bundle.js"));
+        assert!(!is_generated_file_path("src/patches/hotfix.py"));
         assert!(rels.contains(&"src/app.ts"));
         assert!(!rels.contains(&"src/api.pb.go"));
         assert!(!rels.contains(&"src/custom_gen.go"));

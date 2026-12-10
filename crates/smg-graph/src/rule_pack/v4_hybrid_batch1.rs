@@ -210,9 +210,7 @@ pub(crate) fn scan_hybrid_batch1(
     let is_rust = lang == Language::Rust;
     let is_code = !matches!(lang, Language::Config | Language::Hcl);
 
-    let mut in_cfg_test = false;
-    let mut brace_depth: i32 = 0;
-    let mut saw_brace = false;
+    let mut cfg_test_skipper = super::RustCfgTestSkipper::default();
 
     // File-level flags for multi-line structural rules
     let is_gh_workflow = rel_low.contains(".github/workflows/")
@@ -474,26 +472,8 @@ pub(crate) fn scan_hybrid_batch1(
             }
         }
 
-        if is_rust {
-            if !in_cfg_test && trimmed.starts_with("#[cfg(test)]") {
-                in_cfg_test = true;
-                brace_depth = 0;
-                saw_brace = false;
-            }
-            if in_cfg_test {
-                for b in trimmed.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                if saw_brace && brace_depth <= 0 {
-                    in_cfg_test = false;
-                }
-                continue;
-            }
+        if is_rust && cfg_test_skipper.should_skip(line) {
+            continue;
         }
 
         if is_comment(trimmed, lang)

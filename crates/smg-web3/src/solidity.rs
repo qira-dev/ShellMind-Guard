@@ -1,6 +1,5 @@
 use crate::context::{
-    EvmSlotEntry, StateVarSpec, Web3Context, abi_selector, pack_storage_vars_with_defs,
-    pack_storage_vars_with_structs,
+    EvmSlotEntry, StateVarSpec, Web3Context, abi_selector, pack_storage_vars_with_structs,
 };
 use crate::evm_oracle::{
     check_amm_spot_skew_bps, probe_compiled_reentrancy_in_revm, probe_compiled_selector_unauth,
@@ -79,6 +78,7 @@ pub struct ParsedContract {
     pub custom_auth_modifiers: HashSet<String>,
     pub custom_lock_modifiers: HashSet<String>,
     pub local_enums: HashSet<String>,
+    pub struct_slot_sizes: HashMap<String, u64>,
     pub functions: Vec<ParsedFunction>,
     pub has_erc7201_struct: bool,
     pub has_erc7201_namespace: bool,
@@ -569,6 +569,18 @@ fn has_caller_auth_tokens(text: &str) -> bool {
         if !has_sender {
             continue;
         }
+        // Exclude tautological zero-address checks (`require(msg.sender != address(0))`)
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_tautological_zero_addr = (compact.contains("msg.sender!=address(0)")
+            || compact.contains("msg.sender==address(0)")
+            || compact.contains("address(0)!=msg.sender")
+            || compact.contains("address(0)==msg.sender")
+            || compact.contains("_msgsender()!=address(0)")
+            || compact.contains("_msgsender()==address(0)"))
+            && !compact.contains("&&");
+        if is_tautological_zero_addr {
+            continue;
+        }
         // Require `msg.sender` to participate in a condition, comparison, or access mapping check
         if s.contains("==")
             || s.contains("!=")
@@ -749,6 +761,7 @@ pub fn parse_solidity_file_with_bases(
         let mut linearized_vars = Vec::new();
         let mut merged_enums = file_enums.clone();
         merged_enums.extend(c.local_enums.iter().cloned());
+        let mut merged_struct_sizes = c.struct_slot_sizes.clone();
         for base_name in &ordered_bases {
             if let Some(base_c) = lookup_base(base_name) {
                 for sv in &base_c.state_vars {
@@ -764,6 +777,9 @@ pub fn parse_solidity_file_with_bases(
                 c.custom_lock_modifiers
                     .extend(base_c.custom_lock_modifiers.iter().cloned());
                 merged_enums.extend(base_c.local_enums.iter().cloned());
+                for (sname, slots) in &base_c.struct_slot_sizes {
+                    merged_struct_sizes.entry(sname.clone()).or_insert(*slots);
+                }
             }
         }
         for sv in &c.state_vars {
@@ -775,13 +791,15 @@ pub fn parse_solidity_file_with_bases(
             linearized_vars.iter().map(|v| v.name.clone()).collect();
         c.state_vars = linearized_vars;
         c.local_enums = merged_enums;
-        c.packed_slots = pack_storage_vars_with_defs(
+        c.struct_slot_sizes = merged_struct_sizes;
+        c.packed_slots = pack_storage_vars_with_structs(
             &c.name,
             rel_path,
             &c.state_vars,
             0,
             &c.local_enums,
             &file_contract_types,
+            &c.struct_slot_sizes,
         );
         // Re-extract child functions with inherited base state_vars so CEI/view reentrancy catches inherited storage writes
         let updated = extract_contract(
@@ -1149,6 +1167,7 @@ fn extract_contract(
         custom_auth_modifiers,
         custom_lock_modifiers,
         local_enums,
+        struct_slot_sizes,
         functions,
         has_erc7201_struct,
         has_erc7201_namespace,

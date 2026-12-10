@@ -121,6 +121,8 @@ pub fn scan_web3_repo_with_options(
         .filter_map(|f| read_indexed_text(f).map(|t| (f.rel_path.clone(), t)))
         .collect();
     let solana_ws_ctx = collect_solana_workspace_context(&solana_sources);
+    let workspace_contract_names: std::collections::HashSet<String> =
+        workspace_sol_bases.keys().cloned().collect();
 
     for f in files {
         let Some(text) = read_indexed_text(f) else {
@@ -159,9 +161,11 @@ pub fn scan_web3_repo_with_options(
                                 && func.name != "receive"
                                 && matches!(func.visibility.as_str(), "external" | "public")
                             {
-                                let sig = ultra_web3::canonical_abi_signature(
+                                let sig = ultra_web3::canonical_abi_signature_with_defs(
                                     &func.name,
                                     &func.params_text,
+                                    &c.local_enums,
+                                    &workspace_contract_names,
                                 );
                                 workspace_facet_sigs.push((
                                     c.name.clone(),

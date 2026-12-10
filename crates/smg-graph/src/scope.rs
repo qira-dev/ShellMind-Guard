@@ -369,6 +369,120 @@ fn has_direct_tainted_unsanitized_wrap(rhs_txt: &str) -> bool {
     (low.contains("${") || rhs_txt.contains('+')) && has_taint_source_expr(rhs_txt)
 }
 
+fn split_top_level_plus(expr: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'+' if depth == 0 => {
+                parts.push(expr[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(expr[start..].trim());
+    parts
+}
+
+fn is_plain_string_literal_chunk(s: &str) -> bool {
+    let t = s.trim();
+    (t.len() >= 2 && t.starts_with('"') && t.ends_with('"'))
+        || (t.len() >= 2 && t.starts_with('\'') && t.ends_with('\''))
+        || (t.len() >= 2 && t.starts_with('`') && t.ends_with('`') && !t.contains("${"))
+}
+
+fn is_safe_jsx_html_expr(expr: &str, scope: &FileScopeTable) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('?') || trimmed.contains("||") || trimmed.contains("&&") {
+        return false;
+    }
+    // Plain identifier backed by prior sanitizer assignment.
+    if trimmed
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '\u{24}')
+    {
+        return scope.xss_sanitized_vars.contains(trimmed);
+    }
+    if is_plain_string_literal_chunk(trimmed) {
+        return true;
+    }
+    // Audit F2A-01: For `+` concatenations, every non-literal operand must itself be sanitized.
+    let plus_parts = split_top_level_plus(trimmed);
+    if plus_parts.len() > 1 {
+        let mut saw_sanitized = false;
+        for part in plus_parts {
+            if part.is_empty() || is_plain_string_literal_chunk(part) {
+                continue;
+            }
+            if !is_safe_jsx_html_expr(part, scope) {
+                return false;
+            }
+            saw_sanitized = true;
+        }
+        return saw_sanitized;
+    }
+    // For template literals with `${...}`, every interpolation must itself be sanitized.
+    if trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.contains("${") {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut rest = inner;
+        let mut saw_sanitized = false;
+        while let Some(pos) = rest.find("${") {
+            let after = &rest[pos + 2..];
+            let mut depth = 1usize;
+            let mut end = None;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end_idx) = end else {
+                return false;
+            };
+            let sub = after[..end_idx].trim();
+            if !is_safe_jsx_html_expr(sub, scope) {
+                return false;
+            }
+            saw_sanitized = true;
+            rest = &after[end_idx + 1..];
+        }
+        return saw_sanitized;
+    }
+    let expr_low = trimmed.to_ascii_lowercase();
+    has_non_negated_xss_sanitizer(&expr_low) && !has_direct_tainted_unsanitized_wrap(trimmed)
+}
+
 /// Checks if a React `dangerouslySetInnerHTML={{ __html: expr }}` attribute passes
 /// either an inline sanitizer call or a variable tracked as sanitized in [`FileScopeTable`].
 pub fn is_safe_jsx_html_attribute(attr_text: &str, scope: &FileScopeTable) -> bool {
@@ -379,23 +493,7 @@ pub fn is_safe_jsx_html_attribute(attr_text: &str, scope: &FileScopeTable) -> bo
             .trim();
         let expr = after.trim_end_matches('}').trim();
         if !expr.is_empty() {
-            let expr_low = expr.to_ascii_lowercase();
-            let has_untrusted_branch_op =
-                expr.contains('?') || expr.contains("||") || expr.contains("&&");
-            if !has_untrusted_branch_op
-                && has_non_negated_xss_sanitizer(&expr_low)
-                && !has_direct_tainted_unsanitized_wrap(expr)
-            {
-                return true;
-            }
-            // Match plain identifier (`__html: clean`) backed by prior sanitizer assignment.
-            if expr
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '\u{24}')
-                && scope.xss_sanitized_vars.contains(expr)
-            {
-                return true;
-            }
+            return is_safe_jsx_html_expr(expr, scope);
         }
     }
     false
@@ -457,6 +555,19 @@ function renderBio(req: any) {
         ));
         assert!(!is_safe_jsx_html_attribute(
             "dangerouslySetInnerHTML={{ __html: mutable }}",
+            &scope
+        ));
+        // Audit F2A-01: partial sanitization concatenated with an unsanitized local var must be rejected
+        assert!(!is_safe_jsx_html_attribute(
+            r#"dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize("ok") + raw }}"#,
+            &scope
+        ));
+        assert!(!is_safe_jsx_html_attribute(
+            r#"dangerouslySetInnerHTML={{ __html: `${DOMPurify.sanitize("ok")}${raw}` }}"#,
+            &scope
+        ));
+        assert!(is_safe_jsx_html_attribute(
+            r#"dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize("ok") + "<b>hi</b>" }}"#,
             &scope
         ));
     }

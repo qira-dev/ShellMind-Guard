@@ -915,12 +915,26 @@ fn scan_zipslip_patterns(
     let low_all = cleaned.to_ascii_lowercase();
     let lines: Vec<&str> = cleaned.lines().collect();
     let has_local_path_containment = |win_low: &str| -> bool {
-        win_low.contains("commonpath")
-            || win_low.contains("getcanonicalpath")
-            || win_low.contains("..\" in ")
+        let has_dotdot_check = win_low.contains("..\" in ")
             || win_low.contains("..' in ")
             || win_low.contains("contains(\"..\")")
-            || win_low.contains("contains('..')")
+            || win_low.contains("contains('..')");
+        let has_abs_and_member_check = (win_low.contains("isabs(")
+            || win_low.contains("is_absolute(")
+            || win_low.contains("isabsolute(")
+            || win_low.contains("startswith(\"/\")")
+            || win_low.contains("startswith('/')")
+            || win_low.contains("starts_with('/')")
+            || win_low.contains("starts_with(\"/\")"))
+            && (win_low.contains("member")
+                || win_low.contains("entry")
+                || win_low.contains("filename")
+                || win_low.contains("namelist")
+                || win_low.contains("infolist")
+                || win_low.contains("header"));
+        win_low.contains("commonpath")
+            || win_low.contains("getcanonicalpath")
+            || (has_dotdot_check && has_abs_and_member_check)
             || win_low.contains("filepath.islocal(")
             || win_low.contains("filter=\"data\"")
             || win_low.contains("filter='data'")

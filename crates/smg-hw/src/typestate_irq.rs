@@ -1089,7 +1089,7 @@ fn analyze_single_hw_function(
             }
         }
     }
-    let mut first_ext_load: Option<(String, String, usize, bool)> = None; // (ptr, field, line, is_cond)
+    let mut checked_ext_loads: Vec<(String, String, usize)> = Vec::new(); // (ptr, field, line)
 
     // Pre-scan secret key allocation for per-buffer scope-exit zeroize check
     let mut secret_key_bufs: Vec<(String, usize)> = Vec::new();
@@ -2051,11 +2051,22 @@ fn analyze_single_hw_function(
             && !trimmed.contains('&')
             && !low.contains("if (")
             && !low.contains("if(")
-            && !positive_guards.iter().any(|g| trimmed.contains(g))
         {
             let region_cap = ctx
                 .memory_regions
                 .iter()
+                .filter(|r| {
+                    let rn = r.name.to_ascii_lowercase();
+                    !rn.contains("flash")
+                        && !rn.contains("sram")
+                        && !rn.contains("sdram")
+                        && !rn.contains("psram")
+                        && !rn.contains("rom")
+                        && !rn.contains("itcm")
+                        && !rn.contains("dtcm")
+                        && !rn.contains("ccm")
+                        && rn != "ram"
+                })
                 .map(|r| r.size)
                 .max()
                 .unwrap_or(0x400);
@@ -2071,7 +2082,9 @@ fn analyze_single_hw_function(
                 });
             let idx_iv = idx_var
                 .and_then(|v| lookup_interval(v, &intervals))
-                .unwrap_or_else(|| WrappedInterval::from_u64_bounds(0, 65535, width_bits));
+                .unwrap_or_else(|| {
+                    WrappedInterval::from_u64_bounds(0, u32::MAX as u64, width_bits)
+                });
             if bv_solver
                 .check_bounds_violation(idx_iv, region_cap / 4, false)
                 .is_some()
@@ -2286,37 +2299,36 @@ fn analyze_single_hw_function(
                         || low.contains("kmalloc")
                         || low.contains("alloc")
                         || low.contains("dma");
-                    match &first_ext_load {
-                        None => {
-                            first_ext_load = Some((ep.clone(), curr_field, ln, is_cond));
+                    if let Some((_, _, prev_ln)) =
+                        checked_ext_loads
+                            .iter()
+                            .find(|(prev_p, prev_field, prev_ln)| {
+                                aliases.same_alias(prev_p, ep)
+                                    && ln > *prev_ln
+                                    && (prev_field == &curr_field || is_sink)
+                            })
+                    {
+                        if let Some(hit) = mk_hw_finding(
+                            "SMG-HW-TOCTOU",
+                            "HIGH",
+                            SoundinessTier::Likely,
+                            format!(
+                                "Double-Fetch TOCTOU: untrusted DMA/__user pointer `{}` loaded at line {} (checked) and re-fetched at line {} without local snapshot",
+                                ep, prev_ln, ln
+                            ),
+                            rel_path,
+                            ln,
+                            fn_name,
+                            SinkKind::ConcurrencyHazard,
+                            GuardKind::TxLock,
+                            "Read untrusted DMA / `__user` headers once via `copy_from_user` or `READ_ONCE` into a local kernel variable before validating and allocating/copying.",
+                        ) {
+                            findings.push(hit);
                         }
-                        Some((prev_p, prev_field, prev_ln, prev_cond))
-                            if aliases.same_alias(prev_p, ep)
-                                && ln > *prev_ln
-                                && ((*prev_cond && prev_field == &curr_field)
-                                    || (*prev_cond && is_sink)) =>
-                        {
-                            if let Some(hit) = mk_hw_finding(
-                                "SMG-HW-TOCTOU",
-                                "HIGH",
-                                SoundinessTier::Likely,
-                                format!(
-                                    "Double-Fetch TOCTOU: untrusted DMA/__user pointer `{}` loaded at line {} (checked) and re-fetched at line {} without local snapshot",
-                                    ep, prev_ln, ln
-                                ),
-                                rel_path,
-                                ln,
-                                fn_name,
-                                SinkKind::ConcurrencyHazard,
-                                GuardKind::TxLock,
-                                "Read untrusted DMA / `__user` headers once via `copy_from_user` or `READ_ONCE` into a local kernel variable before validating and allocating/copying.",
-                            ) {
-                                findings.push(hit);
-                            }
-                            first_ext_load = None;
-                            break;
-                        }
-                        _ => {}
+                        checked_ext_loads.clear();
+                        break;
+                    } else if is_cond {
+                        checked_ext_loads.push((ep.clone(), curr_field, ln));
                     }
                 }
             }

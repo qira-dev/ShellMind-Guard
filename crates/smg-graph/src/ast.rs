@@ -550,9 +550,6 @@ pub fn parse_file_ast_with_hash(
     } else {
         crate::secrets_config::scan_secrets_and_config(&file.rel_path, source)
     };
-    if !is_scanner_rule_cfg {
-        apply_declarative_custom_rules(&file.rel_path, source, cfg, &mut static_findings);
-    }
     if !is_scanner_rule_cfg && !matches!(file.language, Language::Solidity | Language::Move) {
         static_findings.extend(crate::infra_dos::scan_infra_dos_crypto_and_queues(
             &file.rel_path,
@@ -564,7 +561,12 @@ pub fn parse_file_ast_with_hash(
             file.language,
             source,
         ));
-        for pf in crate::rule_pack::scan_rule_pack(&file.rel_path, file.language, source) {
+        for pf in crate::rule_pack::scan_rule_pack_with_sanitizers(
+            &file.rel_path,
+            file.language,
+            source,
+            &cfg.custom_sanitizers.names,
+        ) {
             let already_covered = static_findings.iter().any(|x| {
                 (x.line == pf.line
                     && (x.rule_id == pf.rule_id
@@ -594,6 +596,12 @@ pub fn parse_file_ast_with_hash(
     }
     if matches!(file.language, Language::Config | Language::Manifest) {
         static_findings.extend(crate::phase9::scan_mobile_config(&file.rel_path, source));
+    }
+    // Audit F2A-04: Run declarative `[custom_sanitizers]` / `[custom_sinks]` / `[custom_secrets]`
+    // AFTER all static scanners so user-configured sanitizers cover infra_dos, protocols_ai,
+    // rule_pack, deps, sql, and mobile_config findings as well as secrets_config.
+    if !is_scanner_rule_cfg {
+        apply_declarative_custom_rules(&file.rel_path, source, cfg, &mut static_findings);
     }
 
     if matches!(

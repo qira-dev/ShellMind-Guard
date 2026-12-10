@@ -70,6 +70,7 @@ pub(crate) struct ScanRunOptions<'a> {
     pub sandbox_tls: bool,
     pub mock_shims: bool,
     pub cgroup_v2: bool,
+    pub profile: Option<smg_core::ScanProfile>,
 }
 
 pub(crate) struct ScanOutcome {
@@ -607,8 +608,31 @@ pub(crate) fn execute_scan_pipeline_full(
         apply_verification_statuses(&mut all_findings, &ver_map);
     }
 
-    if let Some(min_conf) = opts.min_confidence {
+    let effective_min_conf = opts.min_confidence.or_else(|| {
+        let thresh = cfg.scan.min_confidence;
+        if thresh >= 0.85 {
+            Some(Confidence::Proven)
+        } else if thresh >= 0.50 {
+            Some(Confidence::Confirmed)
+        } else if thresh > 0.0 {
+            Some(Confidence::Heuristic)
+        } else {
+            None
+        }
+    });
+    if let Some(min_conf) = effective_min_conf {
         graph_res.findings.retain(|f| f.confidence >= min_conf);
+    }
+
+    let effective_profile = opts.profile.unwrap_or(cfg.scan.profile);
+    if effective_profile == smg_core::ScanProfile::Core {
+        graph_res.findings.retain(|f| {
+            smg_core::rule_enabled_in_profile(&f.rule_id, effective_profile)
+                || (pqc_compliance
+                    && (f.rule_id.starts_with("SMG-PQC-")
+                        || f.rule_id == "SMG-TLS-PQC-READY"
+                        || f.rule_id == "SMG-ELF-QUANTUM-VULN"))
+        });
     }
 
     persist_scan_findings(&mut store, delta.scan_id, &all_findings, &verified_list)?;
@@ -693,22 +717,52 @@ pub(crate) fn resolve_finding_for_replay(
     let deep_findings = collect_deep_schema_findings(&graph_res);
     let mut findings = graph_res.findings;
     findings.extend(deep_findings);
-    findings
-        .iter()
-        .find(|f| f.id.eq_ignore_ascii_case(finding_id))
-        .or_else(|| {
-            findings
-                .iter()
-                .find(|f| f.rule_id.eq_ignore_ascii_case(finding_id))
-        })
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Finding '{}' not found in current source of {}",
-                finding_id,
-                path.display()
-            )
-        })
+    let find_match = |list: &[LatticeFinding]| -> Option<LatticeFinding> {
+        list.iter()
+            .find(|f| f.id.eq_ignore_ascii_case(finding_id))
+            .or_else(|| {
+                list.iter()
+                    .find(|f| f.rule_id.eq_ignore_ascii_case(finding_id))
+            })
+            .cloned()
+    };
+    if let Some(hit) = find_match(&findings) {
+        return Ok(hit);
+    }
+
+    // Fallback: invoke frontier scanners (Web3, HW, PQC, AI model artifacts) so `smg replay`
+    // and `smg explain` can resolve frontier finding IDs and rule IDs too.
+    let mut frontier_findings: Vec<LatticeFinding> = Vec::new();
+    let ai_hits = smg_graph::scan_repo_ai_model_artifacts(path);
+    smg_graph::append_local_static_findings(&mut frontier_findings, &ai_hits);
+    #[cfg(feature = "web3")]
+    {
+        let web3_hits =
+            smg_web3::scan_web3_repo_with_options(path, &summary.files, true, cfg.scan.deep_audit);
+        smg_graph::append_local_static_findings(&mut frontier_findings, &web3_hits);
+    }
+    #[cfg(feature = "hw")]
+    {
+        let hw_hits = smg_hw::scan_hardware_repo_with_threads(
+            path,
+            &summary.files,
+            true,
+            cfg.scan.max_threads.max(1),
+        );
+        smg_graph::append_local_static_findings(&mut frontier_findings, &hw_hits);
+    }
+    #[cfg(feature = "pqc")]
+    {
+        let pqc_res = smg_pqc::scan_pqc_repo(path, &summary.files, 3);
+        smg_graph::append_local_static_findings(&mut frontier_findings, &pqc_res.findings);
+    }
+    find_match(&frontier_findings).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Finding '{}' not found in current source of {}",
+            finding_id,
+            path.display()
+        )
+    })
 }
 
 /// Appends one non-secret audit ledger event to `.shellmind-guard/audit-history.jsonl`
@@ -841,6 +895,7 @@ pub(crate) fn verify_patch_apply_check(
                 sandbox_tls: params.probe_cfg.use_tls,
                 mock_shims: params.probe_cfg.mock_shims,
                 cgroup_v2: params.probe_cfg.use_cgroup_v2,
+                profile: Some(smg_core::ScanProfile::Strict),
             },
             None,
             false,

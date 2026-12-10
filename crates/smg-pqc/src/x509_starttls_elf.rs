@@ -4,7 +4,7 @@
 use smg_graph::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Summary of an inspected X.509 DER certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,100 +25,342 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Returns the current UTC `(year, month, day)` using Howard Hinnant's civil-from-days formula.
+pub fn current_utc_ymd() -> (u32, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year.max(1970) as u32, m as u32, d as u32)
+}
+
+fn parse_asn1_time_ymd(tag: u8, val: &[u8]) -> Option<(u32, u32, u32)> {
+    if tag == 0x17
+        && val.len() == 13
+        && val[12] == b'Z'
+        && val[..12].iter().all(|b| b.is_ascii_digit())
+    {
+        let yy = ((val[0] - b'0') as u32) * 10 + ((val[1] - b'0') as u32);
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        let month = ((val[2] - b'0') as u32) * 10 + ((val[3] - b'0') as u32);
+        let day = ((val[4] - b'0') as u32) * 10 + ((val[5] - b'0') as u32);
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some((year, month, day));
+        }
+    } else if tag == 0x18
+        && val.len() == 15
+        && val[14] == b'Z'
+        && val[..14].iter().all(|b| b.is_ascii_digit())
+    {
+        let year = std::str::from_utf8(&val[..4]).ok()?.parse::<u32>().ok()?;
+        let month = ((val[4] - b'0') as u32) * 10 + ((val[5] - b'0') as u32);
+        let day = ((val[6] - b'0') as u32) * 10 + ((val[7] - b'0') as u32);
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some((year, month, day));
+        }
+    }
+    None
+}
+
+struct StructuredX509Fields {
+    sig_oids: Vec<Vec<u8>>,
+    not_after: Option<(u32, u32, u32)>,
+    has_san_extension: bool,
+    has_wildcard_san: bool,
+    has_ct_sct_extension: bool,
+    has_ocsp_must_staple: bool,
+}
+
+/// Walks an RFC 5280 ASN.1 DER `Certificate` (`TBSCertificate.signature`, `Validity`,
+/// `[3] Extensions`, and outer `signatureAlgorithm`) using `read_der_tlv` so OIDs or
+/// timestamps appearing inside Subject/Issuer names, custom extensions, or signature bytes
+/// cannot spoof signature algorithms, extensions, or expiry.
+fn parse_structured_x509_der(der: &[u8]) -> Option<StructuredX509Fields> {
+    const OID_SAN_VAL: &[u8] = &[0x55, 0x1D, 0x11];
+    const OID_CT_SCT_VAL: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02];
+    const OID_OCSP_MUST_STAPLE_VAL: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18];
+
+    let (0x30, cert_body, _) = crate::x509::read_der_tlv(der)? else {
+        return None;
+    };
+    let (0x30, mut tbs, after_tbs) = crate::x509::read_der_tlv(cert_body)? else {
+        return None;
+    };
+
+    let mut sig_oids: Vec<Vec<u8>> = Vec::new();
+    // Optional outer signatureAlgorithm SEQUENCE
+    if let Some((0x30, outer_alg, _)) = crate::x509::read_der_tlv(after_tbs)
+        && let Some((0x06, oid_val, _)) = crate::x509::read_der_tlv(outer_alg)
+    {
+        sig_oids.push(oid_val.to_vec());
+    }
+
+    // TBSCertificate:
+    //   [0] EXPLICIT version OPTIONAL
+    if let Some((0xA0, _, rest)) = crate::x509::read_der_tlv(tbs) {
+        tbs = rest;
+    }
+    //   serialNumber INTEGER (0x02)
+    let (0x02, _, tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    //   signature AlgorithmIdentifier SEQUENCE (0x30)
+    let (0x30, tbs_sig_alg, tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    if let Some((0x06, oid_val, _)) = crate::x509::read_der_tlv(tbs_sig_alg) {
+        sig_oids.push(oid_val.to_vec());
+    }
+    //   issuer Name SEQUENCE (0x30)
+    let (0x30, _, tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    //   validity Validity SEQUENCE (0x30)
+    let (0x30, validity_body, tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    let mut not_after = None;
+    if let Some((t1, v1, after_nb)) = crate::x509::read_der_tlv(validity_body) {
+        if let Some((t2, v2, _)) = crate::x509::read_der_tlv(after_nb) {
+            not_after = parse_asn1_time_ymd(t2, v2);
+        } else {
+            not_after = parse_asn1_time_ymd(t1, v1);
+        }
+    }
+    //   subject Name SEQUENCE (0x30)
+    let (0x30, _, tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    //   subjectPublicKeyInfo SEQUENCE (0x30)
+    let (0x30, spki_body, mut tbs) = crate::x509::read_der_tlv(tbs)? else {
+        return None;
+    };
+    if let Some((0x30, spki_alg, _)) = crate::x509::read_der_tlv(spki_body)
+        && let Some((0x06, oid_val, _)) = crate::x509::read_der_tlv(spki_alg)
+    {
+        sig_oids.push(oid_val.to_vec());
+    }
+
+    //   optional [1], [2], [3] EXPLICIT Extensions (0xA3)
+    let mut has_san_extension = false;
+    let mut has_wildcard_san = false;
+    let mut has_ct_sct_extension = false;
+    let mut has_ocsp_must_staple = false;
+
+    while let Some((tag, val, rest)) = crate::x509::read_der_tlv(tbs) {
+        tbs = rest;
+        if tag == 0xA3
+            && let Some((0x30, mut ext_list, _)) = crate::x509::read_der_tlv(val)
+        {
+            while let Some((0x30, ext_body, next_ext)) = crate::x509::read_der_tlv(ext_list) {
+                ext_list = next_ext;
+                let Some((0x06, ext_oid, mut ext_rest)) = crate::x509::read_der_tlv(ext_body)
+                else {
+                    continue;
+                };
+                if ext_oid == OID_SAN_VAL {
+                    has_san_extension = true;
+                    if let Some((0x01, _, after_crit)) = crate::x509::read_der_tlv(ext_rest) {
+                        ext_rest = after_crit;
+                    }
+                    if let Some((0x04, octets, _)) = crate::x509::read_der_tlv(ext_rest)
+                        && let Some((0x30, mut gen_names, _)) = crate::x509::read_der_tlv(octets)
+                    {
+                        while let Some((gn_tag, gn_val, gn_next)) =
+                            crate::x509::read_der_tlv(gen_names)
+                        {
+                            if gn_tag == 0x82
+                                && !gn_val.is_empty()
+                                && gn_val.iter().all(|b| b.is_ascii_graphic())
+                                && let Ok(s) = std::str::from_utf8(gn_val)
+                                && s.starts_with("*.")
+                            {
+                                has_wildcard_san = true;
+                            }
+                            gen_names = gn_next;
+                        }
+                    }
+                } else if ext_oid == OID_CT_SCT_VAL {
+                    has_ct_sct_extension = true;
+                } else if ext_oid == OID_OCSP_MUST_STAPLE_VAL {
+                    has_ocsp_must_staple = true;
+                }
+            }
+        }
+    }
+
+    Some(StructuredX509Fields {
+        sig_oids,
+        not_after,
+        has_san_extension,
+        has_wildcard_san,
+        has_ct_sct_extension,
+        has_ocsp_must_staple,
+    })
+}
+
 /// Inspects a raw ASN.1 DER-encoded X.509 certificate for weak signatures (MD5/SHA-1),
-/// NIST PQC signature OIDs (ML-DSA / SLH-DSA), SAN presence/wildcards, and expiry against `current_year`.
+/// NIST PQC signature OIDs (ML-DSA / SLH-DSA), SAN presence/wildcards, and expiry against `current_year`
+/// (using exact UTC `(year, month, day)` when `current_year` matches the current UTC year).
 pub fn inspect_x509_der(
     rel_path: &str,
     der: &[u8],
     current_year: u32,
 ) -> (DerCertAudit, Vec<LocalStaticFinding>) {
-    // Standard DER-encoded OID bytes:
+    let utc_today = current_utc_ymd();
+    let ref_ymd = if current_year == utc_today.0 {
+        utc_today
+    } else {
+        (current_year, 1, 1)
+    };
+    inspect_x509_der_at(rel_path, der, ref_ymd)
+}
+
+/// Inspects a raw ASN.1 DER-encoded X.509 certificate against an explicit UTC `(year, month, day)` date.
+pub fn inspect_x509_der_at(
+    rel_path: &str,
+    der: &[u8],
+    current_ymd: (u32, u32, u32),
+) -> (DerCertAudit, Vec<LocalStaticFinding>) {
+    // Standard DER-encoded OID value bytes (without 0x06 tag + length):
     // sha1WithRSAEncryption: 1.2.840.113549.1.1.5
-    const OID_SHA1_RSA: &[u8] = &[
-        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05,
-    ];
+    const OID_SHA1_RSA_VAL: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05];
     // ecdsa-with-SHA1: 1.2.840.10045.4.1
-    const OID_SHA1_ECDSA: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
+    const OID_SHA1_ECDSA_VAL: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
     // md5WithRSAEncryption: 1.2.840.113549.1.1.4
-    const OID_MD5_RSA: &[u8] = &[
-        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04,
-    ];
-    // NIST ML-DSA-44/65/87: 2.16.840.1.101.3.4.3.{17,18,19}
-    const OID_ML_DSA_PREFIX: &[u8] = &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
-    // Subject Alternative Name extension: 2.5.29.17
-    const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
-    // Certificate Transparency SCT List extension: 1.3.6.1.4.1.11129.2.4.2
-    const OID_CT_SCT: &[u8] = &[
-        0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02,
-    ];
-    // TLS Feature (OCSP Must-Staple): 1.3.6.1.5.5.7.1.24
-    const OID_OCSP_MUST_STAPLE: &[u8] =
-        &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18];
+    const OID_MD5_RSA_VAL: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04];
+    // NIST ML-DSA-44/65/87 (17..=19) & SLH-DSA (20..=31): 2.16.840.1.101.3.4.3.*
+    const OID_PQC_PREFIX_VAL: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
 
-    let has_sha1_sig =
-        contains_subslice(der, OID_SHA1_RSA) || contains_subslice(der, OID_SHA1_ECDSA);
-    let has_md5_sig = contains_subslice(der, OID_MD5_RSA);
-    let has_san_extension = contains_subslice(der, OID_SAN);
-    let parsed_san_dns = extract_san_dns_tlv(der);
-    let has_wildcard_san = if let Some(ref dns_entries) = parsed_san_dns {
-        dns_entries.iter().any(|s| s.starts_with("*."))
-    } else {
-        // Fallback for partial/synthetic non-DER fragments that carry OID_SAN without full OCTET STRING wrapper
-        has_san_extension && contains_subslice(der, b"*.")
-    };
-    let has_ct_sct_extension = contains_subslice(der, OID_CT_SCT);
-    let has_ocsp_must_staple = contains_subslice(der, OID_OCSP_MUST_STAPLE);
-
-    let mut has_pqc_ml_dsa = false;
-    let mut has_pqc_slh_dsa = false;
-    for w in der.windows(OID_ML_DSA_PREFIX.len() + 1) {
-        if &w[..OID_ML_DSA_PREFIX.len()] == OID_ML_DSA_PREFIX {
-            let last = w[OID_ML_DSA_PREFIX.len()];
-            if (17..=19).contains(&last) {
-                has_pqc_ml_dsa = true;
-            } else if (20..=31).contains(&last) {
-                has_pqc_slh_dsa = true;
-            }
-        }
-    }
-
-    // Parse UTCTime (tag 0x17, YYMMDDHHMMSSZ) and GeneralizedTime (tag 0x18, YYYYMMDDHHMMSSZ)
-    let mut years: Vec<u32> = Vec::new();
-    let mut i = 0usize;
-    while i + 2 < der.len() {
-        let tag = der[i];
-        let len = der[i + 1] as usize;
-        if tag == 0x17 && len == 13 && i + 2 + len <= der.len() {
-            let slice = &der[i + 2..i + 2 + len];
-            if slice[12] == b'Z' && slice[..12].iter().all(|b| b.is_ascii_digit()) {
-                let yy: u32 = ((slice[0] - b'0') as u32) * 10 + ((slice[1] - b'0') as u32);
-                let yyyy = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-                years.push(yyyy);
-                i += 2 + len;
-                continue;
-            }
-        } else if tag == 0x18 && len == 15 && i + 2 + len <= der.len() {
-            let slice = &der[i + 2..i + 2 + len];
-            if slice[14] == b'Z'
-                && slice[..14].iter().all(|b| b.is_ascii_digit())
-                && let Ok(s) = std::str::from_utf8(&slice[..4])
-                && let Ok(yyyy) = s.parse::<u32>()
+    let (
+        has_sha1_sig,
+        has_md5_sig,
+        has_pqc_ml_dsa,
+        has_pqc_slh_dsa,
+        has_san_extension,
+        has_wildcard_san,
+        has_ct_sct_extension,
+        has_ocsp_must_staple,
+        not_after_ymd,
+    ) = if let Some(s) = parse_structured_x509_der(der) {
+        let sha1 = s
+            .sig_oids
+            .iter()
+            .any(|o| o.as_slice() == OID_SHA1_RSA_VAL || o.as_slice() == OID_SHA1_ECDSA_VAL);
+        let md5 = s.sig_oids.iter().any(|o| o.as_slice() == OID_MD5_RSA_VAL);
+        let mut ml_dsa = false;
+        let mut slh_dsa = false;
+        for o in &s.sig_oids {
+            if o.len() == OID_PQC_PREFIX_VAL.len() + 1
+                && o[..OID_PQC_PREFIX_VAL.len()] == *OID_PQC_PREFIX_VAL
             {
-                years.push(yyyy);
+                let last = o[OID_PQC_PREFIX_VAL.len()];
+                if (17..=19).contains(&last) {
+                    ml_dsa = true;
+                } else if (20..=31).contains(&last) {
+                    slh_dsa = true;
+                }
+            }
+        }
+        (
+            sha1,
+            md5,
+            ml_dsa,
+            slh_dsa,
+            s.has_san_extension,
+            s.has_wildcard_san,
+            s.has_ct_sct_extension,
+            s.has_ocsp_must_staple,
+            s.not_after,
+        )
+    } else {
+        // Fallback for partial/synthetic non-DER fragments that lack a full X.509 Certificate envelope
+        const OID_SHA1_RSA: &[u8] = &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05,
+        ];
+        const OID_SHA1_ECDSA: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
+        const OID_MD5_RSA: &[u8] = &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04,
+        ];
+        const OID_ML_DSA_PREFIX: &[u8] =
+            &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+        const OID_SAN: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
+        const OID_CT_SCT: &[u8] = &[
+            0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x02,
+        ];
+        const OID_OCSP_MUST_STAPLE: &[u8] =
+            &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18];
+
+        let sha1 = contains_subslice(der, OID_SHA1_RSA) || contains_subslice(der, OID_SHA1_ECDSA);
+        let md5 = contains_subslice(der, OID_MD5_RSA);
+        let san = contains_subslice(der, OID_SAN);
+        let parsed_san_dns = extract_san_dns_tlv(der);
+        let wildcard_san = if let Some(ref dns_entries) = parsed_san_dns {
+            dns_entries.iter().any(|s| s.starts_with("*."))
+        } else {
+            san && contains_subslice(der, b"*.")
+        };
+        let ct_sct = contains_subslice(der, OID_CT_SCT);
+        let ocsp_staple = contains_subslice(der, OID_OCSP_MUST_STAPLE);
+
+        let mut ml_dsa = false;
+        let mut slh_dsa = false;
+        for w in der.windows(OID_ML_DSA_PREFIX.len() + 1) {
+            if &w[..OID_ML_DSA_PREFIX.len()] == OID_ML_DSA_PREFIX {
+                let last = w[OID_ML_DSA_PREFIX.len()];
+                if (17..=19).contains(&last) {
+                    ml_dsa = true;
+                } else if (20..=31).contains(&last) {
+                    slh_dsa = true;
+                }
+            }
+        }
+
+        let mut dates: Vec<(u32, u32, u32)> = Vec::new();
+        let mut i = 0usize;
+        while i + 2 < der.len() {
+            let tag = der[i];
+            let len = der[i + 1] as usize;
+            if (tag == 0x17 || tag == 0x18)
+                && i + 2 + len <= der.len()
+                && let Some(ymd) = parse_asn1_time_ymd(tag, &der[i + 2..i + 2 + len])
+            {
+                dates.push(ymd);
                 i += 2 + len;
                 continue;
             }
+            i += 1;
         }
-        i += 1;
-    }
-
-    // The second timestamp in Validity SEQUENCE is `notAfter`
-    let not_after_year = if years.len() >= 2 {
-        Some(years[1])
-    } else {
-        years.first().copied()
+        let na = if dates.len() >= 2 {
+            Some(dates[1])
+        } else {
+            dates.first().copied()
+        };
+        (
+            sha1,
+            md5,
+            ml_dsa,
+            slh_dsa,
+            san,
+            wildcard_san,
+            ct_sct,
+            ocsp_staple,
+            na,
+        )
     };
-    let expired = not_after_year.is_some_and(|y| y < current_year);
+
+    let not_after_year = not_after_ymd.map(|(y, _, _)| y);
+    let expired = not_after_ymd.is_some_and(|ymd| ymd < current_ymd);
 
     let mut findings = Vec::new();
     if has_md5_sig || has_sha1_sig {
@@ -141,12 +383,13 @@ pub fn inspect_x509_der(
         });
     }
     if expired {
+        let (ny, nm, nd) = not_after_ymd.unwrap_or((0, 0, 0));
+        let (cy, cm, cd) = current_ymd;
         findings.push(LocalStaticFinding {
             rule_id: "SMG-X509-EXPIRED".into(),
             severity: "HIGH".into(),
             title: format!(
-                "X.509 DER certificate expired (notAfter year {} < current year {current_year})",
-                not_after_year.unwrap_or(0)
+                "X.509 DER certificate expired (notAfter {ny:04}-{nm:02}-{nd:02} < {cy:04}-{cm:02}-{cd:02})"
             ),
             rel_path: rel_path.to_string(),
             line: 1,
@@ -698,5 +941,80 @@ mod tests {
         assert_eq!(audit.broken_symbols, vec!["EVP_md5"]);
         assert_eq!(audit.quantum_vulnerable_symbols, vec!["RSA_generate_key"]);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn f5b04_structured_x509_and_full_ymd_expiry() {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 128 {
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        // Build a valid minimal X.509 v3 DER certificate:
+        // - signature = sha256WithRSAEncryption (1.2.840.113549.1.1.11)
+        // - validity = 250101000000Z .. 260101000000Z (expired in Jan 2026)
+        // - subject embeds decoy SHA-1 OID bytes (06 09 2A 86 48 86 F7 0D 01 01 05)
+        // - extensions: SAN = api.example.com + decoy custom ext with 2035 UTCTime
+        let sha256_alg = tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+            ],
+        );
+        let version = tlv(0xA0, &tlv(0x02, &[0x02]));
+        let serial = tlv(0x02, &[0x01]);
+        let issuer = tlv(0x30, &[]);
+        let mut validity_inner = tlv(0x17, b"250101000000Z");
+        validity_inner.extend_from_slice(&tlv(0x17, b"260101000000Z"));
+        let validity = tlv(0x30, &validity_inner);
+        // Subject Name containing decoy SHA-1 RSA OID bytes inside an OCTET/UTF8 string
+        let decoy_sha1 = [
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05,
+        ];
+        let subject = tlv(0x30, &tlv(0x04, &decoy_sha1));
+        let spki = tlv(0x30, &sha256_alg);
+        let san_gen_names = tlv(0x30, &tlv(0x82, b"api.example.com"));
+        let mut san_ext_inner = vec![0x06, 0x03, 0x55, 0x1D, 0x11];
+        san_ext_inner.extend_from_slice(&tlv(0x04, &san_gen_names));
+        let san_ext = tlv(0x30, &san_ext_inner);
+        let mut decoy_ext_inner = vec![0x06, 0x03, 0x55, 0x1D, 0x25];
+        decoy_ext_inner.extend_from_slice(&tlv(0x04, &tlv(0x17, b"350101000000Z")));
+        let decoy_ext = tlv(0x30, &decoy_ext_inner);
+        let mut exts_seq = san_ext;
+        exts_seq.extend_from_slice(&decoy_ext);
+        let exts = tlv(0xA3, &tlv(0x30, &exts_seq));
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&version);
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sha256_alg);
+        tbs_body.extend_from_slice(&issuer);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&subject);
+        tbs_body.extend_from_slice(&spki);
+        tbs_body.extend_from_slice(&exts);
+
+        let mut cert_body = tlv(0x30, &tbs_body);
+        cert_body.extend_from_slice(&sha256_alg);
+        cert_body.extend_from_slice(&tlv(0x03, &[0x00, 0xAB, 0xCD]));
+        let der = tlv(0x30, &cert_body);
+
+        let (audit, findings) = inspect_x509_der_at("certs/same_year.der", &der, (2026, 12, 9));
+        assert!(
+            !audit.has_sha1_sig,
+            "decoy SHA-1 OID in Subject must be ignored"
+        );
+        assert!(audit.has_san_extension);
+        assert_eq!(audit.not_after_year, Some(2026));
+        assert!(audit.expired, "2026-01-01 must be expired on 2026-12-09");
+        let ids: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(ids.contains(&"SMG-X509-EXPIRED"));
+        assert!(!ids.contains(&"SMG-X509-WEAK-SIG"));
     }
 }

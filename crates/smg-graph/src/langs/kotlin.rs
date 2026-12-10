@@ -2,7 +2,7 @@ use super::{
     ExtractContext, LangProfile, build_analyzed_symbol, extract_param_idents,
     find_first_string_literal, http_verb_from_ident, join_route_prefix,
 };
-use crate::ast::{GuardKind, ImportRef, SymbolKind, node_text, strip_comments};
+use crate::ast::{GuardKind, ImportRef, SymbolKind, node_text};
 use std::collections::HashSet;
 use tree_sitter::Node;
 
@@ -319,7 +319,7 @@ fn handle_ktor_dsl_call(
         let line_start = node.start_position().row + 1;
         let line_end = node.end_position().row + 1;
         let sym_id = format!("kt:route:{}:{}", ctx.rel_path, line_start);
-        let full_txt = strip_comments(node_text(node, ctx.src));
+        let outer_attr_txt = super::strip_span_from_outer_text(node, Some(lam), ctx.src);
         let mut sym = build_analyzed_symbol(
             ctx,
             &PROFILE,
@@ -328,7 +328,7 @@ fn handle_ktor_dsl_call(
             SymbolKind::Route,
             line_start,
             line_end,
-            &full_txt,
+            &outer_attr_txt,
             "",
             Some(lam),
             lam,

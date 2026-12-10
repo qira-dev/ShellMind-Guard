@@ -12,10 +12,47 @@ const MAX_HCL_NESTED_DEPTH: usize = 16;
 
 #[derive(Default, Clone)]
 pub(crate) struct WorkspaceHclVars {
-    /// Cross-file `var.<name>` defaults and `*.tfvars` overrides.
+    /// Workspace-wide fallback `var.<name>` defaults and `*.tfvars` overrides.
     pub var_defaults: HashMap<String, String>,
+    /// Per-module-directory `var.<name>` defaults and `*.tfvars` overrides (prevents cross-env clobbering).
+    pub dir_var_defaults: HashMap<String, HashMap<String, String>>,
     /// S3 bucket resource names protected by an `aws_s3_bucket_public_access_block` anywhere in the repo.
     pub protected_s3_buckets: HashSet<String>,
+}
+
+fn hcl_parent_dir(rel_path: &str) -> String {
+    let norm = rel_path.replace('\\', "/");
+    norm.rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default()
+}
+
+/// Strips unquoted inline HCL comments (`# ...`, `// ...`, `/* ...`) from a `.tfvars` value.
+fn strip_inline_hcl_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'#'
+            || (b == b'/' && bytes.get(i + 1).is_some_and(|&n| n == b'/' || n == b'*'))
+        {
+            return raw[..i].trim().trim_end_matches(',').trim();
+        }
+        i += 1;
+    }
+    raw.trim().trim_end_matches(',').trim()
 }
 
 static WORKSPACE_HCL_VARS: std::sync::RwLock<Option<WorkspaceHclVars>> =
@@ -27,6 +64,7 @@ static WORKSPACE_HCL_VARS: std::sync::RwLock<Option<WorkspaceHclVars>> =
 pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
     let mut ws = WorkspaceHclVars::default();
     let mut tfvars_overrides: HashMap<String, String> = HashMap::new();
+    let mut dir_tfvars_overrides: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut parser = tree_sitter::Parser::new();
     let lang: tree_sitter::Language = tree_sitter_hcl::LANGUAGE.into();
     let _ = parser.set_language(&lang);
@@ -41,6 +79,7 @@ pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
         let Ok(content) = std::fs::read_to_string(&f.abs_path) else {
             continue;
         };
+        let parent_dir = hcl_parent_dir(&f.rel_path);
         if low.ends_with(".auto.tfvars.json") {
             if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&content) {
                 for (k, v) in map {
@@ -48,7 +87,12 @@ pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
                         serde_json::Value::String(s) => format!("\"{s}\""),
                         other => other.to_string(),
                     };
-                    tfvars_overrides.insert(format!("var.{}", k.to_ascii_lowercase()), val_str);
+                    let var_key = format!("var.{}", k.to_ascii_lowercase());
+                    tfvars_overrides.insert(var_key.clone(), val_str.clone());
+                    dir_tfvars_overrides
+                        .entry(parent_dir.clone())
+                        .or_default()
+                        .insert(var_key, val_str);
                 }
             }
             continue;
@@ -61,9 +105,14 @@ pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
                 }
                 if let Some((k, v)) = trimmed.split_once('=') {
                     let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().trim_end_matches(',').to_string();
+                    let val = strip_inline_hcl_comment(v).to_string();
                     if !key.is_empty() && !val.is_empty() {
-                        tfvars_overrides.insert(format!("var.{key}"), val);
+                        let var_key = format!("var.{key}");
+                        tfvars_overrides.insert(var_key.clone(), val.clone());
+                        dir_tfvars_overrides
+                            .entry(parent_dir.clone())
+                            .or_default()
+                            .insert(var_key, val);
                     }
                 }
             }
@@ -74,7 +123,11 @@ pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
             collect_hcl_file_graph(tree.root_node(), content.as_bytes(), &mut file_g, 0);
             for (k, v) in file_g.var_defaults {
                 if k.starts_with("var.") {
-                    ws.var_defaults.insert(k, v);
+                    ws.var_defaults.insert(k.clone(), v.clone());
+                    ws.dir_var_defaults
+                        .entry(parent_dir.clone())
+                        .or_default()
+                        .insert(k, v);
                 }
             }
             ws.protected_s3_buckets.extend(file_g.protected_s3_buckets);
@@ -82,6 +135,12 @@ pub(crate) fn set_workspace_hcl_vars(files: &[smg_core::IndexedFile]) {
     }
     // `.tfvars` overrides take precedence over `variable { default = ... }`
     ws.var_defaults.extend(tfvars_overrides);
+    for (dir, overrides) in dir_tfvars_overrides {
+        ws.dir_var_defaults
+            .entry(dir)
+            .or_default()
+            .extend(overrides);
+    }
 
     if let Ok(mut guard) = WORKSPACE_HCL_VARS.write() {
         *guard = Some(ws);
@@ -108,6 +167,10 @@ pub(crate) fn extract(root: Node, ctx: &mut ExtractContext<'_>) {
         && let Some(ref ws) = *guard
     {
         graph.var_defaults.extend(ws.var_defaults.clone());
+        let parent_dir = hcl_parent_dir(ctx.rel_path);
+        if let Some(dir_vars) = ws.dir_var_defaults.get(&parent_dir) {
+            graph.var_defaults.extend(dir_vars.clone());
+        }
         graph
             .protected_s3_buckets
             .extend(ws.protected_s3_buckets.iter().cloned());

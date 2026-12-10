@@ -494,6 +494,45 @@ app.post('/proxy', requireAuth, async (req, res) => {
             }],
         },
         AdversarialCase {
+            id: "ts_ssrf_safe_hardcoded_host",
+            family: "SSRF",
+            expected_prefix: "SMG-SSRF",
+            expect_finding: false,
+            trap_kind: TrapKind::BaselineSafe,
+            files: vec![BenchFile {
+                rel_path: "src/webhooks/proxy_safe.ts",
+                lang: Language::TypeScript,
+                code: r#"
+app.post('/proxy-safe', requireAuth, async (_req, res) => {
+    const r = await fetch('https://api.example.com/v1/health');
+    res.send(await r.text());
+});
+"#,
+            }],
+        },
+        AdversarialCase {
+            id: "ts_ssrf_safe_allowlisted_host",
+            family: "SSRF",
+            expected_prefix: "SMG-SSRF",
+            expect_finding: false,
+            trap_kind: TrapKind::BaselineSafe,
+            files: vec![BenchFile {
+                rel_path: "src/webhooks/proxy_allowlist.ts",
+                lang: Language::TypeScript,
+                code: r#"
+const ALLOWED_HOSTS = new Set(['hooks.slack.com', 'api.github.com']);
+app.post('/proxy-allowlist', requireAuth, async (req, res) => {
+    const parsed = new URL(String(req.body.webhookUrl || ''));
+    if (parsed.protocol !== 'https:' || !ALLOWED_HOSTS.has(parsed.hostname)) {
+        return res.status(400).send('forbidden');
+    }
+    const r = await fetch(parsed.toString());
+    res.send(await r.text());
+});
+"#,
+            }],
+        },
+        AdversarialCase {
             id: "ts_xss_vuln_dangerously_set_inner_html",
             family: "XSS",
             expected_prefix: "SMG-XSS",
@@ -2576,7 +2615,23 @@ fn test_adversarial_precision_recall_and_latency_benchmark() {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         per_case_ms.push(elapsed_ms);
 
-        let hit = matches_prefix(&res, case.expected_prefix);
+        let hit = if case.expect_finding {
+            matches_prefix(&res, case.expected_prefix)
+        } else {
+            // Negative cases must emit zero findings across ALL rule families, except
+            // explicitly opted-in unrelated families on minimal single-concern fixtures.
+            let allowed_unrelated: &[&str] = match case.id {
+                "rw_sec_ci_throwaway_dsn_safe" => &["SMG-CICD-004"],
+                "rw_auth_go_nested_require_session_safe"
+                | "sprint1_inverted_if_else_abort_auth_safe"
+                | "sprint3_cha_interface_auth_guard_safe" => &["SMG-RACE-"],
+                "sprint2_hcl_companion_public_access_block_safe" => &["SMG-IAC-001"],
+                _ => &[],
+            };
+            res.findings
+                .iter()
+                .any(|f| !allowed_unrelated.iter().any(|p| f.rule_id.starts_with(p)))
+        };
         let entry = by_family.entry(case.family).or_insert((0, 0, 0, 0));
 
         match (case.expect_finding, hit) {

@@ -615,7 +615,8 @@ fn sanitize_error_msg(e: &anyhow::Error) -> String {
     }
 }
 
-fn token_matches_rule_hint(tok: &str, rule_id: &str) -> bool {
+fn token_matches_rule_hint(tok: &str, rule_id: &str, title: &str) -> bool {
+    let title_low = title.to_ascii_lowercase();
     match rule_id {
         "SMG-SEC-AWS" => tok.starts_with("AKIA") || tok.starts_with("ASIA"),
         "SMG-SEC-GITHUB" => {
@@ -623,13 +624,38 @@ fn token_matches_rule_hint(tok: &str, rule_id: &str) -> bool {
                 || tok.starts_with("gho_")
                 || tok.starts_with("ghu_")
                 || tok.starts_with("ghs_")
+                || tok.starts_with("ghr_")
                 || tok.starts_with("github_pat_")
         }
-        "SMG-SEC-STRIPE" => tok.starts_with("sk_live_") || tok.starts_with("rk_live_"),
+        "SMG-SEC-STRIPE" => {
+            tok.starts_with("sk_live_") || tok.starts_with("rk_live_") || tok.starts_with("whsec_")
+        }
         "SMG-SEC-SLACK" => tok.starts_with("xox"),
         "SMG-SEC-OPENAI" => tok.starts_with("sk-") && !tok.starts_with("sk-ant-"),
         "SMG-SEC-ANTHROPIC" => tok.starts_with("sk-ant-"),
-        "SMG-SEC-GOOGLE" => tok.starts_with("AIza"),
+        "SMG-SEC-GOOGLE" | "SMG-SEC-GCP" => tok.starts_with("AIza"),
+        "SMG-SEC-APIKEY" => {
+            if title_low.contains("slack") {
+                tok.starts_with("xox")
+            } else if title_low.contains("anthropic") {
+                tok.starts_with("sk-ant-")
+            } else if title_low.contains("openai") {
+                tok.starts_with("sk-") && !tok.starts_with("sk-ant-")
+            } else if title_low.contains("google")
+                || title_low.contains("gcp")
+                || title_low.contains("firebase")
+            {
+                tok.starts_with("AIza")
+            } else if title_low.contains("gitlab") {
+                tok.starts_with("glpat-")
+            } else if title_low.contains("hugging") {
+                tok.starts_with("hf_")
+            } else if title_low.contains("sendgrid") {
+                tok.starts_with("SG.")
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -731,7 +757,7 @@ pub fn run_live_secret_verification(
             let toks = extract_tokens_from_line(line_str);
             let matched_by_rule = toks
                 .iter()
-                .find(|t| token_matches_rule_hint(t, &f.rule_id))
+                .find(|t| token_matches_rule_hint(t, &f.rule_id, &f.title))
                 .cloned();
             let tok = match matched_by_rule.or_else(|| toks.into_iter().next()) {
                 Some(t) => t,

@@ -395,8 +395,14 @@ fn handle_laravel_route_expr(
         return false;
     }
     let full_txt = strip_comments(node_text(node, ctx.src));
+    let inline_fn = find_closure_node(node, 0);
+    let outer_attr_txt = super::strip_span_from_outer_text(node, inline_fn, ctx.src);
     let mut next_guards = scope_guards.clone();
-    next_guards.extend(super::detect_text_guards(&full_txt, ctx.cfg, &PROFILE));
+    next_guards.extend(super::detect_text_guards(
+        &outer_attr_txt,
+        ctx.cfg,
+        &PROFILE,
+    ));
 
     // Check group wrapper `Route::prefix('/api')->middleware('auth')->group(function () { ... })`
     let name_str = node
@@ -443,7 +449,6 @@ fn handle_laravel_route_expr(
     let sym_id = format!("php:route:{}:{}", ctx.rel_path, line_start);
 
     // Check if an inline closure `function (...) { ... }` exists in chain
-    let inline_fn = find_closure_node(node, 0);
     if let Some(cl) = inline_fn {
         let params_txt = cl
             .child_by_field_name("parameters")
@@ -459,7 +464,7 @@ fn handle_laravel_route_expr(
             SymbolKind::Route,
             line_start,
             line_end,
-            &full_txt,
+            &outer_attr_txt,
             params_txt,
             body,
             cl,

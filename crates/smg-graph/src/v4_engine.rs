@@ -43,6 +43,7 @@ pub fn strip_comments_for_prefilter(src: &str, lang: Language) -> String {
         lang,
         Language::Python | Language::Ruby | Language::Bash | Language::Hcl
     );
+    let is_sql_lang = matches!(lang, Language::Sql);
 
     for (idx, line) in src.lines().enumerate() {
         if idx > 0 {
@@ -92,6 +93,9 @@ pub fn strip_comments_for_prefilter(src: &str, lang: Language) -> String {
             if is_hash_lang && b == b'#' {
                 break;
             }
+            if is_sql_lang && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                break;
+            }
             out.push(b as char);
             i += 1;
         }
@@ -113,18 +117,13 @@ pub fn fold_constant_strings(src: &str, _lang: Language) -> HashMap<String, Stri
         {
             continue;
         }
-        let cleaned = line
-            .strip_prefix("export ")
-            .unwrap_or(line)
-            .strip_prefix("pub ")
-            .unwrap_or(line)
-            .strip_prefix("const ")
-            .or_else(|| line.strip_prefix("let "))
-            .or_else(|| line.strip_prefix("var "))
-            .or_else(|| line.strip_prefix("val "))
-            .or_else(|| line.strip_prefix("final "))
-            .unwrap_or(line)
-            .trim();
+        let mut cleaned = line;
+        for prefix in [
+            "export ", "pub ", "const ", "let ", "var ", "val ", "final ",
+        ] {
+            cleaned = cleaned.strip_prefix(prefix).unwrap_or(cleaned);
+        }
+        let cleaned = cleaned.trim();
 
         let (lhs_raw, rhs_raw) = if let Some((l, r)) = cleaned.split_once(":=") {
             (l, r)
@@ -389,17 +388,31 @@ pub fn has_dominating_sanitizer_in_block(
     ];
 
     let start = sink_idx.saturating_sub(25);
+    let sink_indent = lines
+        .get(sink_idx)
+        .map(|l| l.len() - l.trim_start().len())
+        .unwrap_or(0);
     let mut brace_depth = 0i32;
+    let mut prev_was_braceless_branch = false;
     for raw in &lines[start..sink_idx] {
         let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let line_indent = raw.len() - raw.trim_start().len();
         let low = t.to_ascii_lowercase();
         let opens = t.chars().filter(|&c| c == '{').count() as i32;
         let closes = t.chars().filter(|&c| c == '}').count() as i32;
 
-        // Only count sanitizers at block depth <= 0 (dominating straight-line path)
+        // Only count sanitizers at block depth <= 0 AND indentation <= sink_indent
+        // (excluding Python/braceless side-branches like `if strict:\n    sanitize(x)`).
         if brace_depth <= 0
+            && line_indent <= sink_indent
+            && !prev_was_braceless_branch
             && !t.starts_with("if ")
+            && !t.starts_with("if(")
             && !t.starts_with("else")
+            && !t.starts_with("elif ")
             && (var_name.is_empty() || low.contains(&var_name.to_ascii_lowercase()))
         {
             let matched_builtin = BUILTIN_SANITIZERS.iter().any(|s| low.contains(s));
@@ -410,9 +423,66 @@ pub fn has_dominating_sanitizer_in_block(
                 return true;
             }
         }
+        prev_was_braceless_branch = (t.starts_with("if ")
+            || t.starts_with("if(")
+            || t.starts_with("else")
+            || t.starts_with("elif ")
+            || t.starts_with("try:"))
+            && opens == 0
+            && !t.ends_with(';');
         brace_depth = (brace_depth + opens - closes).max(0);
     }
     false
+}
+
+/// Extracts candidate variable identifiers referenced on `sink_line` (e.g. call arguments or RHS
+/// expression) and checks whether a dominating sanitizer in the enclosing block sanitizes one of
+/// those identifiers, preventing unrelated sanitizer calls (like `os.path.basename(log_path)` before
+/// `eval(llm_output)`) from suppressing unrelated sinks.
+pub fn has_dominating_sanitizer_for_sink_line(
+    lines: &[&str],
+    sink_idx: usize,
+    custom_sanitizers: &[String],
+) -> bool {
+    let sink_line = lines.get(sink_idx).copied().unwrap_or("");
+    let expr_part = if let Some((_, after_paren)) = sink_line.split_once('(') {
+        after_paren
+    } else if let Some((_, after_eq)) = sink_line.split_once('=') {
+        after_eq
+    } else {
+        sink_line
+    };
+    const SKIP_IDENTS: &[&str] = &[
+        "true", "false", "null", "none", "nil", "this", "self", "return", "await", "async", "new",
+        "let", "const", "var", "string", "str", "int", "float", "bool", "req", "res", "request",
+        "response", "http", "json", "utf", "utf8", "shell",
+    ];
+    let mut idents: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in expr_part.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else {
+            if cur.len() >= 2
+                && !cur.chars().all(|c| c.is_ascii_digit())
+                && !SKIP_IDENTS.contains(&cur.to_ascii_lowercase().as_str())
+                && !idents.contains(&cur)
+            {
+                idents.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 2
+        && !cur.chars().all(|c| c.is_ascii_digit())
+        && !SKIP_IDENTS.contains(&cur.to_ascii_lowercase().as_str())
+        && !idents.contains(&cur)
+    {
+        idents.push(cur);
+    }
+    idents
+        .iter()
+        .any(|id| has_dominating_sanitizer_in_block(lines, sink_idx, id, custom_sanitizers))
 }
 
 fn is_test_or_meta_path(rel_path: &str) -> bool {
@@ -488,6 +558,7 @@ pub fn scan_v4_upgraded_taint_rules(
     let stripped = strip_comments_for_prefilter(src, lang);
     let folded_consts = fold_constant_strings(&stripped, lang);
     let aliases = resolve_import_aliases(&stripped, lang);
+    let orig_lines: Vec<&str> = src.lines().collect();
     let lines: Vec<&str> = stripped.lines().collect();
     let full_low = stripped.to_ascii_lowercase();
 
@@ -500,13 +571,17 @@ pub fn scan_v4_upgraded_taint_rules(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
+        let orig_low = orig_lines
+            .get(idx)
+            .map(|l| l.to_ascii_lowercase())
+            .unwrap_or_default();
         let ln = idx + 1;
 
-        // Skip inline linter/smg suppressions
-        if low.contains("# nosec")
-            || low.contains("//nolint")
-            || low.contains("smg-ignore")
-            || low.contains("smg:ignore")
+        // Skip inline linter/smg suppressions (checked against original unstripped line)
+        if orig_low.contains("# nosec")
+            || orig_low.contains("//nolint")
+            || orig_low.contains("smg-ignore")
+            || orig_low.contains("smg:ignore")
         {
             continue;
         }

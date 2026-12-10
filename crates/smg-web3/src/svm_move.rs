@@ -368,6 +368,7 @@ fn inspect_anchor_accounts_struct(
 
     let fn_signers = sctx.struct_signers.get(&struct_name);
     let fn_owners = sctx.struct_owners.get(&struct_name);
+    let struct_has_typed_signer = node_txt(body, src).contains("Signer<");
 
     let mut pending_attrs = String::new();
     let mut bc = body.walk();
@@ -432,20 +433,23 @@ fn inspect_anchor_accounts_struct(
             collected.reverse();
             collected.join(" ").to_ascii_lowercase()
         };
-        let has_documented_cpi_or_arbitrary_check = prev_doc_low.contains("check:")
-            && (prev_doc_low.contains("cpi")
-                || prev_doc_low.contains("can be arbitrary")
-                || prev_doc_low.contains("validated")
-                || prev_doc_low.contains("checked in")
-                || prev_doc_low.contains("neither written")
-                || prev_doc_low.contains("pda")
-                || prev_doc_low.contains("downstream")
+        let is_primary_admin_field = matches!(
+            fname_low.as_str(),
+            "admin" | "authority" | "owner" | "governance" | "signer" | "payer"
+        );
+        let has_documented_non_signer_intent = prev_doc_low.contains("check:")
+            && (prev_doc_low.contains("neither written")
                 || prev_doc_low.contains("doesn't have to sign")
                 || prev_doc_low.contains("does not have to sign")
                 || prev_doc_low.contains("need not sign")
-                || prev_doc_low.contains("not a signer"));
+                || prev_doc_low.contains("not a signer")
+                || (struct_has_typed_signer
+                    && !is_primary_admin_field
+                    && (prev_doc_low.contains("downstream")
+                        || prev_doc_low.contains("cpi")
+                        || prev_doc_low.contains("pda"))));
         let is_authority_name = !is_non_signing_dest
-            && !has_documented_cpi_or_arbitrary_check
+            && !has_documented_non_signer_intent
             && [
                 "authority",
                 "admin",
@@ -992,20 +996,16 @@ pub fn analyze_move_file(rel_path: &str, source: &str) -> Vec<LocalStaticFinding
             || body_low.contains("check_owner(")
             || body_low.contains("verify_owner(");
         // GAP-205: Skip Sui Move interface-only stub functions whose entire body is `abort <n>`
-        let is_abort_only_stub = body_low
+        let inner_body = body_low
+            .split_once('{')
+            .map(|(_, rest)| rest)
+            .unwrap_or("")
             .trim()
-            .trim_start_matches('{')
             .trim_end_matches('}')
             .trim()
             .trim_end_matches(';')
-            .trim()
-            .starts_with("abort ")
-            && !body_low
-                .trim()
-                .trim_matches(|c| c == '{' || c == '}')
-                .trim()
-                .trim_end_matches(';')
-                .contains(';');
+            .trim();
+        let is_abort_only_stub = inner_body.starts_with("abort ") && !inner_body.contains(';');
         if is_privileged && !has_cap_or_sender_auth && !is_abort_only_stub {
             findings.push(LocalStaticFinding {
                 rule_id: "SMG-WEB3-MOVE".into(),

@@ -255,7 +255,7 @@ pub(super) const RULES: &[(&str, PackRuleSpec)] = &[
             remediation: "Restrict `public_access_cidrs` to trusted bastion/VPN ranges or disable public endpoint access.",
             langs: TF_ONLY,
             line_exempt_any: &["public_access_cidrs"],
-            file_exempt_any: &["public_access_cidrs"],
+            file_exempt_any: &[],
             path_require_any: &[],
             symbol: "k8s_public_endpoint",
         },

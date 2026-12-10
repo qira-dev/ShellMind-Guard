@@ -325,7 +325,7 @@ pub fn run_idor_audit_config_with_options(
                 "FAIL_UNAUTH".to_string(),
                 format!("Unauthenticated request returned HTTP {st_u} instead of 401/403"),
             )
-        } else if chk.admin_only && (200..300).contains(&st_b) {
+        } else if chk.admin_only && (200..300).contains(&st_b) && marker_leaked_b {
             failures += 1;
             (
                 "FAIL_BFLA".to_string(),
@@ -547,5 +547,77 @@ mod tests {
             checks: vec![],
         };
         assert!(run_idor_audit_config(&cfg, true).is_err());
+    }
+
+    #[test]
+    fn f603_admin_only_ignores_200_error_envelope_and_catches_real_bfla() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_low = req.to_ascii_lowercase();
+                let is_admin = req_low.contains("x-role: admin");
+                let is_user = req_low.contains("x-role: user");
+                let (status_line, body) = if req.contains("GET /admin/error-envelope ") {
+                    if is_admin {
+                        ("HTTP/1.1 200 OK", r#"{"admin_users":["root"]}"#)
+                    } else if is_user {
+                        ("HTTP/1.1 200 OK", r#"{"ok":false,"error":"forbidden"}"#)
+                    } else {
+                        ("HTTP/1.1 401 Unauthorized", "")
+                    }
+                } else if is_admin || is_user {
+                    ("HTTP/1.1 200 OK", r#"{"admin_users":["root"]}"#)
+                } else {
+                    ("HTTP/1.1 401 Unauthorized", "")
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut hdr_a = HashMap::new();
+        hdr_a.insert("X-Role".into(), "admin".into());
+        let mut hdr_b = HashMap::new();
+        hdr_b.insert("X-Role".into(), "user".into());
+        let cfg = IdorTestConfig {
+            base_url: format!("http://{addr}"),
+            user_a_headers: hdr_a,
+            user_b_headers: hdr_b,
+            checks: vec![
+                IdorEndpointCheck {
+                    name: "admin-error-envelope".into(),
+                    method: "GET".into(),
+                    path: "/admin/error-envelope".into(),
+                    owner_marker: None,
+                    body: None,
+                    admin_only: true,
+                },
+                IdorEndpointCheck {
+                    name: "admin-real-bfla".into(),
+                    method: "GET".into(),
+                    path: "/admin/real-leak".into(),
+                    owner_marker: None,
+                    body: None,
+                    admin_only: true,
+                },
+            ],
+        };
+        let report = run_idor_audit_config(&cfg, false).unwrap();
+        assert_eq!(report.outcomes[0].verdict, "PASS");
+        assert_eq!(report.outcomes[1].verdict, "FAIL_BFLA");
+        assert_eq!(report.failures, 1);
     }
 }

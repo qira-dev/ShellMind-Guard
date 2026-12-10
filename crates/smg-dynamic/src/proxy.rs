@@ -421,7 +421,18 @@ fn intercept_http<S: Read + Write>(
         let _ = stream.write_all(
             b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
+        let _ = stream.flush();
         bail!("Refusing ambiguous request carrying both Transfer-Encoding and Content-Length");
+    }
+    if has_te {
+        let _ = stream.write_all(
+            b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        if let Ok(mut s) = ctx.summary.lock() {
+            s.errors += 1;
+        }
+        bail!("Transfer-Encoding request bodies are not supported in intercepting proxy");
     }
     let mut parsed_cl: Option<usize> = None;
     for raw_cl in &cl_values {

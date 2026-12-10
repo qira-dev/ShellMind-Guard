@@ -105,11 +105,16 @@ runs:
         fi
 
         if [[ -n "${SMG_SARIF}" ]]; then
+          if [[ "${SMG_SARIF}" == *$'\n'* || "${SMG_SARIF}" == *$'\r'* ]]; then
+            echo "::error::Invalid sarif output path: newlines are not permitted" >&2
+            exit 2
+          fi
           args+=("--sarif" "${SMG_SARIF}")
+          DELIM="EOF_SMG_$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')"
           {
-            echo "sarif_path<<EOF_SMG_SARIF_PATH"
+            echo "sarif_path<<${DELIM}"
             printf '%s\n' "${SMG_SARIF}"
-            echo "EOF_SMG_SARIF_PATH"
+            echo "${DELIM}"
           } >> "${GITHUB_OUTPUT}"
         else
           echo "sarif_path=" >> "${GITHUB_OUTPUT}"

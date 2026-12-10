@@ -211,7 +211,9 @@ fn handle_vapor_route(
         ctx.route_prefixes.push(full_path.clone());
     }
 
-    let mut guards = super::detect_text_guards(&full_txt, ctx.cfg, &PROFILE);
+    let lambda = suffix.and_then(|s| find_kind_recursive(s, "lambda_literal", 0));
+    let outer_attr_txt = super::strip_span_from_outer_text(node, lambda, ctx.src);
+    let mut guards = super::detect_text_guards(&outer_attr_txt, ctx.cfg, &PROFILE);
     if grouped_auth_vars.contains(receiver.trim()) {
         guards.insert(GuardKind::Auth);
     }
@@ -220,7 +222,6 @@ fn handle_vapor_route(
     let line_end = node.end_position().row + 1;
     let sym_id = format!("swift:route:{}:{}", ctx.rel_path, line_start);
 
-    let lambda = suffix.and_then(|s| find_kind_recursive(s, "lambda_literal", 0));
     if let Some(lam) = lambda {
         let mut sym = build_analyzed_symbol(
             ctx,
@@ -230,7 +231,7 @@ fn handle_vapor_route(
             SymbolKind::Route,
             line_start,
             line_end,
-            &full_txt,
+            &outer_attr_txt,
             "",
             Some(lam),
             lam,

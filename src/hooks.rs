@@ -765,6 +765,7 @@ pub(crate) fn handle_claude_pre_commit() -> Result<ExitCode> {
         sandbox_tls: false,
         mock_shims: false,
         cgroup_v2: false,
+        profile: None,
     })?;
 
     if should_fail_gate(&outcome.graph.findings, true, None) {

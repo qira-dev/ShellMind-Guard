@@ -343,6 +343,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         assert!(
@@ -369,6 +370,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         assert!(
@@ -395,6 +397,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         assert!(!deep_layer_only.graph.findings.is_empty());
@@ -423,6 +426,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         assert!(
@@ -615,6 +619,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         assert!(!outcome1.graph.findings.is_empty());
@@ -646,6 +651,7 @@ mod main_tests {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
         let mut v2 = Vec::new();
@@ -737,6 +743,7 @@ void ota_apply(const uint8_t *img, uint32_t len) {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
 
@@ -804,6 +811,7 @@ contract Vault {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            profile: None,
         })
         .unwrap();
 
@@ -866,6 +874,7 @@ pub fn configure_tls() {
                 sandbox_tls: false,
                 mock_shims: false,
                 cgroup_v2: false,
+                profile: None,
             },
             None,
             false,
@@ -899,6 +908,7 @@ pub fn configure_tls() {
                 sandbox_tls: false,
                 mock_shims: false,
                 cgroup_v2: false,
+                profile: None,
             },
             None,
             false,

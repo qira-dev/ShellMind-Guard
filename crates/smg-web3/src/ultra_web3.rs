@@ -8,15 +8,11 @@ use crate::context::abi_selector;
 use crate::solidity::{ContractKind, ParsedContract};
 use crate::svm_move::SolanaWorkspaceContext;
 use smg_graph::{Confidence, GuardKind, LocalStaticFinding, SinkKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Extracts canonical Solidity ABI signature `"name(type1,type2)"` from parsed function metadata,
-/// stripping parameter names, `memory`/`calldata`/`storage`/`payable` qualifiers, and normalizing
-/// `uint`->`uint256`, `int`->`int256`.
-pub(crate) fn canonical_abi_signature(fn_name: &str, params_text: &str) -> String {
-    canonical_abi_signature_with_defs(fn_name, params_text, &HashSet::new(), &HashSet::new())
-}
-
+/// stripping parameter names, `memory`/`calldata`/`storage`/`payable` qualifiers, normalizing
+/// `uint`->`uint256`, `int`->`int256`, local enums->`uint8`, and contracts/interfaces->`address`.
 pub(crate) fn canonical_abi_signature_with_defs(
     fn_name: &str,
     params_text: &str,
@@ -152,7 +148,8 @@ pub fn detect_diamond_selector_collisions(
     facet_signatures: &[(String, String, usize, String)], // (contract, rel_path, line, "fn(uint256)")
 ) -> Vec<LocalStaticFinding> {
     type FacetEntry<'a> = (&'a str, &'a str, usize, &'a str);
-    let mut by_selector: HashMap<[u8; 4], Vec<FacetEntry<'_>>> = HashMap::new();
+    let mut by_selector: std::collections::BTreeMap<[u8; 4], Vec<FacetEntry<'_>>> =
+        std::collections::BTreeMap::new();
     for (contract, rel_path, line, sig) in facet_signatures {
         let sel = abi_selector(sig);
         by_selector.entry(sel).or_default().push((
@@ -457,6 +454,7 @@ pub fn analyze_solidity_ultra_depth(
 
     // 7. Diamond Facet Selector Collisions within single file (per-contract parsed functions + canonical ABI types)
     let mut facet_sigs: Vec<(String, String, usize, String)> = Vec::new();
+    let file_contracts: HashSet<String> = contracts.iter().map(|c| c.name.clone()).collect();
     let is_diamond_file = stripped.contains("IDiamondCut") || stripped.contains("diamondCut");
     for c in contracts {
         if c.kind != ContractKind::Contract {
@@ -471,7 +469,12 @@ pub fn analyze_solidity_ultra_depth(
                 {
                     continue;
                 }
-                let sig = canonical_abi_signature(&f.name, &f.params_text);
+                let sig = canonical_abi_signature_with_defs(
+                    &f.name,
+                    &f.params_text,
+                    &c.local_enums,
+                    &file_contracts,
+                );
                 facet_sigs.push((c.name.clone(), rel_path.to_string(), f.start_line, sig));
             }
         }
@@ -486,14 +489,178 @@ pub fn analyze_solana_pda_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
     analyze_solana_pda_depth_with_ctx(rel_path, source, None)
 }
 
+/// Replaces `#[cfg(test)]` items (both inline `mod tests { ... }` and out-of-line `mod tests;`)
+/// with blank lines so 1-based line numbers stay intact while production code after `#[cfg(test)]`
+/// is never truncated. Tracks multi-line raw strings (`r#"..."#`), regular strings, nested block
+/// comments (`/* ... */`), and char literals across lines so braces inside test fixtures cannot
+/// prematurely close `#[cfg(test)]`.
+fn strip_cfg_test_items(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_cfg_test = false;
+    let mut brace_depth: i32 = 0;
+    let mut saw_brace = false;
+    let mut block_comment_depth: usize = 0;
+    let mut in_regular_str = false;
+    let mut raw_str_hashes: Option<usize> = None;
+
+    for (idx, line) in source.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        let outside_lex = block_comment_depth == 0 && !in_regular_str && raw_str_hashes.is_none();
+        if !in_cfg_test && outside_lex && trimmed.starts_with("#[cfg(test)]") {
+            in_cfg_test = true;
+            brace_depth = 0;
+            saw_brace = false;
+        }
+        let emit_line = !in_cfg_test;
+
+        let bytes = line.as_bytes();
+        let mut bi = 0usize;
+        let mut esc = false;
+        let mut saw_semi_outside = false;
+        while bi < bytes.len() {
+            let b = bytes[bi];
+
+            if block_comment_depth > 0 {
+                if b == b'/' && bytes.get(bi + 1) == Some(&b'*') {
+                    block_comment_depth += 1;
+                    bi += 2;
+                } else if b == b'*' && bytes.get(bi + 1) == Some(&b'/') {
+                    block_comment_depth -= 1;
+                    bi += 2;
+                } else {
+                    bi += 1;
+                }
+                continue;
+            }
+
+            if let Some(hashes) = raw_str_hashes {
+                if b == b'"'
+                    && bi + 1 + hashes <= bytes.len()
+                    && bytes[bi + 1..bi + 1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    raw_str_hashes = None;
+                    bi += 1 + hashes;
+                } else {
+                    bi += 1;
+                }
+                continue;
+            }
+
+            if in_regular_str {
+                if esc {
+                    esc = false;
+                    bi += 1;
+                } else if b == b'\\' {
+                    esc = true;
+                    bi += 1;
+                } else if b == b'"' {
+                    in_regular_str = false;
+                    bi += 1;
+                } else {
+                    bi += 1;
+                }
+                continue;
+            }
+
+            // Outside comments and strings
+            if b == b'/' && bytes.get(bi + 1) == Some(&b'/') {
+                break;
+            }
+            if b == b'/' && bytes.get(bi + 1) == Some(&b'*') {
+                block_comment_depth += 1;
+                bi += 2;
+                continue;
+            }
+            // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            let raw_r_pos = if b == b'r' {
+                Some(bi)
+            } else if (b == b'b' || b == b'c') && bytes.get(bi + 1) == Some(&b'r') {
+                Some(bi + 1)
+            } else {
+                None
+            };
+            if let Some(rpos) = raw_r_pos {
+                let prev_is_ident =
+                    bi > 0 && (bytes[bi - 1].is_ascii_alphanumeric() || bytes[bi - 1] == b'_');
+                if !prev_is_ident {
+                    let mut hp = rpos + 1;
+                    while hp < bytes.len() && bytes[hp] == b'#' {
+                        hp += 1;
+                    }
+                    if bytes.get(hp) == Some(&b'"') {
+                        raw_str_hashes = Some(hp - (rpos + 1));
+                        bi = hp + 1;
+                        continue;
+                    }
+                }
+            }
+            if b == b'"' {
+                in_regular_str = true;
+                bi += 1;
+                continue;
+            }
+            // Character literal ('{', '}', '\'', '\x7b') without mistaking Rust lifetimes ('info)
+            if b == b'\'' {
+                if bytes.get(bi + 1) == Some(&b'\\') {
+                    let search_end = (bi + 12).min(bytes.len());
+                    if let Some(rel_end) =
+                        bytes[bi + 2..search_end].iter().position(|&c| c == b'\'')
+                    {
+                        bi = bi + 2 + rel_end + 1;
+                        continue;
+                    }
+                } else if bytes.get(bi + 2) == Some(&b'\'') && bytes.get(bi + 1) != Some(&b'\'') {
+                    bi += 3;
+                    continue;
+                }
+            }
+
+            if in_cfg_test {
+                if b == b'{' {
+                    brace_depth += 1;
+                    saw_brace = true;
+                } else if b == b'}' {
+                    brace_depth -= 1;
+                    if saw_brace && brace_depth <= 0 {
+                        in_cfg_test = false;
+                        // Keep scanning the rest of the line so comment/string state stays synced
+                    }
+                } else if b == b';' {
+                    saw_semi_outside = true;
+                }
+            }
+            bi += 1;
+        }
+
+        if in_cfg_test
+            && !saw_brace
+            && block_comment_depth == 0
+            && !in_regular_str
+            && raw_str_hashes.is_none()
+            && !trimmed.starts_with("#[")
+            && saw_semi_outside
+        {
+            in_cfg_test = false;
+        }
+
+        if emit_line {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Deep Solana Anchor / Native PDA & CPI security checks with workspace-wide Anchor context.
 pub fn analyze_solana_pda_depth_with_ctx(
     rel_path: &str,
     source: &str,
     ws_ctx: Option<&SolanaWorkspaceContext>,
 ) -> Vec<LocalStaticFinding> {
-    // Only scan before `#[cfg(test)]` so inline Rust unit test fixtures never false-positive
-    let prod_src = source.split("#[cfg(test)]").next().unwrap_or(source);
+    // Strip `#[cfg(test)]` items while preserving line numbers and production code after `mod tests;`
+    let prod_src = strip_cfg_test_items(source);
     if !prod_src.contains("use anchor_lang")
         && !prod_src.contains("use solana_program")
         && !prod_src.contains("anchor_lang::")
@@ -501,7 +668,7 @@ pub fn analyze_solana_pda_depth_with_ctx(
     {
         return Vec::new();
     }
-    let stripped = smg_graph::taint::strip_comments_simple(prod_src);
+    let stripped = smg_graph::taint::strip_comments_simple(&prod_src);
     let lines: Vec<&str> = stripped.lines().collect();
     let mut findings = Vec::new();
 
@@ -744,8 +911,8 @@ pub fn analyze_move_ultra_depth(rel_path: &str, source: &str) -> Vec<LocalStatic
             ));
         }
 
-        // 3. `public entry fun` mutating vault/treasury without `&signer` or Cap parameter
-        if trimmed.starts_with("public entry fun ") {
+        // 3. `public entry fun` / `entry public fun` mutating vault/treasury without `&signer` or Cap parameter
+        if trimmed.starts_with("public entry fun ") || trimmed.starts_with("entry public fun ") {
             let sig_window = lines[idx..(idx + 10).min(lines.len())].join(" ");
             let low = trimmed.to_ascii_lowercase();
             let mutates_treasury = low.contains("withdraw")
@@ -910,5 +1077,45 @@ module defi::vault {
         assert!(mids.contains(&"SMG-MOVE-ABILITY-LEAK"), "{mids:?}");
         assert!(mids.contains(&"SMG-MOVE-SHARED-CAP"), "{mids:?}");
         assert!(mids.contains(&"SMG-MOVE-ENTRY-NO-AUTH"), "{mids:?}");
+    }
+
+    #[test]
+    fn strip_cfg_test_handles_multiline_raw_strings_and_preserves_prod() {
+        let src = r##"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fixture_with_unbalanced_braces_in_raw_str() {
+        let broken = r#"
+            }}}
+            use solana_program::program::invoke_signed;
+            pub fn fake_cpi(ix: &Instruction, accs: &[AccountInfo]) {
+                invoke_signed(ix, accs, &[]).unwrap();
+            }
+        "#;
+        assert!(!broken.is_empty());
+    }
+}
+
+use solana_program::program::invoke_signed;
+pub fn real_prod_cpi(ix: &Instruction, accs: &[AccountInfo]) {
+    invoke_signed(ix, accs, &[]).unwrap();
+}
+"##;
+        let hits = analyze_solana_pda_depth("programs/vault/src/lib.rs", src);
+        let cpi_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| h.rule_id == "SMG-SOL-ARBITRARY-CPI")
+            .collect();
+        assert_eq!(
+            cpi_hits.len(),
+            1,
+            "must skip #[cfg(test)] raw-string fixture and still flag real_prod_cpi: {cpi_hits:#?}"
+        );
+        assert!(
+            cpi_hits[0].line >= 18,
+            "finding must be on real_prod_cpi after #[cfg(test)], got line {}",
+            cpi_hits[0].line
+        );
     }
 }

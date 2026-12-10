@@ -607,6 +607,88 @@ fn inspect_layer_tar_depth(
     Ok(())
 }
 
+fn safe_sha256_hex(digest: &str) -> Option<&str> {
+    let hex = digest.strip_prefix("sha256:")?;
+    if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+/// Resolves canonical bottom-to-top layer paths from OCI `index.json` (or unpacked Docker `manifest.json`).
+/// Returns `None` if no valid manifest is present, letting the caller fall back to sorted blobs.
+fn resolve_oci_layout_layer_paths(
+    target: &Path,
+    blobs_dir: &Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    // 1. Standard OCI Image Layout (`index.json` -> manifest blob -> `layers[].digest`)
+    if let Ok(index_raw) = fs::read_to_string(target.join("index.json"))
+        && let Ok(index_json) = serde_json::from_str::<serde_json::Value>(&index_raw)
+        && let Some(manifests) = index_json.get("manifests").and_then(|v| v.as_array())
+    {
+        let mut queue: Vec<String> = manifests
+            .iter()
+            .filter_map(|m| m.get("digest").and_then(|d| d.as_str()).map(String::from))
+            .collect();
+        let mut hops = 0usize;
+        while let Some(digest) = queue.first().cloned() {
+            queue.remove(0);
+            hops += 1;
+            if hops > 8 {
+                break;
+            }
+            let Some(hex) = safe_sha256_hex(&digest) else {
+                continue;
+            };
+            let Ok(m_raw) = fs::read_to_string(blobs_dir.join(hex)) else {
+                continue;
+            };
+            let Ok(m_json) = serde_json::from_str::<serde_json::Value>(&m_raw) else {
+                continue;
+            };
+            if let Some(layers) = m_json.get("layers").and_then(|v| v.as_array()) {
+                let paths: Vec<std::path::PathBuf> = layers
+                    .iter()
+                    .filter_map(|l| l.get("digest").and_then(|d| d.as_str()))
+                    .filter_map(safe_sha256_hex)
+                    .map(|h| blobs_dir.join(h))
+                    .collect();
+                if !paths.is_empty() {
+                    return Some(paths);
+                }
+            }
+            if let Some(sub_manifests) = m_json.get("manifests").and_then(|v| v.as_array()) {
+                for sm in sub_manifests {
+                    if let Some(d) = sm.get("digest").and_then(|v| v.as_str()) {
+                        queue.push(d.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Unpacked Docker save layout (`manifest.json` -> `[0].Layers[]`)
+    if let Ok(mf_raw) = fs::read_to_string(target.join("manifest.json"))
+        && let Ok(mf_json) = serde_json::from_str::<serde_json::Value>(&mf_raw)
+        && let Some(arr) = mf_json.as_array()
+        && let Some(first) = arr.first()
+        && let Some(layers) = first.get("Layers").and_then(|v| v.as_array())
+    {
+        let paths: Vec<std::path::PathBuf> = layers
+            .iter()
+            .filter_map(|l| l.as_str())
+            .filter(|rel| !rel.starts_with('/') && !rel.contains(".."))
+            .map(|rel| target.join(rel))
+            .collect();
+        if !paths.is_empty() {
+            return Some(paths);
+        }
+    }
+
+    None
+}
+
 /// Scans an OCI/Docker image `.tar` / `.tar.gz` archive OR an unpacked rootfs directory.
 pub fn scan_oci_image(
     target: &Path,
@@ -678,11 +760,18 @@ pub fn scan_oci_image(
             }
         }
         let blobs_dir = target.join("blobs").join("sha256");
-        if blobs_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&blobs_dir)
-        {
-            let mut blob_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-            blob_paths.sort();
+        let ordered_layers = resolve_oci_layout_layer_paths(target, &blobs_dir).or_else(|| {
+            if blobs_dir.is_dir()
+                && let Ok(entries) = fs::read_dir(&blobs_dir)
+            {
+                let mut blob_paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                blob_paths.sort();
+                Some(blob_paths)
+            } else {
+                None
+            }
+        });
+        if let Some(blob_paths) = ordered_layers {
             for bp in blob_paths.into_iter().take(128) {
                 if let Ok(meta) = fs::symlink_metadata(&bp)
                     && meta.is_file()
@@ -900,5 +989,36 @@ mod tests {
             format_distro_eco_with_ver("Ubuntu", "22.04:LTS"),
             "Ubuntu:22.04:LTS"
         );
+    }
+
+    #[test]
+    fn f4a_03_oci_layout_respects_index_json_layer_order() {
+        let dir = std::env::temp_dir().join(format!("smg_f4a_03_oci_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blobs = dir.join("blobs").join("sha256");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let manifest_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let base_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let upper_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        fs::write(
+            dir.join("index.json"),
+            format!(r#"{{"schemaVersion":2,"manifests":[{{"digest":"sha256:{manifest_hex}"}}]}}"#),
+        )
+        .unwrap();
+        fs::write(
+            blobs.join(manifest_hex),
+            format!(
+                r#"{{"schemaVersion":2,"layers":[{{"digest":"sha256:{base_hex}"}},{{"digest":"sha256:{upper_hex}"}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let resolved = resolve_oci_layout_layer_paths(&dir, &blobs).expect("should resolve");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0], blobs.join(base_hex));
+        assert_eq!(resolved[1], blobs.join(upper_hex));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

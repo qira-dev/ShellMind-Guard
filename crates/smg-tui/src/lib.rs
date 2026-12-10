@@ -25,7 +25,7 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 use session::{
-    BaselineEntry, TuiSessionPrefs, copy_clipboard, finding_baseline_key, load_baseline_keys,
+    BaselineEntry, TuiSessionPrefs, copy_clipboard, finding_matches_baseline, load_baseline_keys,
     load_session_prefs, save_session_prefs, write_baseline_file,
 };
 use smg_ai::{
@@ -440,6 +440,8 @@ pub(crate) struct TuiState {
     pub(crate) sandbox_has_boot_cmd: bool,
     cached_filtered_indices: Vec<usize>,
     cache_sig: Option<FilterSignature>,
+    virtual_window_start: usize,
+    cached_compound_chains_count: usize,
     show_logs: bool,
     show_help: bool,
     patch_modal: Option<(String, String)>,
@@ -505,6 +507,7 @@ impl TuiState {
         Self::sort_findings(&mut graph.findings, &verified_map);
 
         let prefs = load_session_prefs(project_root);
+        let cached_compound_chains_count = compound_chains_summary(&graph.findings).len();
         let baseline_keys = load_baseline_keys(project_root);
         let init_msg = format!(
             "Ready — Scanned {} files ({} sym · {} edges · {} routes) in {}ms. [/] Commands · [Ctrl+F] Search",
@@ -566,6 +569,8 @@ impl TuiState {
             sandbox_has_boot_cmd: false,
             cached_filtered_indices: Vec::new(),
             cache_sig: None,
+            virtual_window_start: 0,
+            cached_compound_chains_count,
             show_logs: false,
             show_help: false,
             patch_modal: None,
@@ -631,6 +636,12 @@ impl TuiState {
 
     fn compute_filtered_indices(&self) -> Vec<usize> {
         let q = self.search_query.trim().to_ascii_lowercase();
+        let canon_root = if self.hide_baselined && !self.baseline_keys.is_empty() {
+            fs::canonicalize(&self.project_root).ok()
+        } else {
+            None
+        };
+        let mut baseline_file_cache = std::collections::HashMap::new();
         self.graph
             .findings
             .iter()
@@ -638,7 +649,12 @@ impl TuiState {
             .filter(|(_, f)| {
                 if self.hide_baselined
                     && !self.baseline_keys.is_empty()
-                    && self.baseline_keys.contains(&finding_baseline_key(f))
+                    && finding_matches_baseline(
+                        canon_root.as_deref(),
+                        f,
+                        &self.baseline_keys,
+                        &mut baseline_file_cache,
+                    )
                 {
                     return false;
                 }
@@ -1038,10 +1054,16 @@ pub(crate) fn render_findings_queue(f: &mut Frame, area: Rect, state: &mut TuiSt
     } else {
         state.selected_idx.min(filtered_count - 1)
     };
+    let visible_items = ((area.height.saturating_sub(2)) as usize / 3).max(1) + 2;
+    let (win_start, win_end) = virtualized_window(filtered_count, sel_idx, visible_items);
+    state.virtual_window_start = win_start;
     if filtered_count == 0 {
         state.list_state.select(None);
     } else {
-        state.list_state.select(Some(sel_idx));
+        *state.list_state.offset_mut() = 0;
+        state
+            .list_state
+            .select(Some(sel_idx.saturating_sub(win_start)));
     }
 
     let items: Vec<ListItem> = if filtered_count == 0 {
@@ -1055,11 +1077,11 @@ pub(crate) fn render_findings_queue(f: &mut Frame, area: Rect, state: &mut TuiSt
             )),
         ])]
     } else {
-        state
-            .cached_filtered_indices
+        state.cached_filtered_indices[win_start..win_end]
             .iter()
             .enumerate()
-            .filter_map(|(idx, &raw_idx)| {
+            .filter_map(|(offset_idx, &raw_idx)| {
+                let idx = win_start + offset_idx;
                 let item = state.graph.findings.get(raw_idx)?;
                 let is_sel = idx == sel_idx;
                 let row_bg = if is_sel { BG_CARD_SELECTED } else { BG_CANVAS };
@@ -1263,6 +1285,11 @@ pub(crate) fn render_findings_queue(f: &mut Frame, area: Rect, state: &mut TuiSt
     } else {
         String::new()
     };
+    let chains_part = if state.cached_compound_chains_count > 0 {
+        format!(" · {} chains", state.cached_compound_chains_count)
+    } else {
+        String::new()
+    };
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
@@ -1270,8 +1297,13 @@ pub(crate) fn render_findings_queue(f: &mut Frame, area: Rect, state: &mut TuiSt
             .border_style(Style::default().fg(BORDER_ACTIVE))
             .title(Span::styled(
                 format!(
-                    " ◆ SMG Queue ({}/{}) · {}{}{} [f/c/b] ",
-                    filtered_count, total_findings, filter_label, cat_part, search_part,
+                    " ◆ SMG Queue ({}/{}) · {}{}{}{} [f/c/b] ",
+                    filtered_count,
+                    total_findings,
+                    filter_label,
+                    cat_part,
+                    search_part,
+                    chains_part,
                 ),
                 Style::default()
                     .fg(SEM_BRAND_CYAN)
@@ -3134,7 +3166,9 @@ pub fn run_tui(
                             .saturating_add(state.queue_area.height.saturating_sub(1));
                         if mouse.row >= inner_top && mouse.row < inner_bottom {
                             let rel_row = (mouse.row - inner_top) as usize;
-                            let clicked = state.list_state.offset() + (rel_row / 3);
+                            let clicked = state.virtual_window_start
+                                + state.list_state.offset()
+                                + (rel_row / 3);
                             if clicked < filtered_len {
                                 state.set_selected(clicked);
                             }

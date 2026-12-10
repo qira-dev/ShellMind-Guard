@@ -298,12 +298,13 @@ pub fn parse_structural_yaml_entries_with_offset(doc: &str, start_line: usize) -
                                         slot.push((child_rel, mk.clone(), mv.clone()));
                                     }
                                 }
+                                let is_merged_list = mk.is_empty();
                                 entries.push(YamlEntry {
                                     indent: merged_indent,
                                     line: ln,
                                     key: mk,
                                     value: mv,
-                                    is_list_item: false,
+                                    is_list_item: is_merged_list,
                                 });
                             }
                         }
@@ -340,7 +341,25 @@ pub fn parse_structural_yaml_entries_with_offset(doc: &str, start_line: usize) -
                 is_list_item,
             });
         } else if is_list_item && !body.is_empty() {
-            let clean_val = body.trim_matches(|c| c == '"' || c == '\'').to_string();
+            let resolved_body = body
+                .strip_prefix('*')
+                .and_then(|a| scalar_anchors.get(a.trim()))
+                .map(|s| s.as_str())
+                .unwrap_or(body);
+            let clean_val = resolved_body
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string();
+            if let Some((ref aname, a_indent, ref mut base_child)) = current_anchor
+                && indent > a_indent
+                && (anchors.contains_key(aname) || anchors.len() < MAX_ANCHORS)
+            {
+                let base = *base_child.get_or_insert(indent);
+                let rel_indent = indent.saturating_sub(base);
+                let slot = anchors.entry(aname.clone()).or_default();
+                if slot.len() < MAX_ANCHOR_ENTRIES {
+                    slot.push((rel_indent, String::new(), clean_val.clone()));
+                }
+            }
             entries.push(YamlEntry {
                 indent,
                 line: ln,
@@ -416,6 +435,23 @@ mod tests {
             entries
                 .iter()
                 .any(|e| e.is_list_item && e.key.is_empty() && e.value == "arn:aws:iam::*:root")
+        );
+        // Audit F1-06: list items inside &anchor merges and *alias inside list items
+        let yml_list = "x-star: &s \"*\"\nx-caps: &bad_caps\n  add:\n    - SYS_ADMIN\n    - *s\ncapabilities:\n  <<: *bad_caps\n";
+        let list_entries = parse_structural_yaml_entries(yml_list);
+        assert_eq!(
+            list_entries
+                .iter()
+                .filter(|e| e.is_list_item && e.value == "SYS_ADMIN")
+                .count(),
+            2
+        );
+        assert_eq!(
+            list_entries
+                .iter()
+                .filter(|e| e.is_list_item && e.value == "*")
+                .count(),
+            2
         );
         assert!(
             entries

@@ -274,6 +274,8 @@ pub struct CdpSession {
     pending: std::collections::HashMap<u64, Value>,
     load_fired: bool,
     xhr_urls: Vec<String>,
+    extra_headers: Vec<(String, String)>,
+    target_origin: Option<String>,
     pub timeout: Duration,
 }
 
@@ -288,24 +290,23 @@ impl CdpSession {
             pending: std::collections::HashMap::new(),
             load_fired: false,
             xhr_urls: Vec::new(),
+            extra_headers: Vec::new(),
+            target_origin: None,
             timeout: Duration::from_secs(15),
         })
     }
 
-    /// Forwards authenticated crawl headers (e.g. Cookie, Authorization) to the
-    /// headless Chrome network stack via `Network.setExtraHTTPHeaders`.
+    /// Registers authenticated crawl headers (e.g. Cookie, Authorization) to be
+    /// injected strictly on same-origin target requests via CDP `Fetch.requestPaused`
+    /// (preventing cross-origin auth leakage to third-party subresources).
     pub fn set_extra_headers(
         &mut self,
         headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
-        if headers.is_empty() {
-            return Ok(());
-        }
-        let mut map = serde_json::Map::new();
-        for (k, v) in headers {
-            map.insert(k.clone(), Value::String(v.clone()));
-        }
-        let _ = self.call("Network.setExtraHTTPHeaders", json!({ "headers": map }))?;
+        self.extra_headers = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Ok(())
     }
 
@@ -371,6 +372,45 @@ impl CdpSession {
         let method = v.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "Page.loadEventFired" {
             self.load_fired = true;
+        } else if method == "Fetch.requestPaused" {
+            if let Some(req_id) = v.pointer("/params/requestId").and_then(Value::as_str) {
+                let req_url = v
+                    .pointer("/params/request/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let same_origin = self.target_origin.as_deref().is_some_and(|orig| {
+                    reqwest::Url::parse(req_url)
+                        .map(|u| u.origin().ascii_serialization() == orig)
+                        .unwrap_or(false)
+                });
+                if same_origin && !self.extra_headers.is_empty() {
+                    let mut merged: Vec<(String, String)> = v
+                        .pointer("/params/request/headers")
+                        .and_then(Value::as_object)
+                        .map(|obj| {
+                            obj.iter()
+                                .filter_map(|(k, val)| {
+                                    val.as_str().map(|s| (k.clone(), s.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (ek, ev) in &self.extra_headers {
+                        merged.retain(|(k, _)| !k.eq_ignore_ascii_case(ek));
+                        merged.push((ek.clone(), ev.clone()));
+                    }
+                    let hdr_entries: Vec<Value> = merged
+                        .into_iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    let _ = self.send(
+                        "Fetch.continueRequest",
+                        json!({ "requestId": req_id, "headers": hdr_entries }),
+                    );
+                } else {
+                    let _ = self.send("Fetch.continueRequest", json!({ "requestId": req_id }));
+                }
+            }
         } else if method == "Network.requestWillBeSent" {
             let url = v
                 .pointer("/params/request/url")
@@ -477,7 +517,9 @@ impl CdpSession {
             bail!("CDP navigation only permits http:// and https:// URLs");
         }
         let mut blocked_urls = vec![
+            "*://169.254.*/*",
             "*://169.254.169.254/*",
+            "*://169.254.170.2/*",
             "*://[fd00:ec2::254]/*",
             "*://100.100.100.200/*",
             "*://192.0.0.192/*",
@@ -485,27 +527,21 @@ impl CdpSession {
             "*://metadata.azure.com/*",
             "file://*",
         ];
-        // F9B-02: When navigating a remote (non-lab/non-loopback) webpage, block loopback
-        // and RFC1918 subresource requests so a malicious remote page cannot pivot headless
-        // Chrome into local developer daemons.
+        // F9B-03: Use strict IpAddr parsing so public 172.2.x.x is never treated as RFC1918,
+        // and block all 127.0.0.0/8 + 169.254.0.0/16 + RFC1918 subresources on remote scans.
         let is_local_or_rfc1918 = parsed.host_str().is_some_and(|h| {
             let clean = h.trim_matches(['[', ']']).to_ascii_lowercase();
-            clean == "localhost"
-                || clean == "127.0.0.1"
-                || clean == "::1"
-                || clean.starts_with("10.")
-                || clean.starts_with("192.168.")
-                || clean.starts_with("172.16.")
-                || clean.starts_with("172.17.")
-                || clean.starts_with("172.18.")
-                || clean.starts_with("172.19.")
-                || clean.starts_with("172.2")
-                || clean.starts_with("172.30.")
-                || clean.starts_with("172.31.")
+            if clean == "localhost" {
+                return true;
+            }
+            clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() || crate::idor_audit::is_lab_ip(ip))
         });
         if allow_remote && !is_local_or_rfc1918 {
             blocked_urls.extend_from_slice(&[
                 "*://localhost/*",
+                "*://127.*/*",
                 "*://127.0.0.1/*",
                 "*://0.0.0.0/*",
                 "*://[::1]/*",
@@ -529,6 +565,16 @@ impl CdpSession {
                 "*://172.30.*/*",
                 "*://172.31.*/*",
             ]);
+        }
+        let origin_str = parsed.origin().ascii_serialization();
+        self.target_origin = Some(origin_str.clone());
+        if !self.extra_headers.is_empty() {
+            let _ = self.call(
+                "Fetch.enable",
+                json!({
+                    "patterns": [{ "urlPattern": format!("{origin_str}/*") }]
+                }),
+            );
         }
         let _ = self.call(
             "Network.setBlockedURLs",

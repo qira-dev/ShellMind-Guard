@@ -78,21 +78,51 @@ fn test_all_emitted_rule_ids_exist_in_rule_catalog() {
         let raw = fs::read_to_string(&path).expect("read rs file");
         // Strip inline #[cfg(test)] tail so synthetic test IDs do not pollute production checks
         let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
-        for line in prod.lines() {
-            let t = line.trim();
-            let emits_rule = t.contains("rule_id:")
-                || t.starts_with("id: \"SMG-")
-                || t.contains("make_phase9_finding(");
-            if !emits_rule {
+        let allowed_internal = BTreeSet::from([
+            // Legacy codemod match arms
+            "SMG-IAC-001",
+            "SMG-DOCKER-001",
+            "SMG-SSRF-002",
+            "SMG-TLS-INSECURE",
+            // Internal dedup buckets in smg-graph/src/lattice.rs
+            "SMG-SEC-PRIVKEY",
+            "SMG-CRYPTO-DEDUP",
+            "SMG-CONTAINER-DEDUP",
+            // Non-rule finding_id for sandbox boot status
+            "SMG-SANDBOX-BOOT",
+        ]);
+        for (line_idx, line) in prod.lines().enumerate() {
+            // Strip line comments so doc/comment examples are not treated as emitted rules
+            let code_part = line.split("//").next().unwrap_or(line).trim();
+            if code_part.is_empty()
+                || code_part.starts_with('*')
+                || code_part.starts_with("/*")
+                || code_part.contains("=>")
+                || code_part.contains("starts_with(")
+                || code_part.contains("ends_with(")
+                || code_part.contains("contains(")
+                || code_part.contains("matches!")
+                || code_part.contains("==")
+                || code_part.contains("!=")
+            {
                 continue;
             }
-            for tok in extract_smg_tokens(t) {
-                // Skip legacy codemod match arms (`"SMG-IAC-001" | "SMG-DOCKER-001" | "SMG-SSRF-002"`)
-                if t.contains("=>") {
-                    continue;
-                }
-                if !catalog_ids.contains(tok.as_str()) {
-                    missing.push(format!("{}: {}", path.display(), tok));
+            // Extract quoted `"SMG-..."` string literals across both single-line and multi-line calls
+            let mut rest = code_part;
+            while let Some(q_start) = rest.find("\"SMG-") {
+                let after = &rest[q_start + 1..];
+                if let Some(q_end) = after.find('"') {
+                    let lit = &after[..q_end];
+                    for tok in extract_smg_tokens(lit) {
+                        if !catalog_ids.contains(tok.as_str())
+                            && !allowed_internal.contains(tok.as_str())
+                        {
+                            missing.push(format!("{}:{}: {}", path.display(), line_idx + 1, tok));
+                        }
+                    }
+                    rest = &after[q_end + 1..];
+                } else {
+                    break;
                 }
             }
         }

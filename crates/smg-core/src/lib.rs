@@ -17,6 +17,6 @@ pub use scanner::{
     IndexedFile, Language, ScanOptions, ScanSummary, has_generated_header, is_generated_file_path,
     is_test_source_path, normalize_rel_path_posix_nfc, scan_repository,
     scan_repository_metadata_signature, scan_repository_with_options, set_include_tests,
-    strip_utf8_bom,
+    strip_utf8_bom, whitespace_normalized_line_hash,
 };
 pub use store::{DeltaStats, StateStore, StoredFinding};

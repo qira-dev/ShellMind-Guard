@@ -919,6 +919,30 @@ fn is_dynamic_sql_stmt(stmt: &str, has_sql_var_taint: bool, has_dyn_sql_var: boo
     ((sql_verb_re().is_match(stmt) || has_sql_var_taint) && has_concat_or_interp) || has_dyn_sql_var
 }
 
+/// Audit F2C-01: Returns the comment-stripped outer route call text excluding an inline
+/// closure/lambda span so decorator/fluent-middleware guard detection never promotes
+/// non-dominating body tokens (dead branches or post-sink guards) into unconditional guards.
+pub(crate) fn strip_span_from_outer_text(
+    outer_node: Node,
+    inner_body: Option<Node>,
+    src: &[u8],
+) -> String {
+    let o_start = outer_node.start_byte();
+    let o_end = outer_node.end_byte();
+    let raw = if let Some(body) = inner_body {
+        let b_start = body.start_byte().clamp(o_start, o_end);
+        let b_end = body.end_byte().clamp(b_start, o_end);
+        let mut out = String::with_capacity((b_start - o_start) + (o_end - b_end) + 1);
+        out.push_str(std::str::from_utf8(&src[o_start..b_start]).unwrap_or(""));
+        out.push(' ');
+        out.push_str(std::str::from_utf8(&src[b_end..o_end]).unwrap_or(""));
+        out
+    } else {
+        node_text(outer_node, src).to_string()
+    };
+    strip_comments(&raw)
+}
+
 fn is_safe_const_exec_call(stmt_low: &str) -> bool {
     for pat in [
         "execve(",

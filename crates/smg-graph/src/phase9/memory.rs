@@ -691,17 +691,26 @@ fn scan_c_cpp_function(
                         && !after_star.contains('+')
                         && !after_star.contains("<<")
                 };
-                // GAP-214 & GAP-225: C++ `std::string::size() + 1` or widened `static_cast<size_t>(non_neg_int) + 1`
-                let is_safe_cpp_size_plus_one = expr_nospace.ends_with("+1")
-                    && !expr_nospace.contains('*')
-                    && !expr_nospace.contains("<<")
-                    && (expr_nospace.contains("static_cast<size_t>(")
-                        || preceding_cache
-                            .get_or_insert_with(|| lines[..idx].join("\n"))
-                            .contains(".size ()")
-                        || preceding_cache
-                            .get_or_insert_with(|| lines[..idx].join("\n"))
-                            .contains(".size()"));
+                // GAP-214 & GAP-225 & Audit F2C-04: C++ `std::string::size() + 1` or widened
+                // `static_cast<size_t>(non_neg_int) + 1`, or a single identifier directly assigned
+                // from `.size()` (never suppressing multi-term `a + b + 1` or unrelated vars).
+                let is_safe_cpp_size_plus_one =
+                    expr_nospace.strip_suffix("+1").is_some_and(|lhs_no_one| {
+                        !lhs_no_one.contains('*')
+                            && !lhs_no_one.contains("<<")
+                            && !lhs_no_one.contains('+')
+                            && (lhs_no_one.ends_with(".size()")
+                                || lhs_no_one.contains("static_cast<size_t>(")
+                                || (!lhs_no_one.is_empty()
+                                    && lhs_no_one.chars().all(|c| c.is_alphanumeric() || c == '_')
+                                    && lines[..idx].iter().any(|pl| {
+                                        let pl_ns: String =
+                                            pl.chars().filter(|c| !c.is_whitespace()).collect();
+                                        (pl_ns.contains(&format!("{lhs_no_one}="))
+                                            || pl_ns.contains(&format!("*{lhs_no_one}=")))
+                                            && pl_ns.contains(".size()")
+                                    })))
+                    });
                 let has_arith = !is_idiomatic_strlen_plus_one
                     && !is_unary_ptr_deref_only
                     && !is_safe_cpp_size_plus_one
@@ -881,6 +890,7 @@ fn walk_rust_unsafe(
                 rel_path,
                 &name,
                 &fn_code,
+                std::str::from_utf8(src).unwrap_or(""),
                 out,
             );
             return;
@@ -908,6 +918,7 @@ fn walk_rust_unsafe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_rust_unsafe_block_lines(
     block_code: &str,
     start_ln: usize,
@@ -915,9 +926,11 @@ fn walk_rust_unsafe_block_lines(
     rel_path: &str,
     fn_name: &str,
     enclosing_fn_code: &str,
+    raw_file_src: &str,
     out: &mut Vec<LocalStaticFinding>,
 ) {
     let fn_lines: Vec<&str> = enclosing_fn_code.lines().collect();
+    let raw_file_lines: Vec<&str> = raw_file_src.lines().collect();
     let has_checked_arith = enclosing_fn_code.contains("checked_mul")
         || enclosing_fn_code.contains("checked_add")
         || enclosing_fn_code.contains("saturating_");
@@ -952,9 +965,10 @@ fn walk_rust_unsafe_block_lines(
                 && !enclosing_fn_code.contains("as_mut_ptr"));
         // Also track named `let [mut] x = MaybeUninit...::uninit(); ... x.assume_init()` without `.write(`/`.as_mut_ptr()`
         // Skip `ReadBuf::assume_init(n)` (takes a count argument) and `assume_init()` preceded by an explicit `// SAFETY:` invariant comment.
+        // Audit F2C-05: Check `// SAFETY:` against the unstripped `raw_file_lines` (not comment-stripped `fn_lines`).
         let is_zero_arg_assume_init = trimmed.contains(".assume_init()");
-        let fn_rel_idx = ln.saturating_sub(fn_start_ln).min(fn_lines.len());
-        let has_safety_comment = fn_lines[fn_rel_idx.saturating_sub(3)..fn_rel_idx]
+        let raw_idx = ln.saturating_sub(1).min(raw_file_lines.len());
+        let has_safety_comment = raw_file_lines[raw_idx.saturating_sub(3)..raw_idx]
             .iter()
             .any(|l| l.contains("// SAFETY:") || l.contains("// safety:"));
         if !is_uninit_ub
@@ -1121,6 +1135,7 @@ fn walk_rust_unsafe_in_fn(
             rel_path,
             fn_name,
             enclosing_fn_code,
+            std::str::from_utf8(src).unwrap_or(""),
             out,
         );
         return;

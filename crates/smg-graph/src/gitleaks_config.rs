@@ -242,18 +242,37 @@ impl GitleaksConfig {
         full_source: &str,
     ) -> Vec<LocalStaticFinding> {
         let mut out = Vec::new();
+        let low_source = full_source.to_ascii_lowercase();
         for rule in &self.custom_rules {
             if !rule.regex.as_str().contains("\\n") && !rule.regex.as_str().contains("(?s") {
                 continue;
             }
+            if !rule.keywords.is_empty() && !rule.keywords.iter().any(|k| low_source.contains(k)) {
+                continue;
+            }
+            let canonical_rule_id = format!("SMG-SEC-CUSTOM-{}", sanitize_rule_suffix(&rule.id));
             for m in rule.regex.find_iter(full_source) {
+                let line_start = full_source[..m.start()]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let line_end = full_source[m.start()..]
+                    .find('\n')
+                    .map(|i| m.start() + i)
+                    .unwrap_or(full_source.len());
+                let matched_line = &full_source[line_start..line_end];
+                if has_inline_allow_marker(matched_line) {
+                    continue;
+                }
                 let line_num = full_source[..m.start()]
                     .bytes()
                     .filter(|&b| b == b'\n')
                     .count()
                     + 1;
                 let tok = m.as_str();
-                if self.is_fingerprint_ignored(None, rel_path, &rule.id, line_num) {
+                if self.is_fingerprint_ignored(None, rel_path, &rule.id, line_num)
+                    || self.is_fingerprint_ignored(None, rel_path, &canonical_rule_id, line_num)
+                {
                     continue;
                 }
                 if let Some(min_e) = rule.min_entropy
@@ -261,8 +280,16 @@ impl GitleaksConfig {
                 {
                     continue;
                 }
+                if self.is_allowed(rel_path, None, matched_line, tok)
+                    || rule
+                        .allowlists
+                        .iter()
+                        .any(|a| a.matches(rel_path, None, matched_line, tok))
+                {
+                    continue;
+                }
                 out.push(LocalStaticFinding {
-                    rule_id: format!("SMG-GITLEAKS-{}", rule.id.to_ascii_uppercase()),
+                    rule_id: canonical_rule_id.clone(),
                     severity: "HIGH".into(),
                     title: if rule.description.is_empty() {
                         format!(

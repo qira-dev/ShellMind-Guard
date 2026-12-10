@@ -1205,11 +1205,18 @@ async fn send_raw_protocol_probe(
         }
     })
     .await;
-    let raw = String::from_utf8_lossy(&buf).into_owned();
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
-        .map(|(h, b)| (h.to_string(), b.to_string()))
-        .unwrap_or_else(|| (raw.clone(), String::new()));
+    let (head, body) = if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let head_str = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+        let body_bytes = &buf[hdr_end + 4..];
+        let decoded = if is_chunked_encoding(&head_str) {
+            decode_chunked_body(body_bytes)
+        } else {
+            String::from_utf8_lossy(body_bytes).into_owned()
+        };
+        (head_str, decoded)
+    } else {
+        (String::from_utf8_lossy(&buf).into_owned(), String::new())
+    };
     let status = head
         .lines()
         .next()
@@ -2426,6 +2433,36 @@ mod tests {
             .unwrap();
         let (code, body, _) = read_probe_bounded(&mut ps).await.unwrap();
         assert_eq!(code, 200);
+        assert!(is_failure_envelope(code, &body));
+    }
+
+    #[tokio::test]
+    async fn f602_send_raw_protocol_probe_decodes_chunked_csrf_error_envelope() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let payload = r#"{"ok":false,"error":"csrf"}"#;
+                let chunked = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(chunked.as_bytes()).await;
+            }
+        });
+
+        let (code, _head, body) = send_raw_protocol_probe(
+            port,
+            false,
+            "POST /api/transfer HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.shellmind.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, r#"{"ok":false,"error":"csrf"}"#);
         assert!(is_failure_envelope(code, &body));
     }
 

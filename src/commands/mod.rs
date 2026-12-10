@@ -327,6 +327,7 @@ pub(crate) fn launch_tui_dashboard(args: UiLaunchArgs) -> Result<()> {
             sandbox_tls: hook_tls,
             mock_shims: hook_shims,
             cgroup_v2: hook_cg,
+            profile: None,
         })
         .map(|o| o.graph)
     });
@@ -569,26 +570,13 @@ pub fn run_cli() -> Result<ExitCode> {
                     sandbox_tls,
                     mock_shims,
                     cgroup_v2,
+                    profile: profile.map(|p| p.to_scan_profile()),
                 },
                 changed_since.as_deref(),
                 include_generated,
                 run_pqc,
                 cbom.as_deref(),
             )?;
-            let effective_profile = profile.map(|p| p.to_scan_profile()).unwrap_or_else(|| {
-                ShellMindGuardConfig::load_trusted_from_dir(&path, trust_repo_config)
-                    .map(|c| c.scan.profile)
-                    .unwrap_or(smg_core::ScanProfile::Core)
-            });
-            if effective_profile == smg_core::ScanProfile::Core {
-                outcome.graph.findings.retain(|f| {
-                    smg_core::rule_enabled_in_profile(&f.rule_id, effective_profile)
-                        || (run_pqc
-                            && (f.rule_id.starts_with("SMG-PQC-")
-                                || f.rule_id == "SMG-TLS-PQC-READY"
-                                || f.rule_id == "SMG-ELF-QUANTUM-VULN"))
-                });
-            }
             apply_phase21_secrets_extensions(
                 &path,
                 &layers,
@@ -888,6 +876,7 @@ pub fn run_cli() -> Result<ExitCode> {
                                 sandbox_tls,
                                 mock_shims,
                                 cgroup_v2,
+                                profile: profile.map(|p| p.to_scan_profile()),
                             },
                             changed_since.as_deref(),
                             include_generated,
@@ -1484,11 +1473,28 @@ pub fn run_cli() -> Result<ExitCode> {
                             println!("  [{}] {} — {}", f.severity, f.id, f.title);
                         }
                     }
-                    return Ok(if report.findings.is_empty() {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    });
+                    if let Some(threshold) = fail_on {
+                        let threshold_rank = match threshold {
+                            FailSeverity::Critical => 4,
+                            FailSeverity::High => 3,
+                            FailSeverity::Medium => 2,
+                            FailSeverity::Low => 1,
+                        };
+                        let failed = report.findings.iter().any(|f| {
+                            let rank = match f.severity.to_ascii_uppercase().as_str() {
+                                "CRITICAL" => 4,
+                                "HIGH" => 3,
+                                "MEDIUM" => 2,
+                                "LOW" => 1,
+                                _ => 0,
+                            };
+                            rank >= threshold_rank
+                        });
+                        if failed {
+                            return Ok(ExitCode::from(1));
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
                 }
                 #[cfg(not(feature = "pqc"))]
                 {

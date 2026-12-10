@@ -268,8 +268,16 @@ pub(crate) fn write_rendered_output(output: Option<&Path>, text: &str) -> Result
         fs::write(out_path, text)?;
         eprintln!("[SMG] Wrote scan report -> {}", out_path.display());
     } else {
-        print!("{}", text);
-        let _ = std::io::stdout().flush();
+        let mut stdout = std::io::stdout().lock();
+        if let Err(e) = stdout
+            .write_all(text.as_bytes())
+            .and_then(|_| stdout.flush())
+        {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
     }
     Ok(())
 }

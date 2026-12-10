@@ -12,6 +12,42 @@
       "id": "SMG-AUTH-001",
       "rule_id": "SMG-AUTH-001",
       "severity": "HIGH",
+      "title": "Unauthenticated path to SqlWrite in `update_role_in_db`",
+      "file": "src/db/queries.rs",
+      "line": 1,
+      "status": "SUSPECT_UNGUARDED",
+      "confidence": "CONFIRMED",
+      "entry_route": "POST /api/v1/admin/promote",
+      "sink_kind": "SqlWrite",
+      "missing_guard": "Auth",
+      "witness_path": [
+        {
+          "file": "src/main.rs",
+          "symbol": "POST /api/v1/admin/promote",
+          "line": 5
+        },
+        {
+          "file": "src/services/account.rs",
+          "symbol": "promote_user_role",
+          "line": 3
+        },
+        {
+          "file": "src/db/queries.rs",
+          "symbol": "update_role_in_db",
+          "line": 1
+        }
+      ],
+      "remediation": "Add authentication middleware (e.g. JWT/session check like `requireAuth`) before invoking this handler.",
+      "proof_reasons": [
+        "O(V+E)Lattice",
+        "CFGDominated",
+        "AuthGuardMissing"
+      ]
+    },
+    {
+      "id": "SMG-AUTH-002",
+      "rule_id": "SMG-AUTH-001",
+      "severity": "HIGH",
       "title": "Unauthenticated path to AuthMutation in `promote_user_role`",
       "file": "src/services/account.rs",
       "line": 3,

@@ -108,6 +108,7 @@ pub struct Matcher {
     pub part: Option<String>,
     pub condition: Option<String>,
     pub negative: bool,
+    #[serde(alias = "case-insensitive")]
     pub case_insensitive: bool,
 }
 
@@ -140,10 +141,13 @@ pub struct HttpBlock {
     pub headers: Option<HashMap<String, serde_yaml_ng::Value>>,
     pub body: Option<String>,
     pub redirects: Option<bool>,
+    #[serde(alias = "max-redirects")]
     pub max_redirects: Option<usize>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
+    #[serde(alias = "stop-at-first-match")]
     pub stop_at_first_match: bool,
     pub payloads: Option<serde_yaml_ng::Value>,
     pub race: bool,
@@ -160,6 +164,7 @@ pub struct DnsBlock {
     pub class: Option<String>,
     pub retries: usize,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -177,10 +182,12 @@ pub struct NetworkBlock {
     pub host: Option<OneOrMany<String>>,
     pub ports: Option<OneOrMany<PortVal>>,
     pub inputs: Option<Vec<NetworkInput>>,
+    #[serde(alias = "read-size")]
     pub read_size: Option<usize>,
     pub tls: Option<serde_yaml_ng::Value>,
     pub sni: Option<String>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -214,6 +221,7 @@ pub struct NucleiTemplate {
 pub struct FileBlock {
     pub extensions: Vec<String>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -227,6 +235,7 @@ pub struct SslBlock {
     pub port: Option<u16>,
     pub sni: Option<String>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -239,6 +248,7 @@ pub struct WsBlock {
     pub url: Option<String>,
     pub inputs: Option<Vec<NetworkInput>>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -251,6 +261,7 @@ pub struct WsBlock {
 pub struct HeadlessBlock {
     pub steps: Vec<HeadlessStep>,
     pub matchers: Vec<Matcher>,
+    #[serde(alias = "matchers-condition")]
     pub matchers_condition: Option<String>,
     pub extractors: Vec<Extractor>,
 }
@@ -878,6 +889,7 @@ fn send_request(
     headers: &[(String, String)],
     body: &str,
     follow_redirects: bool,
+    max_redirects: usize,
 ) -> Result<HttpResponse> {
     // Unconditionally enforce IMDS/link-local denial & lab-scope gate on every
     // final substituted destination URL (Council T5).
@@ -894,8 +906,8 @@ fn send_request(
             .collect();
         sorted_hdrs.sort_unstable();
         Some(format!(
-            "GET|{}|{:?}|{}",
-            url, sorted_hdrs, follow_redirects
+            "GET|{}|{:?}|{}|{}",
+            url, sorted_hdrs, follow_redirects, max_redirects
         ))
     } else {
         None
@@ -913,7 +925,11 @@ fn send_request(
         bail!("Template HTTP request budget ({MAX_TEMPLATE_HTTP_REQUESTS}) exceeded for this run");
     }
 
-    let max_redir = if follow_redirects { 10 } else { 0 };
+    let max_redir = if follow_redirects {
+        max_redirects.min(10)
+    } else {
+        0
+    };
     let body_opt = (!body.is_empty()).then_some(body.as_bytes());
     let resp = runners.client.send_with_redirect_limit(
         method.clone(),
@@ -971,12 +987,28 @@ pub fn execute_http_block(
                 last_err = Some(format!("unsupported HTTP method {}", parsed.method));
                 continue;
             };
+            if matches!(method, reqwest::Method::CONNECT | reqwest::Method::TRACE) {
+                last_err = Some(format!(
+                    "method {} not allowed in detection mode",
+                    parsed.method
+                ));
+                continue;
+            }
             let url = build_url(&vars.base_url, &parsed.target);
             let mut headers = parsed.headers;
             if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
                 headers.push(("Host".into(), vars.hostname.clone()));
             }
-            match send_request(runners, &method, &url, &headers, &parsed.body, follow) {
+            let max_redir = block.max_redirects.unwrap_or(10).min(10);
+            match send_request(
+                runners,
+                &method,
+                &url,
+                &headers,
+                &parsed.body,
+                follow,
+                max_redir,
+            ) {
                 Ok(resp) => {
                     if !block.matchers.is_empty()
                         && evaluate_matchers(
@@ -1034,7 +1066,8 @@ pub fn execute_http_block(
             headers.push(("Host".into(), vars.hostname.clone()));
         }
         let body = substitute(block.body.as_deref().unwrap_or_default(), vars, extra);
-        match send_request(runners, &method, &url, &headers, &body, follow) {
+        let max_redir = block.max_redirects.unwrap_or(10).min(10);
+        match send_request(runners, &method, &url, &headers, &body, follow, max_redir) {
             Ok(resp) => {
                 if !block.matchers.is_empty()
                     && evaluate_matchers(
@@ -1119,7 +1152,11 @@ fn matcher_on_text(m: &Matcher, text: &str, resp: &HttpResponse, vars: &Vars) ->
                 all &= hay.contains(&needle);
                 any |= hay.contains(&needle);
             }
-            Some(if cond_and { all } else { any })
+            Some(if cond_and {
+                all && !words.is_empty()
+            } else {
+                any
+            })
         }
         "regex" => {
             let patterns = m.regex.as_ref()?.to_vec();
@@ -2174,11 +2211,24 @@ pub fn execute_file_block(block: &FileBlock, target: &str) -> Result<Vec<(String
     }
     let canon_root = fs::canonicalize(root)
         .with_context(|| format!("Failed canonicalizing file target '{}'", root.display()))?;
-    const SENSITIVE_SYSTEM_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/boot"];
+    const SENSITIVE_SYSTEM_PREFIXES: &[&str] = &[
+        "/etc",
+        "/private/etc",
+        "/private/var/db",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/boot",
+    ];
     let root_str = canon_root.to_string_lossy();
+    let root_low = root_str.replace('\\', "/").to_ascii_lowercase();
     if SENSITIVE_SYSTEM_PREFIXES
         .iter()
         .any(|p| root_str == *p || root_str.starts_with(&format!("{p}/")))
+        || root_low == "c:/windows/system32"
+        || root_low.starts_with("c:/windows/system32/")
+        || root_low.starts_with("//?/c:/windows/system32")
     {
         bail!(
             "Refusing system directory '{}' in template `file:` engine",

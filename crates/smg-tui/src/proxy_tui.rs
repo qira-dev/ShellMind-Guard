@@ -141,15 +141,26 @@ pub fn decode_all(text: &str) -> Vec<(String, String)> {
 
 fn is_forbidden_imds_or_link_local_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets() == [100, 100, 100, 200]
+                || v4.octets() == [192, 0, 0, 192]
+        }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                mapped.is_link_local() || mapped.is_unspecified()
+                is_forbidden_imds_or_link_local_ip(std::net::IpAddr::V4(mapped))
             } else {
                 let segs = v6.segments();
                 v6.is_unspecified()
                     || (segs[0] & 0xffc0) == 0xfe80
-                    || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                    || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+                    || (segs[0] == 0x0064
+                        && segs[1] == 0xff9b
+                        && segs[2] == 0
+                        && segs[3] == 0
+                        && segs[4] == 0
+                        && segs[5] == 0)
             }
         }
     }
@@ -482,8 +493,13 @@ impl App {
                 Ok(e) => e,
                 Err(_) => return,
             };
+            const MAX_ENTRIES: usize = 5_000;
             let id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
             entries.push(Arc::new(ProxyEntry { id, ..entry }));
+            if entries.len() > MAX_ENTRIES {
+                let overflow = entries.len() - MAX_ENTRIES;
+                entries.drain(0..overflow);
+            }
             id
         };
         self.selected_id = Some(id);

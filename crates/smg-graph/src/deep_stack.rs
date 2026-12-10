@@ -511,7 +511,7 @@ fn scan_frontend_ast_inner(
             ));
         } else if ftxt == "window.open"
             && has_dom_untrusted_source(args_txt)
-            && !has_url_scheme_guard(full_src)
+            && !has_url_scheme_guard(enclosing_function_pre_sink_text(node, src))
         {
             out.push(make_deep_finding(
                 "SMG-SSRF-REDIRECT",
@@ -541,7 +541,7 @@ fn scan_frontend_ast_inner(
             || ltxt == "location.href"
             || ltxt == "document.location")
             && has_dom_untrusted_source(rtxt)
-            && !has_url_scheme_guard(full_src)
+            && !has_url_scheme_guard(enclosing_function_pre_sink_text(node, src))
         {
             out.push(make_deep_finding(
                 "SMG-SSRF-REDIRECT",
@@ -997,6 +997,29 @@ fn has_dom_untrusted_source(expr: &str) -> bool {
         || expr.contains("searchParams.get")
         || expr.contains("document.URL")
         || expr.contains("document.referrer")
+}
+
+/// Audit F2B-02: Return the pre-sink slice of the enclosing function/method/arrow
+/// (rather than the entire file) so a URL scheme guard in an unrelated helper function
+/// never suppresses DOM Open Redirect findings in another function.
+fn enclosing_function_pre_sink_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
+    let sink_start = node.start_byte();
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "function"
+                | "arrow_function"
+                | "method_definition"
+        ) {
+            let start = p.start_byte().min(sink_start);
+            return std::str::from_utf8(&src[start..sink_start]).unwrap_or("");
+        }
+        cur = p.parent();
+    }
+    std::str::from_utf8(&src[..sink_start]).unwrap_or("")
 }
 
 fn has_url_scheme_guard(full_src: &str) -> bool {

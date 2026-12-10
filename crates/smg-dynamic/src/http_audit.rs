@@ -355,7 +355,16 @@ fn probe_graphql_introspection(
     ) {
         let status = resp.status;
         let body = resp.body_lossy();
-        if (200..300).contains(&status) && body.contains("__schema") {
+        let has_introspection_schema = (200..300).contains(&status)
+            && serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/data/__schema/types")
+                        .and_then(|t| t.as_array())
+                        .map(|a| !a.is_empty())
+                })
+                .unwrap_or(false);
+        if has_introspection_schema {
             dedup_insert(
                 findings,
                 DastFinding {

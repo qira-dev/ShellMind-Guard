@@ -1154,13 +1154,15 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 .unwrap_or("")
                 .replace("\n", "")
                 .replace("\r", "");
-            // GAP-219: Only count genuine Base64 PEM body lines (pure Base64 chars, no code syntax/spaces)
+            // GAP-219: Only count genuine Base64 PEM/PGP body lines (pure Base64 chars, no code syntax/spaces)
             // and ignore inline code after a closed string literal (`"-----BEGIN PRIVATE KEY-----", ...`).
+            // Look ahead up to 8 lines so encrypted OpenSSL PEM (`Proc-Type`/`DEK-Info` + blank line)
+            // and armored PGP headers (`Version:`/`Comment:` + blank line) reach the Base64 payload.
             let next_lines_b64: usize = lines
-                .get(idx + 1..(idx + 4).min(lines.len()))
+                .get(idx + 1..(idx + 8).min(lines.len()))
                 .unwrap_or(&[])
                 .iter()
-                .filter(|l| !l.contains("-----END ") && !l.contains("-----BEGIN "))
+                .take_while(|l| !l.contains("-----END ") && !l.contains("-----BEGIN "))
                 .map(|l| {
                     let s = l
                         .trim()
@@ -1181,7 +1183,11 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                 })
                 .sum();
             let inline_b64 = {
-                let raw_after = line.split("PRIVATE KEY-----").nth(1).unwrap_or("");
+                let raw_after = line
+                    .split("PRIVATE KEY BLOCK-----")
+                    .nth(1)
+                    .or_else(|| line.split("PRIVATE KEY-----").nth(1))
+                    .unwrap_or("");
                 if raw_after.starts_with('"') || raw_after.starts_with('\'') {
                     0
                 } else {
@@ -1191,19 +1197,24 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
                         .unwrap_or("")
                         .split(['"', '\''])
                         .next()
-                        .unwrap_or("")
-                        .replace("\\n", "")
-                        .replace("\\r", "");
-                    let trimmed_body = body.trim();
-                    if trimmed_body.len() >= 24
-                        && trimmed_body
-                            .chars()
+                        .unwrap_or("");
+                    let mut b64_len = 0usize;
+                    for seg in body.split("\\n") {
+                        let seg = seg.replace("\\r", "");
+                        let s = seg.trim();
+                        if s.is_empty() || s.contains(':') {
+                            continue;
+                        }
+                        if s.chars()
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-                    {
-                        trimmed_body.len()
-                    } else {
-                        0
+                        {
+                            b64_len += s.len();
+                        } else {
+                            b64_len = 0;
+                            break;
+                        }
                     }
+                    if b64_len >= 24 { b64_len } else { 0 }
                 }
             };
             let is_pure_pem_file = rel_path.ends_with(".pem") || rel_path.ends_with(".key");
@@ -1387,15 +1398,24 @@ pub fn scan_secrets_and_config(rel_path: &str, content: &str) -> Vec<LocalStatic
 
         let is_go_custom_cert_verifier = rel_path.ends_with(".go")
             && line.contains("InsecureSkipVerify")
-            && (has_context_keyword(
-                &lines,
-                idx,
-                6,
-                &["verifypeercertificate", "verifyconnection"],
-            ) || rel_path
-                .to_ascii_lowercase()
-                .split('/')
-                .any(|seg| seg.len() > 4 && seg.ends_with("test")));
+            && (lines
+                .get(idx.saturating_sub(6)..(idx + 7).min(lines.len()))
+                .unwrap_or(&[])
+                .iter()
+                .any(|l| {
+                    let code = l.split("//").next().unwrap_or(l).trim();
+                    code.contains("VerifyPeerCertificate:")
+                        || code.contains("VerifyConnection:")
+                        || code.contains(".VerifyPeerCertificate")
+                        || code.contains(".VerifyConnection")
+                })
+                || rel_path.to_ascii_lowercase().split('/').any(|seg| {
+                    matches!(seg, "test" | "tests" | "testdata" | "testing")
+                        || seg.ends_with("_test")
+                        || seg.ends_with("-test")
+                        || seg.starts_with("test_")
+                        || seg.starts_with("test-")
+                }));
         let is_non_tls_verify = rel_path.ends_with(".move")
             || is_go_custom_cert_verifier
             || line.contains("pragma verify")
@@ -2203,5 +2223,50 @@ const pwHash = crypto.createHash('md5').update(password).digest('hex');
         );
         assert!(hits.iter().any(|h| h.rule_id == "SMG-SEC-STRIPE"));
         assert!(hits.iter().all(|h| h.confidence == Confidence::Confirmed));
+
+        // F4A-02 regression: encrypted OpenSSL PEM with Proc-Type/DEK-Info headers & inline PGP private key
+        let enc_pem = concat!(
+            "const rsaKey = `-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----`;\n"
+        );
+        assert!(
+            scan_secrets_and_config("src/keys.ts", enc_pem)
+                .iter()
+                .any(|f| f.rule_id == "SMG-SEC-KEY"),
+            "Encrypted OpenSSL PEM with Proc-Type/DEK-Info headers must trigger SMG-SEC-KEY"
+        );
+        let inline_pgp = concat!(
+            "const pgp = \"-----BEGIN ",
+            "PGP PRIVATE KEY BLOCK-----\\n",
+            "lQOYBGX9AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\\n",
+            "-----END ",
+            "PGP PRIVATE KEY BLOCK-----\";\n"
+        );
+        assert!(
+            scan_secrets_and_config("src/pgp.ts", inline_pgp)
+                .iter()
+                .any(|f| f.rule_id == "SMG-SEC-KEY"),
+            "Inline PGP private key block must trigger SMG-SEC-KEY"
+        );
+
+        // F4A-04 regression: production Go package `pkg/attest/client.go` and comment-only VerifyPeerCertificate must NOT suppress SMG-CFG-TLS
+        let go_attest = r#"
+package attest
+func newTLS() *tls.Config {
+    // TODO: implement VerifyPeerCertificate later
+    return &tls.Config{InsecureSkipVerify: true}
+}
+"#;
+        assert!(
+            scan_secrets_and_config("pkg/attest/client.go", go_attest)
+                .iter()
+                .any(|f| f.rule_id == "SMG-CFG-TLS"),
+            "pkg/attest/client.go with comment-only VerifyPeerCertificate must trigger SMG-CFG-TLS"
+        );
     }
 }

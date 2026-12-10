@@ -427,7 +427,14 @@ pub(crate) fn passive_header_findings(page: &PageResponse) -> Vec<DastFinding> {
                 | "consent"
                 | "gdpr"
                 | "banner_dismissed"
-        ) || name_low.starts_with("ui_");
+                | "ui_theme"
+                | "ui_lang"
+                | "ui_locale"
+                | "ui_mode"
+                | "ui_sidebar"
+                | "ui_layout"
+                | "ui_density"
+        );
         if is_ui_pref_cookie {
             continue;
         }

@@ -5428,32 +5428,37 @@ pub const RULE_CATALOG: &[RuleDoc] = &[
     },
 ];
 
+fn rule_catalog_index() -> &'static std::collections::HashMap<&'static str, &'static RuleDoc> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static RuleDoc>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| RULE_CATALOG.iter().map(|r| (r.rule_id, r)).collect())
+}
+
 pub fn find_rule_doc(id: &str) -> Option<&'static RuleDoc> {
     let q = id.trim().to_ascii_uppercase();
-    if let Some(exact) = RULE_CATALOG.iter().find(|r| r.rule_id == q) {
+    let idx = rule_catalog_index();
+    if let Some(&exact) = idx.get(q.as_str()) {
         return Some(exact);
     }
     // Dynamic TLS protocol-version rule IDs (`SMG-TLS-TLS10`, `SMG-TLS-TLS11`, `SMG-TLS-SSLV3`)
     // emitted by `tls_audit` map cleanly to `SMG-TLS-WEAK-CIPHER`.
     if q.starts_with("SMG-TLS-TLS") || q.starts_with("SMG-TLS-SSL") {
-        return RULE_CATALOG
-            .iter()
-            .find(|r| r.rule_id == "SMG-TLS-WEAK-CIPHER");
+        return idx.get("SMG-TLS-WEAK-CIPHER").copied();
     }
     // Dynamic `.gitleaks.toml` custom rules (`SMG-SEC-CUSTOM-<ID>`) map to `SMG-SEC-CUSTOM`.
     if q.starts_with("SMG-SEC-CUSTOM-") {
-        return RULE_CATALOG.iter().find(|r| r.rule_id == "SMG-SEC-CUSTOM");
+        return idx.get("SMG-SEC-CUSTOM").copied();
     }
-    // Numbered variant fallback ONLY: e.g. `SMG-RACE-002` -> `SMG-RACE-001` or `SMG-AUTH-002` -> `SMG-AUTH-001`.
-    // Never cross-alias unrelated named sub-rules (e.g. `SMG-CFG-UNKNOWN` must NOT alias `SMG-CFG-COOKIE`).
-    if let Some((family, suffix)) = q.rsplit_once('-')
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        let canonical = format!("{family}-001");
-        return RULE_CATALOG.iter().find(|r| r.rule_id == canonical);
-    }
-    None
+    // Explicit legacy alias table (never silently alias arbitrary unknown `<FAMILY>-999` IDs).
+    let alias = match q.as_str() {
+        "SMG-RACE-002" => "SMG-RACE-001",
+        "SMG-IAC-001" => "SMG-CFG-IAC-001",
+        "SMG-DOCKER-001" => "SMG-CFG-DOCKER",
+        "SMG-SSRF-002" => "SMG-SSRF-001",
+        "SMG-TLS-INSECURE" => "SMG-CRYPTO-006",
+        _ => return None,
+    };
+    idx.get(alias).copied()
 }
 
 #[cfg(test)]
@@ -5530,11 +5535,12 @@ mod tests {
                 "Missing exact RULE_CATALOG entry for {required}"
             );
         }
-        // Numbered variant fallback works while unknown named rules do NOT cross-alias
+        // Explicit legacy aliases work while unknown numbered/named rules return None
         assert_eq!(
-            find_rule_doc("SMG-RACE-999").map(|d| d.rule_id),
-            Some("SMG-RACE-001")
+            find_rule_doc("SMG-DOCKER-001").map(|d| d.rule_id),
+            Some("SMG-CFG-DOCKER")
         );
+        assert!(find_rule_doc("SMG-RACE-999").is_none());
         assert_eq!(
             find_rule_doc("SMG-TLS-TLS10").map(|d| d.rule_id),
             Some("SMG-TLS-WEAK-CIPHER")

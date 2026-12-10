@@ -90,6 +90,7 @@ pub fn scan_pqc_repo(
         }
     }
     // Phase 32: Bounded disk walk for `.der`, `.elf`, `.so` binaries skipped by source-code indexers
+    #[allow(clippy::too_many_arguments)]
     fn walk_pqc_binaries(
         root: &Path,
         dir: &Path,
@@ -97,6 +98,7 @@ pub fn scan_pqc_repo(
         current_year: u32,
         seen: &mut std::collections::HashSet<String>,
         binary_files_scanned: &mut usize,
+        certificates: &mut Vec<x509::X509CertRecord>,
         out: &mut Vec<LocalStaticFinding>,
     ) {
         if depth > 4 || *binary_files_scanned >= 128 {
@@ -134,6 +136,7 @@ pub fn scan_pqc_repo(
                     current_year,
                     seen,
                     binary_files_scanned,
+                    certificates,
                     out,
                 );
                 continue;
@@ -153,6 +156,10 @@ pub fn scan_pqc_repo(
                 if let Ok(file) = std::fs::File::open(&path) {
                     let mut der = Vec::new();
                     if file.take(1024 * 1024).read_to_end(&mut der).is_ok() {
+                        if let Some(cert) = x509::parse_x509_der(&rel, 0, &der) {
+                            out.extend(x509::audit_x509_chain(std::slice::from_ref(&cert)));
+                            certificates.push(cert);
+                        }
                         let (_a, hits) =
                             x509_starttls_elf::inspect_x509_der(&rel, &der, current_year);
                         out.extend(hits);
@@ -180,6 +187,7 @@ pub fn scan_pqc_repo(
         current_year,
         &mut seen_rel,
         &mut binary_files_scanned,
+        &mut certificates,
         &mut findings,
     );
     for f in findings.iter_mut() {
