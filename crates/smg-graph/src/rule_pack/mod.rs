@@ -375,6 +375,12 @@ pub fn scan_rule_pack(rel_path: &str, lang: Language, content: &str) -> Vec<Loca
     findings.extend(v4_hybrid_batch2::scan_hybrid_batch2(
         rel_path, lang, content,
     ));
+    findings.extend(crate::v4_engine::scan_v4_upgraded_taint_rules(
+        rel_path,
+        lang,
+        content,
+        &[],
+    ));
 
     findings
 }

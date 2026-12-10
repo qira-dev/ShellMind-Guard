@@ -1556,7 +1556,14 @@ pub fn run_z3_smtlib2(script: &str) -> Option<SmtVerdict> {
         });
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // ENG-014: Per-function Z3 wall-clock cap (default 150ms, overridable via SMG_Z3_TIMEOUT_MS
+    // clamped to 50..=2000ms) with clean fallback to CFG heuristic.
+    let timeout_ms = std::env::var("SMG_Z3_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(150)
+        .clamp(50, 2000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,

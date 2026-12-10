@@ -142,6 +142,9 @@ pub struct ScanConfig {
     pub deep_audit: bool,
     #[serde(default)]
     pub profile: ScanProfile,
+    /// `ENT-011`: Optional calibrated confidence floor (`0.0..=1.0`, default `0.0` = disabled).
+    #[serde(default)]
+    pub min_confidence: f32,
 }
 
 impl ScanConfig {
@@ -375,6 +378,7 @@ impl Default for ScanConfig {
             max_file_bytes: default_max_file_bytes(),
             deep_audit: false,
             profile: ScanProfile::Core,
+            min_confidence: 0.0,
         }
     }
 }

@@ -24,6 +24,7 @@ pub mod smt;
 pub mod smt_advanced;
 pub mod subgraph;
 pub mod taint;
+pub mod v4_engine;
 pub mod vex_osv;
 
 use anyhow::Result;
