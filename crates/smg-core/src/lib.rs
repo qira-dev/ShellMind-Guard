@@ -23,5 +23,6 @@ pub use scanner::{
 pub use store::{DeltaStats, StateStore, StoredFinding};
 pub use theme::{
     ASCII_SYMBOLS, CliTheme, ColorChoice, ColorDepth, EnvSnapshot, HexRoleSpec, RESET_ALL, Role,
-    Symbols, ThemeName, UNICODE_BANG_WARN_SYMBOLS, UNICODE_SYMBOLS, wcag_contrast,
+    Symbols, ThemeName, UNICODE_BANG_WARN_SYMBOLS, UNICODE_SYMBOLS, sanitize_terminal_inline,
+    sanitize_terminal_text, wcag_contrast,
 };

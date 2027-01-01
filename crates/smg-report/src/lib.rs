@@ -111,8 +111,10 @@ pub fn redact_secrets_in_text(input: &str) -> String {
         pem_from = hdr_end;
     }
 
-    // 2. Redact embedded credentials in DB / broker URIs (`scheme://user:PASS@host`).
+    // 2. Redact embedded credentials in DB / broker / HTTP URIs (`scheme://user:PASS@host`).
     const URI_SCHEMES: &[&str] = &[
+        "http://",
+        "https://",
         "postgres://",
         "postgresql://",
         "mysql://",
@@ -128,12 +130,16 @@ pub fn redact_secrets_in_text(input: &str) -> String {
         while let Some(rel) = out[from..].find(scheme) {
             let auth_start = from + rel + scheme.len();
             let rest = &out[auth_start..];
-            let end_rel = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            // Slice strictly to authority end (stop before path/query/fragment)
+            // so `https://example.com/a:b@c` is never corrupted.
+            let auth_end_rel = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '>')
+                })
                 .unwrap_or(rest.len());
-            let authority_and_path = &rest[..end_rel];
-            if let Some(at_rel) = authority_and_path.find('@') {
-                let userinfo = &authority_and_path[..at_rel];
+            let authority = &rest[..auth_end_rel];
+            if let Some(at_rel) = authority.rfind('@') {
+                let userinfo = &authority[..at_rel];
                 if let Some(colon_rel) = userinfo.find(':') {
                     let pass_start = auth_start + colon_rel + 1;
                     let pass_end = auth_start + at_rel;
@@ -144,7 +150,7 @@ pub fn redact_secrets_in_text(input: &str) -> String {
                     }
                 }
             }
-            from = auth_start + end_rel.max(1).min(rest.len());
+            from = auth_start + auth_end_rel.max(1).min(rest.len());
         }
     }
 
@@ -176,6 +182,35 @@ pub fn redact_secrets_in_text(input: &str) -> String {
             jwt_from = start + masked.len();
         } else {
             jwt_from = end.max(start + 3);
+        }
+    }
+
+    // 3b. Redact opaque `Bearer <token>` (case-insensitive) linearly after JWT pass
+    // so JWTs preserve `eyJ****<last4>` while opaque bearer secrets become `****<last4>`.
+    let mut bearer_from = 0usize;
+    while bearer_from + 7 <= out.len() {
+        let lower_slice = &out[bearer_from..];
+        let Some(rel) = lower_slice.to_ascii_lowercase().find("bearer ") else {
+            break;
+        };
+        let b_start = bearer_from + rel;
+        let tok_start = b_start + 7;
+        let mut tok_end = tok_start;
+        for (off, ch) in out[tok_start..].char_indices() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '~' | '+' | '/' | '=' | '-') {
+                tok_end = tok_start + off + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let tok = &out[tok_start..tok_end];
+        if tok.len() >= 8 && !tok.contains("****") {
+            let tail = &tok[tok.len().saturating_sub(4)..];
+            let masked = format!("****{tail}");
+            out.replace_range(tok_start..tok_end, &masked);
+            bearer_from = tok_start + masked.len();
+        } else {
+            bearer_from = tok_end.max(tok_start);
         }
     }
 
@@ -250,6 +285,14 @@ where
         return md;
     }
 
+    let sanitize_md_cell = |s: &str| -> String {
+        let clean = smg_core::sanitize_terminal_inline(s);
+        clean
+            .replace('|', "\\|")
+            .replace('`', "'")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
     md.push_str("| Severity | Confidence | Rule | Location | Summary |\n");
     md.push_str("|---|---|---|---|---|\n");
     for f in actionable.iter().take(25) {
@@ -261,16 +304,21 @@ where
         } else {
             f.confidence.as_str()
         };
-        let sanitize_md_cell = |s: &str| -> String {
-            s.replace(['\r', '\n'], " ")
-                .replace('|', "\\|")
-                .replace('`', "'")
-        };
-        let file = sanitize_md_cell(&smg_core::normalize_rel_path_posix_nfc(&f.file));
+        let sev = sanitize_md_cell(&f.severity);
+        let rule = sanitize_md_cell(&f.rule_id);
+        let file = sanitize_md_cell(&redact_secrets_in_text(
+            &smg_core::normalize_rel_path_posix_nfc(&f.file),
+        ));
         let title = sanitize_md_cell(&redact_secrets_in_text(&f.title));
         md.push_str(&format!(
             "| **{}** | `{}` | `{}` | `{}:{}` | {} |\n",
-            f.severity, conf, f.rule_id, file, f.line, title
+            sev, conf, rule, file, f.line, title
+        ));
+    }
+    if actionable.len() > 25 {
+        md.push_str(&format!(
+            "\n_Showing top 25 of {} actionable findings._\n",
+            actionable.len()
         ));
     }
 
@@ -285,23 +333,41 @@ where
             md.push_str("\n<details><summary>Witness Traces &amp; Deterministic Fix Suggestions</summary>\n\n");
         }
         details_emitted += 1;
-        md.push_str(&format!("#### `{}` (`{}`)\n", f.id, f.rule_id));
+        md.push_str(&format!(
+            "#### `{}` (`{}`)\n",
+            sanitize_md_cell(&f.id),
+            sanitize_md_cell(&f.rule_id)
+        ));
         if !f.witness_path.is_empty() {
             for (idx, hop) in f.witness_path.iter().take(3).enumerate() {
-                let hop_file = smg_core::normalize_rel_path_posix_nfc(&hop.file);
+                let hop_file = sanitize_md_cell(&redact_secrets_in_text(
+                    &smg_core::normalize_rel_path_posix_nfc(&hop.file),
+                ));
+                let hop_sym = sanitize_md_cell(&redact_secrets_in_text(&hop.symbol));
                 md.push_str(&format!(
                     "- Hop {}: `{}:{}` (`{}`)\n",
                     idx + 1,
                     hop_file,
                     hop.line,
-                    redact_secrets_in_text(&hop.symbol)
+                    hop_sym
                 ));
             }
         }
         if let Some(diff) = patch_opt {
-            md.push_str("\n```diff\n");
-            md.push_str(redact_secrets_in_text(diff.trim_end()).as_str());
-            md.push_str("\n```\n");
+            let safe_diff =
+                redact_secrets_in_text(&smg_core::sanitize_terminal_text(diff.trim_end()));
+            let mut max_run = 0usize;
+            let mut cur_run = 0usize;
+            for ch in safe_diff.chars() {
+                if ch == '`' {
+                    cur_run += 1;
+                    max_run = max_run.max(cur_run);
+                } else {
+                    cur_run = 0;
+                }
+            }
+            let fence = "`".repeat(max_run.max(2) + 1);
+            md.push_str(&format!("\n{fence}diff\n{safe_diff}\n{fence}\n"));
         }
         md.push('\n');
     }
@@ -323,7 +389,13 @@ where
         for c in chains.iter().take(15) {
             md.push_str(&format!(
                 "| **{}** | `{} -> {}` | `{}` + `{}` | `{}` | `{}` |\n",
-                c.severity, c.layer_a, c.layer_b, c.rule_a, c.rule_b, c.attack_pattern, c.fix_first
+                sanitize_md_cell(&c.severity),
+                sanitize_md_cell(&c.layer_a),
+                sanitize_md_cell(&c.layer_b),
+                sanitize_md_cell(&c.rule_a),
+                sanitize_md_cell(&c.rule_b),
+                sanitize_md_cell(&c.attack_pattern),
+                sanitize_md_cell(&c.fix_first)
             ));
         }
         md.push('\n');
@@ -860,8 +932,33 @@ pub fn to_html_graph(
         .filter(|v| v.status == VerificationStatus::Proven)
         .count();
 
+    let safe_html = |s: &str| -> String {
+        let clean = smg_core::sanitize_terminal_inline(s);
+        escape_html(&redact_secrets_in_text(&clean))
+    };
+
+    const MAX_HTML_CARDS: usize = 250;
+    const OPEN_HTML_CARDS: usize = 25;
+    const MAX_DISPLAYED_HOPS: usize = 14;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(graph.findings.len().to_le_bytes().as_slice());
+    for f in &graph.findings {
+        hasher.update(f.id.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest_hex = hasher.finalize().to_hex();
+    let short_digest = &digest_hex[..16];
+
     let mut cards = String::new();
-    for (card_idx, f) in graph.findings.iter().enumerate() {
+    if graph.findings.is_empty() {
+        cards.push_str(
+            "<div class=\"empty-card\"><strong>No findings detected.</strong> \
+             Static graph scan completed cleanly.</div>",
+        );
+    }
+
+    for (card_idx, f) in graph.findings.iter().take(MAX_HTML_CARDS).enumerate() {
         let marker_id = format!("arrow-{card_idx}");
         let v_opt = ver_map.get(f.id.as_str()).copied();
         let (badge, badge_cls, evidence_html) = match v_opt {
@@ -870,8 +967,8 @@ pub fn to_html_graph(
                 "badge-proven",
                 format!(
                     "<div class=\"proof\"><strong>Sandbox Proof:</strong> {}<br><code>{}</code></div>",
-                    escape_html(&redact_secrets_in_text(&v.evidence)),
-                    escape_html(&redact_secrets_in_text(&v.replay_cmd))
+                    safe_html(&v.evidence),
+                    safe_html(&v.replay_cmd)
                 ),
             ),
             Some(v) if v.status == VerificationStatus::Mitigated => (
@@ -879,7 +976,7 @@ pub fn to_html_graph(
                 "badge-mitigated",
                 format!(
                     "<div class=\"proof\"><strong>Mitigated:</strong> {}</div>",
-                    escape_html(&redact_secrets_in_text(&v.evidence))
+                    safe_html(&v.evidence)
                 ),
             ),
             Some(v) if v.status == VerificationStatus::Unbootable => (
@@ -887,54 +984,115 @@ pub fn to_html_graph(
                 "badge-suspect",
                 format!(
                     "<div class=\"proof\"><strong>Unbootable in Sandbox:</strong> {}</div>",
-                    escape_html(&redact_secrets_in_text(&v.evidence))
+                    safe_html(&v.evidence)
                 ),
             ),
             _ => ("SUSPECT", "badge-suspect", String::new()),
         };
 
-        let hops_w = (f.witness_path.len().max(1) * 260) + 40;
+        enum HopSlot<'a> {
+            Real(usize, &'a smg_graph::TraceHop),
+            Omitted(usize),
+        }
+        let slots: Vec<HopSlot<'_>> = if f.witness_path.len() > MAX_DISPLAYED_HOPS {
+            let mut v = Vec::with_capacity(MAX_DISPLAYED_HOPS);
+            for (i, h) in f.witness_path.iter().take(11).enumerate() {
+                v.push(HopSlot::Real(i, h));
+            }
+            v.push(HopSlot::Omitted(f.witness_path.len() - 13));
+            let tail_start = f.witness_path.len() - 2;
+            for (i, h) in f.witness_path.iter().enumerate().skip(tail_start) {
+                v.push(HopSlot::Real(i, h));
+            }
+            v
+        } else {
+            f.witness_path
+                .iter()
+                .enumerate()
+                .map(|(i, h)| HopSlot::Real(i, h))
+                .collect()
+        };
+
+        let hops_w = (slots.len().max(1) * 260) + 40;
+        let mut svg_defs = format!(
+            "<marker id=\"{marker_id}\" markerWidth=\"8\" markerHeight=\"8\" refX=\"6\" refY=\"3\" orient=\"auto\"><path d=\"M0,0 L0,6 L6,3 z\" fill=\"#58a6ff\"/></marker>"
+        );
         let mut svg_nodes = String::new();
-        for (idx, hop) in f.witness_path.iter().enumerate() {
-            let x = 20 + idx * 260;
-            if idx > 0 {
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            let x = 20 + slot_idx * 260;
+            let clip_id = format!("clip-{card_idx}-{slot_idx}");
+            svg_defs.push_str(&format!(
+                "<clipPath id=\"{clip_id}\"><rect x=\"{}\" y=\"12\" width=\"225\" height=\"66\" rx=\"8\"/></clipPath>",
+                x
+            ));
+            if slot_idx > 0 {
                 let prev_x = x - 35;
                 svg_nodes.push_str(&format!(
                     "<line x1=\"{}\" y1=\"45\" x2=\"{}\" y2=\"45\" stroke=\"#58a6ff\" stroke-width=\"2\" marker-end=\"url(#{})\"/>",
                     prev_x, x, marker_id
                 ));
             }
-            svg_nodes.push_str(&format!(
-                "<rect x=\"{}\" y=\"12\" width=\"225\" height=\"66\" rx=\"8\" fill=\"#161b22\" stroke=\"#30363d\"/>\
-                 <text x=\"{}\" y=\"34\" fill=\"#58a6ff\" font-size=\"12\" font-family=\"monospace\">[{}] {}</text>\
-                 <text x=\"{}\" y=\"54\" fill=\"#c9d1d9\" font-size=\"11\" font-family=\"monospace\">{}:{}</text>",
-                x,
-                x + 12,
-                idx + 1,
-                escape_html(&redact_secrets_in_text(&hop.symbol)),
-                x + 12,
-                escape_html(&hop.file),
-                hop.line
-            ));
+            match slot {
+                HopSlot::Real(orig_idx, hop) => {
+                    let sym_esc = safe_html(&hop.symbol);
+                    let file_esc = safe_html(&hop.file);
+                    svg_nodes.push_str(&format!(
+                        "<g clip-path=\"url(#{clip_id})\">\
+                         <title>[{}] {} — {}:{}</title>\
+                         <rect x=\"{}\" y=\"12\" width=\"225\" height=\"66\" rx=\"8\" fill=\"#161b22\" stroke=\"#30363d\"/>\
+                         <text x=\"{}\" y=\"34\" fill=\"#58a6ff\" font-size=\"12\" font-family=\"monospace\">[{}] {}</text>\
+                         <text x=\"{}\" y=\"54\" fill=\"#c9d1d9\" font-size=\"11\" font-family=\"monospace\">{}:{}</text>\
+                         </g>",
+                        orig_idx + 1,
+                        sym_esc,
+                        file_esc,
+                        hop.line,
+                        x,
+                        x + 12,
+                        orig_idx + 1,
+                        sym_esc,
+                        x + 12,
+                        file_esc,
+                        hop.line
+                    ));
+                }
+                HopSlot::Omitted(n) => {
+                    svg_nodes.push_str(&format!(
+                        "<g clip-path=\"url(#{clip_id})\">\
+                         <rect x=\"{}\" y=\"12\" width=\"225\" height=\"66\" rx=\"8\" fill=\"#161b22\" stroke=\"#30363d\" stroke-dasharray=\"4 3\"/>\
+                         <text x=\"{}\" y=\"49\" fill=\"#8b949e\" font-size=\"12\" font-family=\"monospace\">+{n} more hops</text>\
+                         </g>",
+                        x,
+                        x + 12
+                    ));
+                }
+            }
         }
 
+        let id_esc = safe_html(&f.id);
+        let open_attr = if card_idx < OPEN_HTML_CARDS {
+            " open"
+        } else {
+            ""
+        };
         cards.push_str(&format!(
-            "<div class=\"card\">\
-              <div class=\"card-head\">\
+            "<details class=\"card\"{open_attr}>\
+              <summary class=\"card-head\">\
                 <span class=\"badge {badge_cls}\">{badge}</span>\
                 <span class=\"conf {conf_cls}\">{conf}</span>\
                 <span class=\"sev\">{sev}</span>\
                 <strong>{id}</strong> — {title}\
-              </div>\
+              </summary>\
               <div class=\"route\">Entry: <code>{entry}</code></div>\
               <div class=\"svg-wrap\">\
-                <svg width=\"{hops_w}\" height=\"92\" xmlns=\"http://www.w3.org/2000/svg\">\
-                  <defs><marker id=\"{marker_id}\" markerWidth=\"8\" markerHeight=\"8\" refX=\"6\" refY=\"3\" orient=\"auto\"><path d=\"M0,0 L0,6 L6,3 z\" fill=\"#58a6ff\"/></marker></defs>\
+                <svg width=\"{hops_w}\" height=\"92\" role=\"img\" aria-label=\"Witness flow for {id}\" xmlns=\"http://www.w3.org/2000/svg\">\
+                  <defs>{svg_defs}</defs>\
                   {svg_nodes}\
                 </svg>\
               </div>\
               {evidence_html}\
-            </div>",
+            </details>",
+            open_attr = open_attr,
             badge_cls = badge_cls,
             badge = badge,
             conf_cls = if badge == "PROVEN" || f.confidence == Confidence::Proven {
@@ -949,13 +1107,21 @@ pub fn to_html_graph(
             } else {
                 f.confidence.as_str()
             },
-            sev = escape_html(&f.severity),
-            id = escape_html(&f.id),
-            title = escape_html(&redact_secrets_in_text(&f.title)),
-            entry = escape_html(&redact_secrets_in_text(&f.entry_route)),
+            sev = safe_html(&f.severity),
+            id = id_esc,
+            title = safe_html(&f.title),
+            entry = safe_html(&f.entry_route),
             hops_w = hops_w,
+            svg_defs = svg_defs,
             svg_nodes = svg_nodes,
             evidence_html = evidence_html
+        ));
+    }
+
+    if graph.findings.len() > MAX_HTML_CARDS {
+        cards.push_str(&format!(
+            "<div class=\"empty-card\">Showing first {MAX_HTML_CARDS} of {} findings — export SARIF for the complete set.</div>",
+            graph.findings.len()
         ));
     }
 
@@ -964,6 +1130,8 @@ pub fn to_html_graph(
 <html lang=\"en\">
 <head>
 <meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'\">
 <title>ShellMind Guard Report — {project}</title>
 <style>
   body {{ background:#0d1117; color:#c9d1d9; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:24px; }}
@@ -972,11 +1140,12 @@ pub fn to_html_graph(
   .stats {{ display:flex; gap:12px; margin:16px 0 24px; flex-wrap:wrap; }}
   .stat {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:10px 16px; font-size:13px; }}
   .card {{ background:#161b22; border:1px solid #30363d; border-radius:10px; padding:16px; margin-bottom:16px; }}
-  .card-head {{ display:flex; align-items:center; gap:10px; font-size:15px; margin-bottom:8px; }}
+  .card-head {{ display:flex; align-items:center; gap:10px; font-size:15px; margin-bottom:8px; cursor:pointer; flex-wrap:wrap; }}
+  .empty-card {{ background:#161b22; border:1px dashed #30363d; border-radius:10px; padding:20px; color:#8b949e; text-align:center; margin-bottom:16px; }}
   .badge {{ padding:2px 8px; border-radius:99px; font-size:11px; font-weight:700; }}
   .badge-proven {{ background:#da3633; color:#fff; }}
   .badge-mitigated {{ background:#238636; color:#fff; }}
-  .badge-suspect {{ background:#9e6a03; color:#fff; }}
+  .badge-suspect {{ background:#d29922; color:#0d1117; }}
   .conf {{ font-size:11px; font-weight:600; padding:1px 7px; border-radius:4px; border:1px solid #30363d; }}
   .conf-proven {{ color:#ff7b72; border-color:#da3633; }}
   .conf-confirmed {{ color:#58a6ff; border-color:#1f6feb; }}
@@ -985,6 +1154,7 @@ pub fn to_html_graph(
   .route {{ font-size:13px; color:#8b949e; margin-bottom:10px; }}
   .svg-wrap {{ overflow-x:auto; background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:6px; }}
   .proof {{ margin-top:10px; background:#0d1117; border-left:3px solid #da3633; padding:10px 12px; font-size:13px; }}
+  .attest {{ margin-top:20px; font-size:12px; color:#8b949e; border-top:1px solid #21262d; padding-top:12px; }}
   code {{ font-family:ui-monospace,SFMono-Regular,monospace; color:#79c0ff; }}
 </style>
 </head>
@@ -1000,17 +1170,19 @@ pub fn to_html_graph(
     <div class=\"stat\">PROVEN: <strong style=\"color:#f85149\">{proven}</strong></div>
   </div>
   {cards}
+  <div class=\"attest\">Generated by ShellMind Guard (offline HTML, zero scripts) · attestation digest: <code>blake3:{digest}</code></div>
 </div>
 </body>
 </html>",
-        project = escape_html(project_name),
+        project = safe_html(project_name),
         files = graph.parsed_files,
         syms = graph.symbol_count,
         edges = graph.edge_count,
         routes = graph.route_entries,
         total = graph.findings.len(),
         proven = proven_count,
-        cards = cards
+        cards = cards,
+        digest = short_digest
     )
 }
 
@@ -1386,5 +1558,84 @@ mod tests {
         .expect("SAFE_AUTOFIX diff expected");
         assert!(diff.contains("--- a/k8s/deploy.yaml"));
         assert!(diff.contains("+          privileged: false"));
+    }
+
+    #[test]
+    fn test_p2_b10_061_062_070_html_md_and_redaction_negative_controls() {
+        let secret_key = concat!("sk_live_", "99XyzAbCdEfGhIjKlMnOpQrStUvWx");
+        let https_cred = "https://alice:SuperSecret99@api.example.com/v1";
+        let safe_path = "https://example.com/foo:bar@baz";
+        let bearer_opaque = concat!("Bearer ", "opaque_secret_token_9876");
+        let red_https = redact_secrets_in_text(https_cred);
+        assert!(!red_https.contains("SuperSecret99"));
+        assert!(red_https.contains("https://alice:****@api.example.com/v1"));
+        assert_eq!(redact_secrets_in_text(safe_path), safe_path);
+        let red_bearer = redact_secrets_in_text(bearer_opaque);
+        assert!(!red_bearer.contains("opaque_secret_token_9876"));
+        assert!(red_bearer.contains("Bearer ****9876"));
+
+        let f = LatticeFinding {
+            id: "SMG-XSS-1".into(),
+            rule_id: "SMG-XSS-001".into(),
+            severity: "HIGH".into(),
+            title: "<img onerror=alert(1)> \x1b[31mboom\x1b[0m".into(),
+            file: "src/a.js".into(),
+            line: 5,
+            status: "OPEN".into(),
+            confidence: Confidence::Confirmed,
+            entry_route: "GET /x".into(),
+            sink_kind: smg_graph::SinkKind::Xss,
+            missing_guard: smg_graph::GuardKind::XssSanitizer,
+            witness_path: vec![smg_graph::TraceHop {
+                file: format!("src/{secret_key}\x1b[31m\u{202E}evil.js"),
+                symbol: "sym`break\nline".into(),
+                line: 5,
+            }],
+            remediation: "Escape output".into(),
+            proof_reasons: vec![],
+        };
+        let graph = GraphAnalysisResult {
+            parsed_files: 1,
+            symbol_count: 1,
+            edge_count: 1,
+            route_entries: 1,
+            active_domains: vec![],
+            findings: vec![f.clone()],
+            route_schemas: vec![],
+            degraded_files: 0,
+        };
+        let html = to_html_graph("</title><script>alert(1)</script>", &graph, &[]);
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("name=\"viewport\""));
+        assert!(html.contains("<clipPath"));
+        assert!(html.contains("role=\"img\""));
+        assert!(html.contains("background:#d29922; color:#0d1117;"));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("99XyzAbCdEfGhIjKlMnOpQrStUvWx"));
+        assert!(!html.contains('\x1b'));
+        assert!(!html.contains('\u{202E}'));
+
+        let pr_md = to_pr_markdown_summary_with_codemods(&[f], &[], |_| {
+            Some("```diff\n+safe()\n```".to_string())
+        });
+        assert!(pr_md.contains("````diff"));
+        assert!(!pr_md.contains("<img onerror="));
+        assert!(pr_md.contains("&lt;img onerror="));
+        assert!(!pr_md.contains("99XyzAbCdEfGhIjKlMnOpQrStUvWx"));
+        assert!(!pr_md.contains("sym`break\nline"));
+
+        // Empty state card renders cleanly
+        let empty_graph = GraphAnalysisResult {
+            parsed_files: 0,
+            symbol_count: 0,
+            edge_count: 0,
+            route_entries: 0,
+            active_domains: vec![],
+            findings: vec![],
+            route_schemas: vec![],
+            degraded_files: 0,
+        };
+        let empty_html = to_html_graph("clean", &empty_graph, &[]);
+        assert!(empty_html.contains("No findings detected."));
     }
 }

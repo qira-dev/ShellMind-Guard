@@ -9,12 +9,20 @@ use std::process::{Command, Stdio};
 
 const SESSION_REL_PATH: &str = ".shellmind-guard/tui-session.json";
 const BASELINE_REL_PATH: &str = ".shellmind-guard/baseline.json";
+const MAX_SESSION_PREFS_BYTES: u64 = 65_536;
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn default_schema_version() -> u32 {
+    1
+}
 
 /// Strictly non-executable UI preferences persisted across TUI runs.
 /// Security Trust Boundary (`0.9946`): never stores or re-executes `boot_cmd`,
 /// sandbox targets, or AI provider credentials from repo state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TuiSessionPrefs {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub workspace: String,
     pub filter_mode: String,
     pub category_filter: String,
@@ -27,6 +35,7 @@ pub struct TuiSessionPrefs {
 impl Default for TuiSessionPrefs {
     fn default() -> Self {
         Self {
+            schema_version: default_schema_version(),
             workspace: "findings".to_string(),
             filter_mode: "all".to_string(),
             category_filter: "all".to_string(),
@@ -56,34 +65,118 @@ impl TuiSessionPrefs {
     }
 }
 
-fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a unique same-directory temp file (`create_new`,
+/// `sync_all`, rename), refusing symlinks and Windows reparse points on parent and target.
+pub(crate) fn atomic_write_no_symlink(
+    path: &Path,
+    bytes: &[u8],
+    mode_0600: bool,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent directory"))?;
+    if is_symlink_or_reparse(parent) || is_symlink_or_reparse(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to write through symlink or reparse point",
+        ));
+    }
+    fs::create_dir_all(parent)?;
+    if is_symlink_or_reparse(parent) || is_symlink_or_reparse(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to write through symlink or reparse point",
+        ));
+    }
+
+    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".smg-tmp-{}-{}-{}", std::process::id(), seq, nanos));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode_0600;
+
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if is_symlink_or_reparse(path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to rename onto symlink or reparse point",
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn load_session_prefs(root: &Path) -> TuiSessionPrefs {
+    use std::io::Read as _;
     let dir = root.join(".shellmind-guard");
     let path = root.join(SESSION_REL_PATH);
-    if is_symlink_path(&dir) || is_symlink_path(&path) {
+    if is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
         return TuiSessionPrefs::default();
     }
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<TuiSessionPrefs>(&raw).ok())
-        .unwrap_or_default()
+    let Ok(file) = fs::File::open(path) else {
+        return TuiSessionPrefs::default();
+    };
+    let mut raw = String::new();
+    let Ok(n) = file
+        .take(MAX_SESSION_PREFS_BYTES + 1)
+        .read_to_string(&mut raw)
+    else {
+        return TuiSessionPrefs::default();
+    };
+    if n as u64 > MAX_SESSION_PREFS_BYTES {
+        return TuiSessionPrefs::default();
+    }
+    serde_json::from_str::<TuiSessionPrefs>(&raw).unwrap_or_default()
 }
 
 pub fn save_session_prefs(root: &Path, prefs: &TuiSessionPrefs) {
     let dir = root.join(".shellmind-guard");
     let path = root.join(SESSION_REL_PATH);
-    if is_symlink_path(&dir) || is_symlink_path(&path) {
+    if is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
         return;
     }
-    if fs::create_dir_all(&dir).is_ok()
-        && let Ok(json) = serde_json::to_string_pretty(prefs)
-    {
-        let _ = fs::write(path, json);
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = atomic_write_no_symlink(&path, json.as_bytes(), true);
     }
 }
 
@@ -216,7 +309,7 @@ pub fn finding_matches_baseline(
 pub fn load_baseline_keys(root: &Path) -> HashSet<BaselineEntry> {
     let dir = root.join(".shellmind-guard");
     let path = root.join(BASELINE_REL_PATH);
-    if is_symlink_path(&dir) || is_symlink_path(&path) {
+    if is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
         return HashSet::new();
     }
     fs::read_to_string(path)
@@ -237,7 +330,7 @@ pub fn load_baseline_keys(root: &Path) -> HashSet<BaselineEntry> {
 pub fn write_baseline_file(root: &Path, findings: &[LatticeFinding]) -> io::Result<usize> {
     let dir = root.join(".shellmind-guard");
     let path = root.join(BASELINE_REL_PATH);
-    if is_symlink_path(&dir) || is_symlink_path(&path) {
+    if is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Refusing to write baseline through symlinked path",
@@ -256,9 +349,8 @@ pub fn write_baseline_file(root: &Path, findings: &[LatticeFinding]) -> io::Resu
         version: 2,
         entries,
     };
-    fs::create_dir_all(&dir)?;
     let json = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
-    fs::write(path, json)?;
+    atomic_write_no_symlink(&path, json.as_bytes(), false)?;
     Ok(count)
 }
 
@@ -303,13 +395,18 @@ pub fn copy_clipboard(text: &str) -> io::Result<&'static str> {
     write!(stdout, "\x1b]52;c;{}\x07", b64)?;
     stdout.flush()?;
 
-    for (bin, args) in [
-        ("wl-copy", &[][..]),
-        ("xclip", &["-selection", "clipboard"][..]),
-        ("pbcopy", &[][..]),
-    ] {
+    #[cfg(target_os = "windows")]
+    let helpers: &[(&str, &[&str])] = &[("clip.exe", &[])];
+    #[cfg(not(target_os = "windows"))]
+    let helpers: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("pbcopy", &[]),
+    ];
+
+    for (bin, args) in helpers {
         if let Ok(mut child) = Command::new(bin)
-            .args(args)
+            .args(*args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -318,8 +415,24 @@ pub fn copy_clipboard(text: &str) -> io::Result<&'static str> {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
-            if child.wait().is_ok_and(|s| s.success()) {
-                return Ok(bin);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if status.success() {
+                            return Ok(bin);
+                        }
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
             }
         }
     }
@@ -341,6 +454,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
 
         let prefs = TuiSessionPrefs {
+            schema_version: 1,
             workspace: "sandbox".into(),
             filter_mode: "proven".into(),
             category_filter: "auth".into(),
@@ -401,6 +515,59 @@ mod tests {
             &keys,
             &mut cache
         ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_p2_b10_058_059_symlink_reject_and_64k_cap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("smg_tui_neg_{}", nanos));
+        let cfg_dir = tmp.join(".shellmind-guard");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        // P2_B10_059: oversized (>64 KiB) or corrupt JSON safely falls back to Default
+        let big = format!("{{\"workspace\":\"{}\"}}", "x".repeat(70_000));
+        fs::write(tmp.join(SESSION_REL_PATH), big).unwrap();
+        assert_eq!(load_session_prefs(&tmp), TuiSessionPrefs::default());
+
+        fs::write(tmp.join(SESSION_REL_PATH), "{not valid json").unwrap();
+        assert_eq!(load_session_prefs(&tmp), TuiSessionPrefs::default());
+
+        // Unknown future fields still deserialize valid subset cleanly
+        fs::write(
+            tmp.join(SESSION_REL_PATH),
+            r#"{"workspace":"rules","filter_mode":"all","category_filter":"all","detail_tab":"trace","hide_baselined":false,"theme":"dark","future_key":123}"#,
+        )
+        .unwrap();
+        let parsed = load_session_prefs(&tmp);
+        assert_eq!(parsed.workspace, "rules");
+        assert_eq!(parsed.schema_version, 1);
+
+        // P2_B10_058: refuse symlinked file/dir target
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("smg_tui_outside_{}", nanos));
+            fs::write(&outside, "KEEP_ME").unwrap();
+            let sym_root = std::env::temp_dir().join(format!("smg_tui_sym_{}", nanos));
+            fs::create_dir_all(sym_root.join(".shellmind-guard")).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_root.join(SESSION_REL_PATH)).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_root.join(BASELINE_REL_PATH)).unwrap();
+
+            let p = TuiSessionPrefs {
+                theme: "light".into(),
+                ..Default::default()
+            };
+            save_session_prefs(&sym_root, &p);
+            assert!(write_baseline_file(&sym_root, &[]).is_err());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "KEEP_ME");
+
+            let _ = fs::remove_file(&outside);
+            let _ = fs::remove_dir_all(&sym_root);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

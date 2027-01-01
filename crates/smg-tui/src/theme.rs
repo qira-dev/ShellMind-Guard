@@ -36,10 +36,9 @@ pub struct SemSpan {
 
 impl SemSpan {
     pub fn new(text: impl Into<String>, role: TextRole) -> Self {
-        Self {
-            text: text.into(),
-            role,
-        }
+        let raw = text.into();
+        let clean = smg_core::sanitize_terminal_inline(&raw).into_owned();
+        Self { text: clean, role }
     }
 }
 

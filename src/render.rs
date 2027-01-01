@@ -102,17 +102,21 @@ pub(crate) fn should_fail_gate(
 }
 
 fn escape_gha_property(val: &str) -> String {
-    val.replace('%', "%25")
+    let escaped = val
+        .replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
         .replace(':', "%3A")
-        .replace(',', "%2C")
+        .replace(',', "%2C");
+    smg_core::sanitize_terminal_inline(&escaped).into_owned()
 }
 
 fn escape_gha_message(val: &str) -> String {
-    val.replace('%', "%25")
+    let escaped = val
+        .replace('%', "%25")
         .replace('\r', "%0D")
-        .replace('\n', "%0A")
+        .replace('\n', "%0A");
+    smg_core::sanitize_terminal_inline(&escaped).into_owned()
 }
 
 /// Emits GitHub Actions `::error` workflow annotations for up to 25 high-signal
@@ -361,13 +365,15 @@ pub(crate) fn format_scan_output(
                         "{} [{}] {} {} {}:{} {} {} ({})\n",
                         badge,
                         st,
-                        pal.bold(&f.id),
-                        f.rule_id,
-                        f.file,
+                        pal.bold(&smg_core::sanitize_terminal_inline(&f.id)),
+                        smg_core::sanitize_terminal_inline(&f.rule_id),
+                        smg_core::sanitize_terminal_inline(&f.file),
                         f.line,
                         sym.dot,
-                        smg_report::redact_secrets_in_text(&f.title),
-                        f.entry_route
+                        smg_core::sanitize_terminal_inline(&smg_report::redact_secrets_in_text(
+                            &f.title
+                        )),
+                        smg_core::sanitize_terminal_inline(&f.entry_route)
                     ));
                 }
             }
@@ -399,12 +405,11 @@ pub(crate) fn format_scan_output(
                 out.push_str(&pal.muted(&sym.hr.repeat(100)));
                 out.push('\n');
                 for f in &outcome.graph.findings {
-                    let loc = clip_str_with(&format!("{}:{}", f.file, f.line), 30, sym.ellipsis);
-                    let title = clip_str_with(
-                        &smg_report::redact_secrets_in_text(&f.title),
-                        36,
-                        sym.ellipsis,
-                    );
+                    let safe_file = smg_core::sanitize_terminal_inline(&f.file);
+                    let loc = clip_str_with(&format!("{}:{}", safe_file, f.line), 30, sym.ellipsis);
+                    let redacted_title = smg_report::redact_secrets_in_text(&f.title);
+                    let safe_title = smg_core::sanitize_terminal_inline(&redacted_title);
+                    let title = clip_str_with(&safe_title, 36, sym.ellipsis);
                     let status = if f.status == "PROVEN" {
                         "proven"
                     } else {
@@ -412,10 +417,18 @@ pub(crate) fn format_scan_output(
                     };
                     out.push_str(&format!(
                         "{:<15} {:<8} {:<10} {:<16} {:<30} {}\n",
-                        clip_str_with(&f.id, 15, sym.ellipsis),
-                        clip_str_with(&f.severity, 8, sym.ellipsis),
+                        clip_str_with(&smg_core::sanitize_terminal_inline(&f.id), 15, sym.ellipsis),
+                        clip_str_with(
+                            &smg_core::sanitize_terminal_inline(&f.severity),
+                            8,
+                            sym.ellipsis
+                        ),
                         clip_str_with(status, 10, sym.ellipsis),
-                        clip_str_with(&f.rule_id, 16, sym.ellipsis),
+                        clip_str_with(
+                            &smg_core::sanitize_terminal_inline(&f.rule_id),
+                            16,
+                            sym.ellipsis
+                        ),
                         loc,
                         title
                     ));
@@ -469,34 +482,47 @@ pub(crate) fn format_scan_output(
                 out.push_str("| ID | Severity | Confidence | Rule | Location | Title |\n");
                 out.push_str("|---|---|---|---|---|---|\n");
                 for f in &outcome.graph.findings {
+                    let md_cell = |s: &str| {
+                        smg_core::sanitize_terminal_inline(s)
+                            .replace('|', "\\|")
+                            .replace('`', "'")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                    };
                     out.push_str(&format!(
                         "| `{}` | **{}** | `{}` | `{}` | `{}:{}` | {} |\n",
-                        f.id,
-                        f.severity,
+                        md_cell(&f.id),
+                        md_cell(&f.severity),
                         f.confidence.as_str(),
-                        f.rule_id,
-                        f.file,
+                        md_cell(&f.rule_id),
+                        md_cell(&smg_report::redact_secrets_in_text(&f.file)),
                         f.line,
-                        smg_report::redact_secrets_in_text(&f.title)
-                            .replace('|', "\\|")
-                            .replace(['\r', '\n'], " ")
+                        md_cell(&smg_report::redact_secrets_in_text(&f.title))
                     ));
                 }
                 out.push('\n');
                 for f in &outcome.graph.findings {
                     out.push_str(&format!(
                         "### `{}` — {}\n",
-                        f.id,
-                        smg_report::redact_secrets_in_text(&f.title)
+                        smg_core::sanitize_terminal_inline(&f.id),
+                        smg_core::sanitize_terminal_inline(&smg_report::redact_secrets_in_text(
+                            &f.title
+                        ))
                     ));
-                    out.push_str(&format!("- **Entry:** `{}`\n", f.entry_route));
+                    out.push_str(&format!(
+                        "- **Entry:** `{}`\n",
+                        smg_core::sanitize_terminal_inline(&f.entry_route)
+                    ));
                     if !f.remediation.is_empty() {
-                        out.push_str(&format!("- **Fix:** {}\n", f.remediation));
+                        out.push_str(&format!(
+                            "- **Fix:** {}\n",
+                            smg_core::sanitize_terminal_inline(&f.remediation)
+                        ));
                     }
                     out.push_str(&format!(
                         "- **Replay:** `smg replay {} {}`\n\n",
-                        f.id,
-                        path.display()
+                        smg_core::sanitize_terminal_inline(&f.id),
+                        smg_core::sanitize_terminal_inline(&path.display().to_string())
                     ));
                 }
             }
@@ -665,15 +691,15 @@ pub(crate) fn format_scan_output(
                         out.push_str(&format!(
                             " {}  {} + {}  {}\n",
                             pal.severity_badge(&ch.severity, sym.proven),
-                            pal.bold(&ch.rule_a),
-                            pal.bold(&ch.rule_b),
-                            pal.bold(&ch.chain_id)
+                            pal.bold(&smg_core::sanitize_terminal_inline(&ch.rule_a)),
+                            pal.bold(&smg_core::sanitize_terminal_inline(&ch.rule_b)),
+                            pal.bold(&smg_core::sanitize_terminal_inline(&ch.chain_id))
                         ));
                         out.push_str(&format!(
                             "          {} {} {}\n",
-                            ch.anchor,
+                            smg_core::sanitize_terminal_inline(&ch.anchor),
                             pal.muted(sym.dot),
-                            pal.muted(&ch.fix_first)
+                            pal.muted(&smg_core::sanitize_terminal_inline(&ch.fix_first))
                         ));
                     }
                     out.push('\n');
@@ -703,12 +729,13 @@ pub(crate) fn format_scan_output(
                         } else {
                             pal.severity_badge(&f.severity, proof_glyph)
                         };
-                        let title = smg_report::redact_secrets_in_text(&f.title);
+                        let redacted_title = smg_report::redact_secrets_in_text(&f.title);
+                        let title = smg_core::sanitize_terminal_inline(&redacted_title);
                         out.push_str(&format!(
                             " {}  {}  {}\n",
                             badge,
                             clip_str_with(&title, 66, sym.ellipsis),
-                            pal.bold(&f.id)
+                            pal.bold(&smg_core::sanitize_terminal_inline(&f.id))
                         ));
                         let (loc_file, loc_line) = f
                             .witness_path
@@ -717,9 +744,9 @@ pub(crate) fn format_scan_output(
                             .unwrap_or((f.file.as_str(), f.line));
                         out.push_str(&format!(
                             "          {}:{}   {}\n",
-                            loc_file,
+                            smg_core::sanitize_terminal_inline(loc_file),
                             loc_line,
-                            pal.muted(&f.entry_route)
+                            pal.muted(&smg_core::sanitize_terminal_inline(&f.entry_route))
                         ));
                         if show_code {
                             let snippet = read_source_snippet_lines(
@@ -729,7 +756,10 @@ pub(crate) fn format_scan_output(
                                 &mut src_cache,
                             );
                             for (ln, code, is_target) in snippet {
-                                let safe_code = smg_report::redact_secrets_in_text(code.trim_end());
+                                let redacted_code = smg_report::redact_secrets_in_text(
+                                    code.trim_end_matches(['\r', '\n']),
+                                );
+                                let safe_code = smg_core::sanitize_terminal_inline(&redacted_code);
                                 let clipped = clip_str_with(&safe_code, 84, sym.ellipsis);
                                 if is_target {
                                     out.push_str(&format!(
@@ -751,7 +781,11 @@ pub(crate) fn format_scan_output(
                             out.push_str(&format!(
                                 "          {} {}\n",
                                 pal.bold("FIX"),
-                                clip_str_with(&f.remediation, 84, sym.ellipsis)
+                                clip_str_with(
+                                    &smg_core::sanitize_terminal_inline(&f.remediation),
+                                    84,
+                                    sym.ellipsis
+                                )
                             ));
                         }
                     }
@@ -787,10 +821,12 @@ pub(crate) fn format_scan_output(
                         out.push_str(&format!(
                             "  {}  {} ({}) {} {}\n",
                             sym_tag,
-                            pal.bold(&v.finding_id),
-                            v.rule_id,
+                            pal.bold(&smg_core::sanitize_terminal_inline(&v.finding_id)),
+                            smg_core::sanitize_terminal_inline(&v.rule_id),
                             pal.muted(sym.dot),
-                            v.evidence
+                            smg_core::sanitize_terminal_inline(
+                                &smg_report::redact_secrets_in_text(&v.evidence)
+                            )
                         ));
                     }
                     out.push('\n');
@@ -830,7 +866,7 @@ pub(crate) fn format_scan_output(
                             "\n{} ({} bytes)\n{}\n",
                             pal.bold("MINIMAL PATCH CONTEXT"),
                             p.len(),
-                            p
+                            smg_core::sanitize_terminal_text(&p)
                         ));
                     }
                 }
@@ -862,4 +898,92 @@ pub(crate) fn render_scan_output(
     };
     let rendered = format_scan_output(path, outcome, verified_list, &opts)?;
     write_rendered_output(output, &rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_outcome(title: &str, file: &str) -> ScanOutcome {
+        let f = LatticeFinding {
+            id: "SMG-REND-1".into(),
+            rule_id: "SMG-XSS-001".into(),
+            severity: "HIGH".into(),
+            title: title.into(),
+            file: file.into(),
+            line: 1,
+            entry_route: "GET /x".into(),
+            sink_kind: smg_graph::SinkKind::Xss,
+            missing_guard: smg_graph::GuardKind::XssSanitizer,
+            witness_path: vec![],
+            remediation: "Escape output\r\nnow".into(),
+            confidence: Confidence::Confirmed,
+            proof_reasons: vec![],
+            status: "OPEN".into(),
+        };
+        ScanOutcome {
+            graph: GraphAnalysisResult {
+                parsed_files: 1,
+                symbol_count: 1,
+                edge_count: 1,
+                route_entries: 1,
+                active_domains: vec![],
+                findings: vec![f],
+                route_schemas: vec![],
+                degraded_files: 0,
+            },
+            delta: DeltaStats {
+                scan_id: 1,
+                total_files: 1,
+                added_or_modified: 1,
+                unchanged_cached: 0,
+                removed: 0,
+            },
+            elapsed_ms: 1,
+            sandbox: None,
+        }
+    }
+
+    #[test]
+    fn test_p2_b10_069_gha_esc_strip_crlf_and_sarif_zero_ansi() {
+        let poisoned = sample_outcome("bad \x1b[31mtitle\r\nline\u{202E}", "src/a\x1b[0m.js");
+        let sarif = format_scan_output(
+            Path::new("."),
+            &poisoned,
+            &[],
+            &RenderOptions {
+                format: OutputFormat::Sarif,
+                sarif_payload: Some("{\"version\":\"2.1.0\",\"runs\":[]}"),
+                patch: false,
+                color_mode: ColorMode::Always,
+                theme: Some(smg_core::ThemeName::Dark),
+                output: None,
+            },
+        )
+        .unwrap();
+        assert!(!sarif.contains('\x1b'));
+
+        let text = format_scan_output(
+            Path::new("."),
+            &poisoned,
+            &[],
+            &RenderOptions {
+                format: OutputFormat::Text,
+                sarif_payload: None,
+                patch: false,
+                color_mode: ColorMode::Never,
+                theme: Some(smg_core::ThemeName::Ansi),
+                output: None,
+            },
+        )
+        .unwrap();
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\r'));
+        assert!(text.contains("<U+202E>"));
+
+        let escaped = escape_gha_message("hi\x1b]52;c;xx\x07\r\n::set-output");
+        assert!(!escaped.contains('\x1b'));
+        assert!(!escaped.contains('\x07'));
+        assert!(escaped.contains("%0D%0A"));
+    }
 }
