@@ -339,17 +339,149 @@ pub fn extract_at_mention(input: &str) -> Option<&str> {
     last_token.strip_prefix('@')
 }
 
-/// Filters indexed repository paths for inline `@path` autocomplete.
-pub fn filter_repo_files(query: &str, files: &[String]) -> Vec<String> {
+/// Finite-enum argument completion option for `/theme `, `/export `, `/baseline `, `/layer `.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgOption {
+    pub value: &'static str,
+    pub summary: &'static str,
+}
+
+const THEME_ARGS: &[ArgOption] = &[
+    ArgOption {
+        value: "ansi",
+        summary: "Default terminal ANSI colors (zero hex override)",
+    },
+    ArgOption {
+        value: "dark",
+        summary: "WCAG AA dark palette (#1E1E1E background)",
+    },
+    ArgOption {
+        value: "light",
+        summary: "WCAG AA light palette (#FFFFFF background)",
+    },
+];
+
+const EXPORT_ARGS: &[ArgOption] = &[
+    ArgOption {
+        value: "sarif",
+        summary: "SARIF 2.1.0 security report (0 ANSI bytes)",
+    },
+    ArgOption {
+        value: "html",
+        summary: "Offline HTML/SVG witness flow report (zero scripts)",
+    },
+    ArgOption {
+        value: "openvex",
+        summary: "CycloneDX OpenVEX JSON report",
+    },
+    ArgOption {
+        value: "pr-markdown",
+        summary: "GitHub Pull Request Markdown summary",
+    },
+];
+
+const BASELINE_ARGS: &[ArgOption] = &[
+    ArgOption {
+        value: "toggle",
+        summary: "Show/hide baselined findings (Net-New mode)",
+    },
+    ArgOption {
+        value: "write",
+        summary: "Overwrite baseline.json (asks No/Yes)",
+    },
+    ArgOption {
+        value: "load",
+        summary: "Reload .shellmind-guard/baseline.json",
+    },
+    ArgOption {
+        value: "status",
+        summary: "Show loaded baseline count and active state",
+    },
+];
+
+const LAYER_ARGS: &[ArgOption] = &[
+    ArgOption {
+        value: "all",
+        summary: "All guard/vulnerability categories",
+    },
+    ArgOption {
+        value: "auth",
+        summary: "Authentication, ownership & CSRF checks",
+    },
+    ArgOption {
+        value: "race",
+        summary: "TOCTOU, tx locks & concurrency",
+    },
+    ArgOption {
+        value: "inj",
+        summary: "SQLi, command, path, SSRF & XSS injection",
+    },
+    ArgOption {
+        value: "sec",
+        summary: "Secrets & security configuration",
+    },
+    ArgOption {
+        value: "deps",
+        summary: "Dependency & OSV advisories",
+    },
+    ArgOption {
+        value: "eng",
+        summary: "Resource cleanup & memory bounds",
+    },
+    ArgOption {
+        value: "mob",
+        summary: "Mobile platform security policies",
+    },
+    ArgOption {
+        value: "fe",
+        summary: "Frontend contracts & input validation",
+    },
+];
+
+/// Returns `true` when a slash command requires an argument (`<...>` in usage) so `Enter`
+/// from the `/` menu prefills `"/cmd "` instead of immediately failing.
+pub fn command_requires_arg(spec: &SlashCommandSpec) -> bool {
+    spec.usage.contains('<')
+}
+
+/// Returns active finite-enum argument completion candidates for `/theme `, `/export `,
+/// `/baseline `, and `/layer ` (P2_B10_003).
+pub fn active_arg_completion(input: &str) -> Option<(&'static str, Vec<&'static ArgOption>)> {
+    if !input.starts_with('/') {
+        return None;
+    }
+    let (head, rest) = input.split_once(char::is_whitespace)?;
+    // Only complete the first argument token (stop once a second space is typed)
+    if rest.trim_start().contains(char::is_whitespace) {
+        return None;
+    }
+    let head_low = head.to_ascii_lowercase();
+    let (cmd, pool): (&'static str, &'static [ArgOption]) = match head_low.as_str() {
+        "/theme" => ("/theme", THEME_ARGS),
+        "/export" => ("/export", EXPORT_ARGS),
+        "/baseline" | "/base" => ("/baseline", BASELINE_ARGS),
+        "/layer" | "/cat" => ("/layer", LAYER_ARGS),
+        _ => return None,
+    };
+    let q = rest.trim().to_ascii_lowercase();
+    let matches: Vec<&'static ArgOption> = pool
+        .iter()
+        .filter(|o| q.is_empty() || o.value.starts_with(&q))
+        .collect();
+    Some((cmd, matches))
+}
+
+/// Filters indexed repository paths for inline `@path` autocomplete (borrowed, zero clones).
+pub fn filter_repo_files<'a>(query: &str, files: &'a [String]) -> Vec<&'a str> {
     let q = query.trim().to_ascii_lowercase();
-    let mut prefix = Vec::new();
-    let mut contains = Vec::new();
+    let mut prefix: Vec<&'a str> = Vec::new();
+    let mut contains: Vec<&'a str> = Vec::new();
     for f in files {
         let fl = f.to_ascii_lowercase();
         if q.is_empty() || fl.starts_with(&q) {
-            prefix.push(f.clone());
+            prefix.push(f.as_str());
         } else if fl.contains(&q) {
-            contains.push(f.clone());
+            contains.push(f.as_str());
         }
     }
     prefix.extend(contains);
@@ -546,11 +678,32 @@ mod tests {
         );
         assert_eq!(extract_at_mention("scan @src/pay"), Some("src/pay"));
         assert_eq!(extract_at_mention("scan ."), None);
-        let hits = filter_repo_files(
-            "refund",
-            &["src/routes/refund.mjs".into(), "src/export.js".into()],
+        let sample_files: Vec<String> =
+            vec!["src/routes/refund.mjs".into(), "src/export.js".into()];
+        let hits = filter_repo_files("refund", &sample_files);
+        assert_eq!(hits, vec!["src/routes/refund.mjs"]);
+
+        // Argument autocomplete for the 4 locked finite-enum commands (P2_B10_003)
+        let (cmd, opts) = active_arg_completion("/theme ").unwrap();
+        assert_eq!(cmd, "/theme");
+        assert_eq!(opts.len(), 3);
+        assert_eq!(
+            active_arg_completion("/export sa").unwrap().1[0].value,
+            "sarif"
         );
-        assert_eq!(hits, vec!["src/routes/refund.mjs".to_string()]);
+        assert_eq!(active_arg_completion("/baseline ").unwrap().1.len(), 4);
+        assert_eq!(active_arg_completion("/layer ").unwrap().1.len(), 9);
+        assert!(active_arg_completion("/export sarif extra").is_none());
+        assert!(active_arg_completion("/scan ").is_none());
+        assert!(command_requires_arg(
+            SLASH_COMMANDS.iter().find(|s| s.cmd == "/export").unwrap()
+        ));
+        assert!(!command_requires_arg(
+            SLASH_COMMANDS
+                .iter()
+                .find(|s| s.cmd == "/findings")
+                .unwrap()
+        ));
 
         // Short aliases must be recognized as exact aliases and never hijacked by substring matches
         assert!(is_exact_slash_or_alias("/e"));

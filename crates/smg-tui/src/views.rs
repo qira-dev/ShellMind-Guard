@@ -6,8 +6,8 @@
 
 use crate::palette::{
     AT_MENU_VISIBLE_ROWS, DetailTab, SLASH_MENU_VISIBLE_ROWS, UiScreen, VerifyMode, WorkspaceTab,
-    compute_menu_window, extract_at_mention, filter_repo_files, filter_slash_commands,
-    ghost_hint_for_input,
+    active_arg_completion, compute_menu_window, extract_at_mention, filter_repo_files,
+    filter_slash_commands, ghost_hint_for_input,
 };
 use crate::theme::TuiTheme;
 use crate::{
@@ -23,11 +23,31 @@ use smg_sandbox::VerificationStatus;
 
 /// Top-level render dispatcher across the 3 hybrid screens (`Session`, `Triage`, `Trust`).
 pub(crate) fn render_app(f: &mut Frame, state: &mut TuiState) {
-    match state.screen {
-        UiScreen::Session => render_session_screen(f, f.area(), state),
-        UiScreen::Triage => render_triage_screen(f, f.area(), state),
-        UiScreen::Trust => render_trust_screen(f, f.area(), state),
+    let area = f.area();
+    if area.width == 0 || area.height == 0 {
+        return;
     }
+    match state.screen {
+        UiScreen::Session => render_session_screen(f, area, state),
+        UiScreen::Triage => render_triage_screen(f, area, state),
+        UiScreen::Trust => render_trust_screen(f, area, state),
+    }
+}
+
+#[inline]
+fn clamp_cursor_in_frame(f: &mut Frame, x: u16, y: u16) {
+    let area = f.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let cx = x.clamp(area.x, area.x + area.width - 1);
+    let cy = y.clamp(area.y, area.y + area.height - 1);
+    f.set_cursor_position((cx, cy));
+}
+
+#[inline]
+fn safe_inline(s: &str) -> std::borrow::Cow<'_, str> {
+    smg_core::sanitize_terminal_inline(s)
 }
 
 fn hrule_line(width: u16, theme: TuiTheme) -> Line<'static> {
@@ -183,7 +203,7 @@ pub(crate) fn format_numbered_diff_lines(
     }
 
     let ln_w = max_ln.to_string().len().max(3);
-    let code_w = max_w.saturating_sub(6 + ln_w + 4).max(16);
+    let code_w = max_w.saturating_sub(6 + ln_w + 4).clamp(16, 512);
     let mut out: Vec<Line<'static>> = Vec::with_capacity(rows.len());
 
     for row in rows {
@@ -195,7 +215,8 @@ pub(crate) fn format_numbered_diff_lines(
                 )));
             }
             DiffRow::Ctx(ln, code) => {
-                let safe = smg_report::redact_secrets_in_text(code);
+                let redacted = smg_report::redact_secrets_in_text(code);
+                let safe = safe_inline(&redacted);
                 out.push(Line::from(vec![
                     Span::raw("      "),
                     Span::styled(format!("{:>width$}  ", ln, width = ln_w), theme.muted()),
@@ -206,7 +227,8 @@ pub(crate) fn format_numbered_diff_lines(
                 ]));
             }
             DiffRow::Del(ln, code) => {
-                let safe = smg_report::redact_secrets_in_text(code);
+                let redacted = smg_report::redact_secrets_in_text(code);
+                let safe = safe_inline(&redacted);
                 out.push(Line::from(vec![
                     Span::raw("      "),
                     Span::styled(format!("{:>width$}  ", ln, width = ln_w), theme.muted()),
@@ -217,7 +239,8 @@ pub(crate) fn format_numbered_diff_lines(
                 ]));
             }
             DiffRow::Add(ln, code) => {
-                let safe = smg_report::redact_secrets_in_text(code);
+                let redacted = smg_report::redact_secrets_in_text(code);
+                let safe = safe_inline(&redacted);
                 out.push(Line::from(vec![
                     Span::raw("      "),
                     Span::styled(format!("{:>width$}  ", ln, width = ln_w), theme.muted()),
@@ -398,6 +421,9 @@ fn char_display_width(ch: char) -> usize {
 }
 
 fn word_wrapped_line_rows(line: &Line<'_>, max_w: usize) -> usize {
+    if max_w == 0 {
+        return 1;
+    }
     let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     if full.is_empty() {
         return 1;
@@ -533,6 +559,9 @@ fn inset_horizontal(area: Rect, pad: u16) -> Rect {
 }
 
 fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let theme = state.theme;
     let sym = theme.symbols();
     let pad_n = session_pad(area.width);
@@ -548,7 +577,7 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
         0
     };
 
-    let modal_h: u16 = if let Some(ref cm) = state.confirm_modal {
+    let mut modal_h: u16 = if let Some(ref cm) = state.confirm_modal {
         (cm.lines.len() + cm.options.len() + 5).min(14) as u16
     } else if let Some(ref pm) = state.picker_modal {
         (pm.items.len().min(8) + 4).min(14) as u16
@@ -562,10 +591,15 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
         state.confirm_modal.is_none() && state.picker_modal.is_none() && state.rev_search.is_none();
     let prompt_h: u16 = if show_prompt { 3 } else { 0 };
 
-    let below_h: u16 = if !show_prompt || state.bg_running.is_some() {
+    let mut below_h: u16 = if !show_prompt || state.bg_running.is_some() {
         1
     } else if state.prompt_input.starts_with('/') && !state.prompt_input.contains(' ') {
         let total = filter_slash_commands(&state.prompt_input).len();
+        let vis = total.min(SLASH_MENU_VISIBLE_ROWS);
+        let footer = usize::from(total > SLASH_MENU_VISIBLE_ROWS);
+        (vis.max(1) + footer) as u16
+    } else if let Some((_, opts)) = active_arg_completion(&state.prompt_input) {
+        let total = opts.len();
         let vis = total.min(SLASH_MENU_VISIBLE_ROWS);
         let footer = usize::from(total > SLASH_MENU_VISIBLE_ROWS);
         (vis.max(1) + footer) as u16
@@ -580,17 +614,29 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
         1
     };
 
-    let dock_h = (spin_h + modal_h + prompt_h + below_h).min(area.height.saturating_sub(4));
+    // Prioritize keeping `prompt_h` visible on compact viewports (e.g. 40x12)
+    let min_stream_h = if area.height >= 8 { 4 } else { 1 };
+    let max_dock_h = area.height.saturating_sub(min_stream_h);
+    if spin_h + modal_h + prompt_h + below_h > max_dock_h {
+        let remain_after_prompt = max_dock_h.saturating_sub(prompt_h + spin_h);
+        if modal_h > remain_after_prompt {
+            modal_h = remain_after_prompt;
+        }
+        let remain_below = max_dock_h.saturating_sub(prompt_h + spin_h + modal_h);
+        below_h = below_h.min(remain_below);
+    }
+    let dock_h = (spin_h + modal_h + prompt_h + below_h).min(max_dock_h);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(dock_h)])
+        .constraints([Constraint::Min(min_stream_h), Constraint::Length(dock_h)])
         .split(area);
 
     // 1. Calm, headerless scrollback session stream (~90% of viewport)
     state.last_stream_width = chunks[0].width as usize;
     let stream_lines = build_session_stream_lines(state, chunks[0].width);
-    let total_lines = wrapped_visual_rows(&stream_lines, chunks[0].width as usize) as u16;
+    let total_lines =
+        wrapped_visual_rows(&stream_lines, chunks[0].width as usize).min(u16::MAX as usize) as u16;
     let view_h = chunks[0].height;
     let max_scroll = total_lines.saturating_sub(view_h);
     state.last_max_scroll = max_scroll;
@@ -726,7 +772,7 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
             let cx = (dock_chunks[2].x + (prompt_prefix_w + cursor_col) as u16)
                 .min(dock_chunks[2].x + dock_chunks[2].width.saturating_sub(1));
             let cy = dock_chunks[2].y + 1;
-            f.set_cursor_position((cx, cy));
+            clamp_cursor_in_frame(f, cx, cy);
         }
     }
 
@@ -862,17 +908,19 @@ fn render_scan_block_lines(
                 .saturating_sub(6 + badge_est + 4 + id_col)
                 .clamp(16, 56);
             let meta_w = inner_w.saturating_sub(14).max(20);
-            let limit_fix = if snap.show_all { fix_items.len() } else { 3 };
+            let limit_fix = if snap.show_all {
+                fix_items.len().min(50)
+            } else {
+                10.min(fix_items.len())
+            };
 
             for f in fix_items.iter().take(limit_fix) {
                 let ver = state.verified_map.get(&f.id).map(|v| &v.status);
                 let glyph = finding_proof_glyph(f, ver, theme);
-                let clipped = clip_right_chars(
-                    &smg_report::redact_secrets_in_text(&f.title),
-                    title_w,
-                    sym.ellipsis,
-                );
-                let pad_title = title_w.saturating_sub(clipped.chars().count());
+                let redacted_title = smg_report::redact_secrets_in_text(&f.title);
+                let safe_title = safe_inline(&redacted_title);
+                let clipped = clip_right_chars(&safe_title, title_w, sym.ellipsis);
+                let pad_title = title_w.saturating_sub(Span::raw(&clipped).width());
                 body.push(Line::from(vec![
                     Span::raw("      "),
                     theme.severity_badge(&f.severity, glyph),
@@ -880,9 +928,14 @@ fn render_scan_block_lines(
                         format!("  {}{}  ", clipped, " ".repeat(pad_title)),
                         theme.text(),
                     ),
-                    Span::styled(f.id.clone(), theme.text_bold()),
+                    Span::styled(safe_inline(&f.id).into_owned(), theme.text_bold()),
                 ]));
-                let loc_route = format!("{}:{}   {}", f.file, f.line, f.entry_route);
+                let loc_route = format!(
+                    "{}:{}   {}",
+                    safe_inline(&f.file),
+                    f.line,
+                    safe_inline(&f.entry_route)
+                );
                 body.push(Line::from(Span::styled(
                     format!(
                         "              {}",
@@ -902,16 +955,18 @@ fn render_scan_block_lines(
                 )));
             }
 
-            let limit_rev = if snap.show_all { rev_items.len() } else { 2 };
+            let limit_rev = if snap.show_all {
+                rev_items.len().min(50)
+            } else {
+                10.min(rev_items.len())
+            };
             for f in rev_items.iter().take(limit_rev) {
                 let ver = state.verified_map.get(&f.id).map(|v| &v.status);
                 let glyph = finding_proof_glyph(f, ver, theme);
-                let clipped = clip_right_chars(
-                    &smg_report::redact_secrets_in_text(&f.title),
-                    title_w,
-                    sym.ellipsis,
-                );
-                let pad_title = title_w.saturating_sub(clipped.chars().count());
+                let redacted_title = smg_report::redact_secrets_in_text(&f.title);
+                let safe_title = safe_inline(&redacted_title);
+                let clipped = clip_right_chars(&safe_title, title_w, sym.ellipsis);
+                let pad_title = title_w.saturating_sub(Span::raw(&clipped).width());
                 body.push(Line::from(vec![
                     Span::raw("      "),
                     theme.severity_badge(&f.severity, glyph),
@@ -919,7 +974,7 @@ fn render_scan_block_lines(
                         format!("  {}{}  ", clipped, " ".repeat(pad_title)),
                         theme.text(),
                     ),
-                    Span::styled(f.id.clone(), theme.text_bold()),
+                    Span::styled(safe_inline(&f.id).into_owned(), theme.text_bold()),
                 ]));
             }
             if rev_items.len() > limit_rev {
@@ -1217,7 +1272,10 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
             if state.sandbox_isolated {
                 (
                     clip_right_chars(
-                        &format!("sandbox bwrap {} network off", sym.dot),
+                        &format!(
+                            "sandbox {} {} network off",
+                            state.sandbox_backend_label, sym.dot
+                        ),
                         info_max,
                         sym.ellipsis,
                     ),
@@ -1226,7 +1284,10 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
             } else {
                 (
                     clip_right_chars(
-                        &format!("{} bwrap missing {} network off", sym.warn, sym.dot),
+                        &format!(
+                            "{} {} unavailable {} network off",
+                            sym.warn, state.sandbox_backend_label, sym.dot
+                        ),
                         info_max,
                         sym.ellipsis,
                     ),
@@ -1592,9 +1653,11 @@ fn render_reverse_search_box(
         area,
     );
     if area.width > 24 && area.height >= 3 {
-        let cx = (area.x + 1 + 20 + query.chars().count() as u16)
-            .min(area.x + area.width.saturating_sub(2));
-        f.set_cursor_position((cx, area.y + 1));
+        let prefix_w = Span::raw("(reverse-i-search) `").width();
+        let query_w = Span::raw(query).width();
+        let cx =
+            (area.x + 1 + (prefix_w + query_w) as u16).min(area.x + area.width.saturating_sub(2));
+        clamp_cursor_in_frame(f, cx, area.y + 1);
     }
 }
 
@@ -1705,6 +1768,94 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
                         sym.arrow_ud,
                     )
                 };
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "{}  {}",
+                        pad_str,
+                        clip_right_chars(&footer_txt, avail_w, sym.ellipsis)
+                    ),
+                    theme.muted(),
+                )));
+            }
+            out
+        };
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    if state.bg_running.is_none()
+        && let Some((arg_cmd, opts)) = active_arg_completion(&state.prompt_input)
+    {
+        let total = opts.len();
+        let lines: Vec<Line> = if opts.is_empty() {
+            state.menu_scroll = 0;
+            vec![Line::from(vec![
+                Span::raw(pad_str.clone()),
+                Span::styled(format!("{} ", sym.err), theme.danger()),
+                Span::styled(
+                    format!("No option for {} matches input", arg_cmd),
+                    theme.text(),
+                ),
+            ])]
+        } else {
+            let sel = state.menu_selected.min(total - 1);
+            let show_footer = total > SLASH_MENU_VISIBLE_ROWS && area.height > 1;
+            let avail_vis = (area.height as usize)
+                .saturating_sub(usize::from(show_footer))
+                .clamp(1, SLASH_MENU_VISIBLE_ROWS);
+            let (win_start, win_end) =
+                compute_menu_window(total, sel, state.menu_scroll, avail_vis);
+            state.menu_scroll = win_start;
+            state.menu_area = Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: (win_end - win_start) as u16,
+            };
+            let summary_max = (area.width as usize).saturating_sub(pad_n + 20);
+            let mut out: Vec<Line> = opts[win_start..win_end]
+                .iter()
+                .enumerate()
+                .map(|(offset, opt)| {
+                    let abs_idx = win_start + offset;
+                    let is_sel = abs_idx == sel;
+                    Line::from(vec![
+                        Span::raw(pad_str.clone()),
+                        Span::styled(
+                            if is_sel {
+                                format!("{} ", sym.prompt)
+                            } else {
+                                "  ".to_string()
+                            },
+                            theme.accent(),
+                        ),
+                        if is_sel {
+                            Span::styled(format!(" {:<15} ", opt.value), theme.reverse_bold())
+                        } else {
+                            Span::styled(format!(" {:<15} ", opt.value), theme.text_bold())
+                        },
+                        Span::styled(
+                            format!(
+                                " {}",
+                                clip_right_chars(opt.summary, summary_max, sym.ellipsis)
+                            ),
+                            theme.muted(),
+                        ),
+                    ])
+                })
+                .collect();
+            if show_footer {
+                let avail_w = (area.width as usize).saturating_sub(pad_n + 2);
+                let footer_txt = format!(
+                    "{}/{} ({}-{}) {} {} scroll {} Tab/Enter pick",
+                    sel + 1,
+                    total,
+                    win_start + 1,
+                    win_end,
+                    sym.dot,
+                    sym.arrow_ud,
+                    sym.dot,
+                );
                 out.push(Line::from(Span::styled(
                     format!(
                         "{}  {}",
@@ -1839,11 +1990,26 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
             let blocking = state.blocking_count();
             spans.push(Span::styled(format!("{} ", sym.node), theme.success()));
             spans.push(Span::styled("watching ", theme.text()));
+            let mut tags = Vec::new();
+            if state.is_filter_active() {
+                tags.push(state.filter_mode_label());
+            }
+            if state.hide_baselined {
+                tags.push("net-new");
+            }
+            let suffix = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" {} {}", sym.dot, tags.join(","))
+            };
             spans.push(Span::styled(
                 if compact {
-                    format!("{} {} blk", sym.dot, blocking)
+                    format!("{} {} blk{}", sym.dot, blocking, suffix)
                 } else {
-                    format!("{} {} blocking {} Esc stops", sym.dot, blocking, sym.dot)
+                    format!(
+                        "{} {} blocking{} {} Esc stops",
+                        sym.dot, blocking, suffix, sym.dot
+                    )
                 },
                 theme.muted(),
             ));
@@ -1877,9 +2043,12 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
                 if state.sandbox_isolated {
                     spans.push(Span::styled(
                         if compact {
-                            format!("{} bwrap", sym.dot)
+                            format!("{} {}", sym.dot, state.sandbox_backend_label)
                         } else {
-                            format!("{} sandbox bwrap {} network off", sym.dot, sym.dot)
+                            format!(
+                                "{} sandbox {} {} network off",
+                                sym.dot, state.sandbox_backend_label, sym.dot
+                            )
                         },
                         theme.muted(),
                     ));
@@ -1888,9 +2057,12 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
                     spans.push(Span::styled(format!("{} ", sym.warn), theme.warning()));
                     spans.push(Span::styled(
                         if compact {
-                            "no bwrap".to_string()
+                            "static".to_string()
                         } else {
-                            format!("bwrap missing {} network off", sym.dot)
+                            format!(
+                                "{} unavailable {} network off",
+                                state.sandbox_backend_label, sym.dot
+                            )
                         },
                         theme.text(),
                     ));
@@ -1906,6 +2078,19 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
                     theme.muted(),
                 ));
             }
+        }
+        if state.is_filter_active() || state.hide_baselined {
+            let mut tags = Vec::new();
+            if state.is_filter_active() {
+                tags.push(state.filter_mode_label());
+            }
+            if state.hide_baselined {
+                tags.push("net-new");
+            }
+            spans.push(Span::styled(
+                format!(" {} {}", sym.dot, tags.join(",")),
+                theme.muted(),
+            ));
         }
         spans
     };
@@ -1988,7 +2173,7 @@ fn render_triage_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
         .saturating_sub(right_w + 10)
         .clamp(8, 36);
     let root_short = clip_right_chars(
-        &state.project_root.display().to_string(),
+        &safe_inline(&state.project_root.display().to_string()),
         max_root_w,
         sym.ellipsis,
     );
@@ -2082,9 +2267,9 @@ fn render_triage_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
         let cx = (chunks[5].x
             + sym.prompt.chars().count() as u16
             + 3
-            + state.search_query.chars().count() as u16)
+            + Span::raw(&state.search_query).width() as u16)
             .min(chunks[5].x + chunks[5].width.saturating_sub(1));
-        f.set_cursor_position((cx, chunks[5].y));
+        clamp_cursor_in_frame(f, cx, chunks[5].y);
     }
 
     // 6. Bottom hairline + responsive unboxed keybar (always reserves `Esc session` + `? help`)
@@ -2146,7 +2331,7 @@ fn render_triage_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
 
     // Optional help overlay inside triage
     if state.show_help {
-        render_help_overlay(f, area, theme);
+        render_help_overlay(f, area, state.help_scroll, theme);
     }
 }
 
@@ -2591,8 +2776,8 @@ fn render_triage_right_proof_diff(f: &mut Frame, area: Rect, state: &mut TuiStat
             Span::styled(format!("{} ", sym.warn), theme.warning()),
             Span::styled(
                 format!(
-                    "Static witness only {} press [p] to run bwrap replay",
-                    sym.dot
+                    "Static witness only {} press [p] to run {} replay",
+                    sym.dot, state.sandbox_backend_label
                 ),
                 theme.text(),
             ),
@@ -2710,9 +2895,17 @@ fn render_triage_proof(f: &mut Frame, area: Rect, state: &mut TuiState) {
     let theme = state.theme;
     let sym = theme.symbols();
     let (sb_sym, sb_style, sb_txt) = if state.sandbox_isolated {
-        (sym.ok, theme.success(), "bwrap --unshare-all")
+        (
+            sym.ok,
+            theme.success(),
+            format!("{} isolated", state.sandbox_backend_label),
+        )
     } else {
-        (sym.warn, theme.warning(), "bwrap unavailable")
+        (
+            sym.warn,
+            theme.warning(),
+            format!("{} unavailable", state.sandbox_backend_label),
+        )
     };
     let mut lines = vec![
         Line::from(vec![
@@ -3015,9 +3208,9 @@ fn render_triage_health(f: &mut Frame, area: Rect, state: &TuiState) {
             },
             Span::styled(
                 if state.sandbox_isolated {
-                    "bwrap --unshare-all active"
+                    format!("{} active", state.sandbox_backend_label)
                 } else {
-                    "bwrap unavailable (static-only)"
+                    format!("{} unavailable (static-only)", state.sandbox_backend_label)
                 },
                 theme.text(),
             ),
@@ -3066,9 +3259,14 @@ fn render_triage_health(f: &mut Frame, area: Rect, state: &TuiState) {
 fn render_trust_screen(f: &mut Frame, area: Rect, state: &TuiState) {
     let theme = state.theme;
     let sym = theme.symbols();
-    let box_area = centered_rect(86, 78, area);
+    let box_area = if area.width < 70 || area.height < 24 {
+        centered_rect(92, 92, area)
+    } else {
+        centered_rect(86, 78, area)
+    };
     f.render_widget(Clear, box_area);
 
+    let safe_root = safe_inline(&state.project_root.display().to_string()).into_owned();
     let lines = if state.trust_step == 0 {
         let opts = [
             "No, run in safe mode (ignore repo ignore_paths & allowlists)",
@@ -3078,11 +3276,7 @@ fn render_trust_screen(f: &mut Frame, area: Rect, state: &TuiState) {
             Line::from(vec![
                 Span::styled(format!("{} ", sym.logo), theme.accent()),
                 Span::styled(
-                    format!(
-                        "First-run safety check {} {}",
-                        sym.dot,
-                        state.project_root.display()
-                    ),
+                    format!("First-run safety check {} {}", sym.dot, safe_root),
                     theme.text_bold(),
                 ),
             ]),
@@ -3193,7 +3387,7 @@ fn render_trust_screen(f: &mut Frame, area: Rect, state: &TuiState) {
     );
 }
 
-fn render_help_overlay(f: &mut Frame, area: Rect, theme: TuiTheme) {
+fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16, theme: TuiTheme) {
     let sym = theme.symbols();
     let modal = centered_rect(86, 88, area);
     f.render_widget(Clear, modal);
@@ -3205,6 +3399,8 @@ fn render_help_overlay(f: &mut Frame, area: Rect, theme: TuiTheme) {
         )),
         Line::from("  Shift+Tab         Cycle verify mode (static / sandbox / lab)"),
         Line::from("  Ctrl+O / Ctrl+R   Expand output / Reverse history search"),
+        Line::from("  Ctrl+A / E / K    Start / End / Kill to end of line"),
+        Line::from("  Ctrl+N / P        Next / Prev menu item or history"),
         Line::from("  Esc / Esc Esc     Interrupt or close / Rewind session"),
         Line::from("  Ctrl+L / U / W    Clear scrollback / Clear prompt / Delete word"),
         Line::from(""),
@@ -3231,30 +3427,38 @@ fn render_help_overlay(f: &mut Frame, area: Rect, theme: TuiTheme) {
         )),
         Line::from("  Esc / q           Return to session"),
     ];
+    let inner_w = modal.width.saturating_sub(2) as usize;
+    let inner_h = modal.height.saturating_sub(2) as usize;
+    let total_rows = wrapped_visual_rows(&lines, inner_w.max(1));
+    let max_scroll = total_rows.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    let clamped_scroll = scroll.min(max_scroll);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(theme.box_block("Help (Esc to close)", true)),
+            .scroll((clamped_scroll, 0))
+            .block(theme.box_block("Help (j/k scroll · Esc close)", true)),
         modal,
     );
 }
 
 pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let px = percent_x.min(100);
+    let py = percent_y.min(100);
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage((100 - py) / 2),
+            Constraint::Percentage(py),
+            Constraint::Percentage((100 - py) / 2),
         ])
         .split(r);
 
     Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage((100 - px) / 2),
+            Constraint::Percentage(px),
+            Constraint::Percentage((100 - px) / 2),
         ])
         .split(popup_layout[1])[1]
 }

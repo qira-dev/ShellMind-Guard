@@ -313,6 +313,9 @@ pub struct EnvSnapshot {
     pub lc_all: Option<String>,
     pub lc_ctype: Option<String>,
     pub lang: Option<String>,
+    pub clicolor: Option<String>,
+    pub wt_session: Option<String>,
+    pub term_program: Option<String>,
     pub no_animation: Option<String>,
     pub ascii_warn: Option<String>,
 }
@@ -328,6 +331,9 @@ impl EnvSnapshot {
             lc_all: get("LC_ALL"),
             lc_ctype: get("LC_CTYPE"),
             lang: get("LANG"),
+            clicolor: get("CLICOLOR"),
+            wt_session: get("WT_SESSION"),
+            term_program: get("TERM_PROGRAM"),
             no_animation: get("NO_ANIMATION").or_else(|| get("SMG_NO_ANIM")),
             ascii_warn: get("SMG_ASCII_WARN"),
         }
@@ -343,6 +349,9 @@ impl EnvSnapshot {
             lc_all: get("LC_ALL"),
             lc_ctype: get("LC_CTYPE"),
             lang: get("LANG"),
+            clicolor: get("CLICOLOR"),
+            wt_session: get("WT_SESSION"),
+            term_program: get("TERM_PROGRAM"),
             no_animation: get("NO_ANIMATION").or_else(|| get("SMG_NO_ANIM")),
             ascii_warn: get("SMG_ASCII_WARN"),
         }
@@ -408,8 +417,9 @@ impl CliTheme {
             ColorChoice::Auto => {
                 let no_color_set = env.no_color.as_deref().is_some_and(|v| !v.is_empty());
                 let force = env.force_color.as_deref().unwrap_or("");
-                if no_color_set || force == "0" {
-                    // NO_COLOR / FORCE_COLOR=0 turns off color only; bold/dim/reverse may stay on TTY.
+                let clicolor = env.clicolor.as_deref().unwrap_or("");
+                if no_color_set || force == "0" || (force.is_empty() && clicolor == "0") {
+                    // NO_COLOR / FORCE_COLOR=0 / CLICOLOR=0 turns off color only; bold/dim/reverse may stay on TTY.
                     (tty, ColorDepth::None)
                 } else if !force.is_empty() {
                     (true, detect_depth())
@@ -422,6 +432,8 @@ impl CliTheme {
         };
 
         // Locale check: LC_ALL -> LC_CTYPE -> LANG. Non-UTF-8 or TERM=dumb uses ASCII.
+        // On Windows when locale env vars are unset, prefer modern Unicode terminals
+        // (`WT_SESSION` / `TERM_PROGRAM` / `COLORTERM`) and fall back to ASCII on legacy conhost.
         let locale = env
             .lc_all
             .as_deref()
@@ -433,7 +445,16 @@ impl CliTheme {
         } else if let Some(loc) = locale {
             loc.to_ascii_lowercase().contains("utf")
         } else {
-            true
+            #[cfg(windows)]
+            {
+                env.wt_session.as_deref().is_some_and(|s| !s.is_empty())
+                    || env.term_program.as_deref().is_some_and(|s| !s.is_empty())
+                    || env.colorterm.as_deref().is_some_and(|s| !s.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
         };
 
         let ascii_warn = ascii_warn_cfg
@@ -657,6 +678,201 @@ pub fn wcag_contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+#[inline]
+fn needs_terminal_sanitization(input: &str, multiline: bool) -> bool {
+    input.chars().any(|c| {
+        let code = c as u32;
+        if c == '\n' {
+            !multiline
+        } else {
+            code <= 0x1F || (0x7F..=0x9F).contains(&code) || is_bidi_control(c)
+        }
+    })
+}
+
+fn sanitize_terminal_impl(input: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
+    if !needs_terminal_sanitization(input, multiline) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // 7-bit ESC sequences
+        if b == 0x1B {
+            if i + 1 >= len {
+                break;
+            }
+            let next = bytes[i + 1];
+            match next {
+                // CSI: ESC [ ... (final byte 0x40..=0x7E)
+                b'[' => {
+                    i += 2;
+                    while i < len {
+                        let cb = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&cb) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL 0x07 | ST ESC \ | C1 ST U+009C)
+                b']' => {
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        if bytes[i] == 0xC2 && i + 1 < len && bytes[i + 1] == 0x9C {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // DCS / SOS / PM / APC: ESC P|X|^|_ ... ST
+                b'P' | b'X' | b'^' | b'_' => {
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        if bytes[i] == 0xC2 && i + 1 < len && bytes[i + 1] == 0x9C {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // 2-byte charset / mode sequences
+                b'(' | b')' | b'*' | b'+' | b'#' | b'%' => {
+                    i = (i + 3).min(len);
+                }
+                // Single-char ESC sequence (0x20..=0x7E)
+                0x20..=0x7E => {
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Fast ASCII path
+        if b < 0x80 {
+            match b {
+                b'\n' => {
+                    if multiline {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                }
+                b'\r' => {
+                    if !multiline {
+                        out.push(' ');
+                    }
+                }
+                b'\t' => {
+                    if multiline {
+                        out.push_str("    ");
+                    } else {
+                        out.push(' ');
+                    }
+                }
+                0x00..=0x1F | 0x7F => {}
+                _ => out.push(b as char),
+            }
+            i += 1;
+            continue;
+        }
+
+        // Valid UTF-8 scalar (input is &str)
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        let code = ch as u32;
+
+        // 8-bit C1 CSI (U+009B)
+        if code == 0x9B {
+            while i < len {
+                let cb = bytes[i];
+                i += 1;
+                if (0x40..=0x7E).contains(&cb) {
+                    break;
+                }
+            }
+            continue;
+        }
+        // 8-bit C1 OSC/DCS/SOS/PM/APC
+        if matches!(code, 0x90 | 0x98 | 0x9D | 0x9E | 0x9F) {
+            while i < len {
+                if code == 0x9D && bytes[i] == 0x07 {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == 0xC2 && i + 1 < len && bytes[i + 1] == 0x9C {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Remaining C1 controls (0x80..=0x9F)
+        if (0x80..=0x9F).contains(&code) {
+            continue;
+        }
+        // Trojan-Source BiDi controls rendered visibly (e.g. <U+202E>)
+        // Bengali Virama (U+09CD), ZWNJ (U+200C), and ZWJ (U+200D) stay untouched.
+        if is_bidi_control(ch) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "<U+{code:04X}>");
+            continue;
+        }
+        out.push(ch);
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
+/// Canonical linear sanitizer for multiline terminal / report text.
+/// Strips 7-bit & 8-bit CSI/OSC/DCS/SOS/PM/APC, C0/C1/DEL, and `\r`; expands `\t` to 4 spaces;
+/// replaces Trojan-Source BiDi controls with `<U+XXXX>`; preserves `\n` and Bengali ZWJ/ZWNJ/virama.
+/// Returns `Cow::Borrowed` with zero allocation when input is already clean.
+pub fn sanitize_terminal_text(input: &str) -> std::borrow::Cow<'_, str> {
+    sanitize_terminal_impl(input, true)
+}
+
+/// Canonical linear sanitizer for single-line terminal cells, spans, table rows, and headers.
+/// Identical to [`sanitize_terminal_text`] except `\r`, `\n`, and `\t` collapse to `' '`.
+pub fn sanitize_terminal_inline(input: &str) -> std::borrow::Cow<'_, str> {
+    sanitize_terminal_impl(input, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,7 +895,24 @@ mod tests {
         assert_eq!(t.name, ThemeName::Ansi);
         assert!(t.styles);
         assert_eq!(t.depth, ColorDepth::Ansi16);
+        #[cfg(not(windows))]
         assert!(t.unicode);
+        #[cfg(windows)]
+        {
+            assert!(!t.unicode);
+            let wt_env = EnvSnapshot::from_map(&HashMap::from([("WT_SESSION", "1")]));
+            let t_wt = CliTheme::resolve(
+                None,
+                ThemeName::Ansi,
+                ColorChoice::Auto,
+                ColorChoice::Auto,
+                true,
+                false,
+                false,
+                &wt_env,
+            );
+            assert!(t_wt.unicode);
+        }
         assert_eq!(t.danger("err"), "\x1b[31merr\x1b[39m");
         assert_eq!(t.muted("hint"), "\x1b[2mhint\x1b[22m");
 
@@ -840,5 +1073,75 @@ mod tests {
             assert!(cd >= 4.5, "dark {:?} contrast {:.2} < 4.5", role, cd);
             assert!(cl >= 4.5, "light {:?} contrast {:.2} < 4.5", role, cl);
         }
+    }
+
+    #[test]
+    fn test_p2_b10_056_sanitize_terminal_text_and_zero_alloc_fast_path() {
+        // Fast path: clean UTF-8 + Bengali conjuncts return Borrowed without allocating
+        let clean = "নিরাপত্তা ক্ষ\u{200D}য ZWNJ\u{200C}x";
+        assert!(matches!(
+            sanitize_terminal_text(clean),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            sanitize_terminal_inline(clean),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Negative Control #1 (P2_B10_056): strip OSC 52, CSI, 8-bit C1, DCS/APC, expose BiDi, keep Bengali
+        let poisoned = "\x1b]52;c;ZXYpbA==\x07\x1b[31mhi\x1b[0m\u{009B}1m!\x1bP1$r\x1b\\\x1b_apc\u{009C}\u{202E}evil নিরাপত্তা\r\nline2\tend";
+        let sanitized = sanitize_terminal_text(poisoned);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(sanitized.contains("<U+202E>"));
+        assert!(sanitized.contains("নিরাপত্তা"));
+        assert!(sanitized.contains("hi!\n") || sanitized.contains("hi!"));
+        assert!(sanitized.contains("\nline2    end"));
+
+        // Inline mode collapses newlines and tabs to single space
+        let inline = sanitize_terminal_inline("a\r\nb\tc\u{2066}d");
+        assert!(!inline.contains('\n'));
+        assert!(!inline.contains('\r'));
+        assert!(!inline.contains('\t'));
+        assert_eq!(inline, "a  b c<U+2066>d");
+
+        // Ensure dangling ESC and 8-bit OSC never panic
+        assert_eq!(sanitize_terminal_text("ok\x1b"), "ok");
+        assert_eq!(sanitize_terminal_text("\u{009D}0;title\x07x"), "x");
+    }
+
+    #[test]
+    fn test_p2_b10_068_clicolor_zero_and_no_color_dark_theme() {
+        let env_cc0 = EnvSnapshot::from_map(&HashMap::from([("CLICOLOR", "0")]));
+        let t_cc0 = CliTheme::resolve(
+            Some(ThemeName::Dark),
+            ThemeName::Ansi,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            true,
+            false,
+            false,
+            &env_cc0,
+        );
+        assert_eq!(t_cc0.depth, ColorDepth::None);
+
+        let env_nc = EnvSnapshot::from_map(&HashMap::from([
+            ("NO_COLOR", "1"),
+            ("COLORTERM", "truecolor"),
+        ]));
+        let t_nc = CliTheme::resolve(
+            Some(ThemeName::Dark),
+            ThemeName::Ansi,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            true,
+            false,
+            false,
+            &env_nc,
+        );
+        assert_eq!(t_nc.depth, ColorDepth::None);
+        assert!(!t_nc.danger("CRITICAL").contains('\x1b'));
     }
 }

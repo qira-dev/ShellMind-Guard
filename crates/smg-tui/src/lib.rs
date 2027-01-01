@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! ShellMind Guard (`smg`) interactive terminal UI — Claude-Code-style hybrid session + triage.
 //!
 //! Strictly enforces **CLI Color System v1.0** (`smg_core::CliTheme` via `theme::TuiTheme`):
@@ -13,8 +14,8 @@ mod views;
 
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -22,16 +23,18 @@ use crossterm::terminal::{
 };
 use palette::{
     AT_MENU_VISIBLE_ROWS, DetailTab, SLASH_MENU_VISIBLE_ROWS, SlashAction, UiScreen, VerifyMode,
-    WorkspaceTab, complete_slash_input, extract_at_mention, filter_repo_files,
-    filter_slash_commands, has_prefix_slash_match, is_exact_slash_or_alias, parse_slash_command,
+    WorkspaceTab, active_arg_completion, command_requires_arg, complete_slash_input,
+    extract_at_mention, filter_repo_files, filter_slash_commands, has_prefix_slash_match,
+    is_exact_slash_or_alias, parse_slash_command,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use session::{
-    BaselineEntry, TuiSessionPrefs, copy_clipboard, finding_matches_baseline, load_baseline_keys,
-    load_session_prefs, save_session_prefs, write_baseline_file,
+    BaselineEntry, TuiSessionPrefs, atomic_write_no_symlink, copy_clipboard,
+    finding_matches_baseline, is_symlink_or_reparse, load_baseline_keys, load_session_prefs,
+    save_session_prefs, write_baseline_file,
 };
 use smg_ai::{
     ApplyCheckParams, build_minimal_patch_prompt, generate_patch_plan, provider_from_config,
@@ -52,9 +55,10 @@ use smg_sandbox::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Stdout, Write};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use theme::{SemLine, SemSpan, TextRole, TuiTheme};
@@ -439,6 +443,7 @@ enum BgEvent {
         result: Result<(bool, Option<VerifiedFinding>), String>,
     },
     Rescan {
+        scan_gen: u64,
         scope: Option<String>,
         show_all: bool,
         result: Result<(GraphAnalysisResult, u128), String>,
@@ -459,27 +464,47 @@ enum BgEvent {
     WorkerPanic(String),
 }
 
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
-}
+const MAX_SESSION_BLOCKS: usize = 500;
+const MAX_PASTE_BYTES: usize = 8 * 1024;
+const MAX_REPO_FILES: usize = 25_000;
 
 static TUI_PANIC_HOOK_INIT: std::sync::Once = std::sync::Once::new();
 static TUI_UI_THREAD_ID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+static TUI_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TUI_GUARD_MOUSE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    mouse_enabled: bool,
+}
 
 impl TerminalGuard {
-    fn init() -> Result<Self> {
+    pub(crate) fn init() -> Result<Self> {
+        Self::init_with_options(true)
+    }
+
+    pub(crate) fn init_with_options(enable_mouse: bool) -> Result<Self> {
+        if !io::stdout().is_terminal() {
+            anyhow::bail!("Interactive TUI requires a TTY stdout.");
+        }
         let _ = TUI_UI_THREAD_ID.set(std::thread::current().id());
         TUI_PANIC_HOOK_INIT.call_once(|| {
             let orig_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                if TUI_UI_THREAD_ID
-                    .get()
-                    .is_some_and(|id| *id == std::thread::current().id())
+                if TUI_GUARD_ACTIVE.load(Ordering::SeqCst)
+                    && TUI_UI_THREAD_ID
+                        .get()
+                        .is_some_and(|id| *id == std::thread::current().id())
                 {
                     let _ = disable_raw_mode();
-                    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+                    let _ = execute!(io::stdout(), DisableBracketedPaste);
+                    if TUI_GUARD_MOUSE.load(Ordering::SeqCst) {
+                        let _ = execute!(io::stdout(), DisableMouseCapture);
+                    }
+                    let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
                     let _ = write!(io::stdout(), "{RESET_ALL}");
                     let _ = io::stdout().flush();
+                    TUI_GUARD_ACTIVE.store(false, Ordering::SeqCst);
                 }
                 orig_hook(info);
             }));
@@ -487,29 +512,83 @@ impl TerminalGuard {
 
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        let enter_res = if enable_mouse {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            )
+        } else {
+            execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
+        };
+        if let Err(e) = enter_res {
             let _ = disable_raw_mode();
             return Err(e.into());
         }
+        TUI_GUARD_MOUSE.store(enable_mouse, Ordering::SeqCst);
+        TUI_GUARD_ACTIVE.store(true, Ordering::SeqCst);
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend).inspect_err(|_| {
+            TUI_GUARD_ACTIVE.store(false, Ordering::SeqCst);
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            if enable_mouse {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+            }
+            let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
             let _ = write!(io::stdout(), "{RESET_ALL}");
             let _ = io::stdout().flush();
         })?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            mouse_enabled: enable_mouse,
+        })
+    }
+
+    pub(crate) fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+        &mut self.terminal
+    }
+
+    pub(crate) fn suspend(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), DisableBracketedPaste);
+        if self.mouse_enabled {
+            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        }
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+
+    pub(crate) fn resume(&mut self) {
+        let _ = enable_raw_mode();
+        if self.mouse_enabled {
+            let _ = execute!(
+                self.terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            );
+        } else {
+            let _ = execute!(
+                self.terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableBracketedPaste
+            );
+        }
+        let _ = self.terminal.clear();
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        TUI_GUARD_ACTIVE.store(false, Ordering::SeqCst);
         let _ = disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
+        let _ = execute!(self.terminal.backend_mut(), DisableBracketedPaste);
+        if self.mouse_enabled {
+            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        }
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
         let _ = self.terminal.show_cursor();
         let _ = write!(io::stdout(), "{RESET_ALL}");
         let _ = io::stdout().flush();
@@ -536,12 +615,14 @@ pub(crate) struct TuiState {
     pub(crate) elapsed_ms: u128,
     pub(crate) theme: TuiTheme,
     persisted_theme: ThemeName,
+    last_persisted_prefs: TuiSessionPrefs,
 
     // Hybrid Claude-Code Session State
     pub(crate) screen: UiScreen,
     pub(crate) verify_mode: VerifyMode,
     pub(crate) session_blocks: Vec<SessionBlock>,
     next_block_id: usize,
+    scan_gen: u64,
     pub(crate) expanded_blocks: HashSet<usize>,
     pub(crate) session_scroll: u16,
     pub(crate) last_max_scroll: u16,
@@ -604,6 +685,7 @@ pub(crate) struct TuiState {
     pub(crate) sandbox_mock_shims: bool,
     pub(crate) sandbox_has_boot_cmd: bool,
     pub(crate) sandbox_isolated: bool,
+    pub(crate) sandbox_backend_label: String,
     unsafe_host_fallback: bool,
 
     cached_filtered_indices: Vec<usize>,
@@ -613,6 +695,7 @@ pub(crate) struct TuiState {
     pub(crate) cached_compound_chains: Vec<CompoundAttackChain>,
 
     pub(crate) show_help: bool,
+    pub(crate) help_scroll: u16,
     pub(crate) patch_diff: Option<(String, String)>,
     pub(crate) bg_running: Option<BgProgress>,
     bg_rx: Option<Receiver<BgEvent>>,
@@ -630,16 +713,41 @@ fn severity_priority(s: &str) -> u8 {
     }
 }
 
-pub(crate) fn clip_right_chars(s: &str, max_chars: usize, ellipsis: &str) -> String {
-    let len = s.chars().count();
-    if len <= max_chars || max_chars == 0 {
+pub(crate) fn clip_right_chars(s: &str, max_cols: usize, ellipsis: &str) -> String {
+    if max_cols == 0 {
         return s.to_string();
     }
-    let e_len = ellipsis.chars().count();
-    if max_chars <= e_len {
-        return ellipsis.chars().take(max_chars).collect();
+    let total_w = ratatui::text::Span::raw(s).width();
+    if total_w <= max_cols {
+        return s.to_string();
     }
-    let mut head: String = s.chars().take(max_chars - e_len).collect();
+    let e_w = ratatui::text::Span::raw(ellipsis).width();
+    if max_cols <= e_w {
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in ellipsis.chars() {
+            let mut buf = [0u8; 4];
+            let cw = ratatui::text::Span::raw(&*ch.encode_utf8(&mut buf)).width();
+            if used + cw > max_cols {
+                break;
+            }
+            out.push(ch);
+            used += cw;
+        }
+        return out;
+    }
+    let target = max_cols - e_w;
+    let mut head = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let cw = ratatui::text::Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if used + cw > target {
+            break;
+        }
+        head.push(ch);
+        used += cw;
+    }
     head.push_str(ellipsis);
     head
 }
@@ -647,26 +755,59 @@ pub(crate) fn clip_right_chars(s: &str, max_chars: usize, ellipsis: &str) -> Str
 fn collect_repo_file_list(graph: &GraphAnalysisResult, root: &Path) -> Vec<String> {
     let mut set: HashSet<String> = HashSet::new();
     for f in &graph.findings {
+        if set.len() >= MAX_REPO_FILES {
+            break;
+        }
         if !f.file.is_empty() {
             set.insert(f.file.clone());
         }
         for h in &f.witness_path {
+            if set.len() >= MAX_REPO_FILES {
+                break;
+            }
             if !h.file.is_empty() {
                 set.insert(h.file.clone());
             }
         }
     }
-    if set.len() < 12
-        && let Ok(rd) = fs::read_dir(root)
-    {
-        for ent in rd.flatten().take(32) {
-            // Only include actual files (never bare directories like `src` that shadow `src/...`)
-            if !ent.file_type().is_ok_and(|ft| ft.is_file()) {
-                continue;
+    if set.len() < MAX_REPO_FILES && set.len() < 12 {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if set.len() >= MAX_REPO_FILES {
+                break;
             }
-            let name = ent.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                set.insert(name);
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                if set.len() >= MAX_REPO_FILES {
+                    break;
+                }
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().to_string();
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | "node_modules" | "dist" | "build" | ".shellmind-guard"
+                ) {
+                    continue;
+                }
+                let path = ent.path();
+                if ft.is_dir() {
+                    if stack.len() < 128 && !name.starts_with('.') {
+                        stack.push(path);
+                    }
+                } else if ft.is_file()
+                    && !name.starts_with('.')
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    set.insert(norm);
+                }
             }
         }
     }
@@ -758,6 +899,13 @@ impl TuiState {
         }
 
         let has_bwrap = smg_sandbox::has_bwrap();
+        let backend_label = match detect_sandbox_backend() {
+            smg_sandbox::SandboxBackend::LinuxBubblewrap => "bwrap",
+            smg_sandbox::SandboxBackend::MacOsSandboxExec => "seatbelt",
+            smg_sandbox::SandboxBackend::WindowsJobObject => "job-object",
+            smg_sandbox::SandboxBackend::LocalLoopback => "loopback",
+        }
+        .to_string();
         let term_w = crossterm::terminal::size()
             .map(|(w, _)| w as usize)
             .unwrap_or(80);
@@ -769,6 +917,7 @@ impl TuiState {
             elapsed_ms,
             theme,
             persisted_theme: cfg_theme,
+            last_persisted_prefs: prefs.clone(),
             screen: UiScreen::Session,
             verify_mode: if has_bwrap {
                 VerifyMode::SandboxBwrap
@@ -777,6 +926,7 @@ impl TuiState {
             },
             session_blocks: Vec::new(),
             next_block_id: 1,
+            scan_gen: 0,
             expanded_blocks: HashSet::new(),
             session_scroll: 0,
             last_max_scroll: 0,
@@ -833,6 +983,7 @@ impl TuiState {
             sandbox_mock_shims: false,
             sandbox_has_boot_cmd: false,
             sandbox_isolated: has_bwrap,
+            sandbox_backend_label: backend_label,
             unsafe_host_fallback: false,
             cached_filtered_indices: Vec::new(),
             cache_sig: None,
@@ -840,6 +991,7 @@ impl TuiState {
             cached_compound_chains_count,
             cached_compound_chains,
             show_help: false,
+            help_scroll: 0,
             patch_diff: None,
             bg_running: None,
             bg_rx: None,
@@ -870,6 +1022,7 @@ impl TuiState {
         let pref_theme = ThemeName::parse(&prefs.theme).unwrap_or(ui_cfg.theme);
         // Preserve saved theme separately so one-off `--theme <X>` CLI overrides do not overwrite tui-session.json
         self.persisted_theme = pref_theme;
+        self.last_persisted_prefs = prefs.clone();
         self.theme = TuiTheme::from_process(
             cfg.theme,
             pref_theme,
@@ -907,6 +1060,22 @@ impl TuiState {
         self.wire_feed.push_back(msg);
     }
 
+    fn push_session_block(&mut self, block: SessionBlock) {
+        if self.session_blocks.len() >= MAX_SESSION_BLOCKS {
+            let evict_idx = usize::from(self.session_blocks.len() > 1);
+            let evicted = self.session_blocks.remove(evict_idx);
+            let evicted_id = match evicted {
+                SessionBlock::Scan(snap) => Some(snap.id),
+                SessionBlock::Tool { id, .. } => Some(id),
+                _ => None,
+            };
+            if let Some(eid) = evicted_id {
+                self.expanded_blocks.remove(&eid);
+            }
+        }
+        self.session_blocks.push(block);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_tool_block(
         &mut self,
@@ -920,7 +1089,7 @@ impl TuiState {
         collapsible_lines: Vec<SemLine>,
     ) {
         let id = self.next_id();
-        self.session_blocks.push(SessionBlock::Tool {
+        self.push_session_block(SessionBlock::Tool {
             id,
             icon,
             name: name.into(),
@@ -935,7 +1104,7 @@ impl TuiState {
     }
 
     fn push_note_block(&mut self, line: SemLine) {
-        self.session_blocks.push(SessionBlock::Note(line));
+        self.push_session_block(SessionBlock::Note(line));
         self.session_follow_bottom = true;
     }
 
@@ -1066,8 +1235,7 @@ impl TuiState {
 
     /// Renders a calm, Slide-7-harmonized scan summary block into the session stream.
     fn push_initial_scan_block(&mut self) {
-        self.session_blocks
-            .push(SessionBlock::UserPrompt("/scan".to_string()));
+        self.push_session_block(SessionBlock::UserPrompt("/scan".to_string()));
         self.push_scan_summary_block(".", false);
         self.session_follow_bottom = false;
         self.session_scroll = 0;
@@ -1097,7 +1265,7 @@ impl TuiState {
             .iter()
             .find(|f| show_all || f.confidence >= Confidence::Confirmed || f.status == "PROVEN")
             .map(|f| f.id.clone());
-        self.session_blocks.push(SessionBlock::Scan(Box::new(snap)));
+        self.push_session_block(SessionBlock::Scan(Box::new(snap)));
         self.session_follow_bottom = true;
         if let Some(first) = first_id {
             self.push_note_block(SemLine::new(vec![
@@ -1144,14 +1312,13 @@ impl TuiState {
                 }
             }
             let fid = f.id.clone();
-            self.session_blocks
-                .push(SessionBlock::Explain(Box::new(ExplainBlockSnapshot {
-                    finding: f,
-                    verified: ver,
-                    snippet_file: snip_file,
-                    snippet_line: snip_line,
-                    snippet_lines,
-                })));
+            self.push_session_block(SessionBlock::Explain(Box::new(ExplainBlockSnapshot {
+                finding: f,
+                verified: ver,
+                snippet_file: snip_file,
+                snippet_line: snip_line,
+                snippet_lines,
+            })));
             self.session_follow_bottom = true;
             self.push_note_block(SemLine::new(vec![
                 SemSpan::new("Next: ", TextRole::Muted),
@@ -1219,7 +1386,7 @@ impl TuiState {
         }
     }
 
-    fn persist_prefs(&self) {
+    fn persist_prefs(&mut self) {
         let workspace = match self.workspace {
             WorkspaceTab::Overview => "overview",
             WorkspaceTab::Findings => "findings",
@@ -1232,6 +1399,7 @@ impl TuiState {
             DetailTab::RuleDocs => "rules",
         };
         let prefs = TuiSessionPrefs {
+            schema_version: 1,
             workspace: workspace.to_string(),
             filter_mode: self.filter_mode.slug().to_string(),
             category_filter: self.category_filter.slug().to_string(),
@@ -1239,7 +1407,11 @@ impl TuiState {
             hide_baselined: self.hide_baselined,
             theme: self.persisted_theme.as_str().to_string(),
         };
+        if prefs == self.last_persisted_prefs {
+            return;
+        }
         save_session_prefs(&self.project_root, &prefs);
+        self.last_persisted_prefs = prefs;
     }
 
     fn filter_signature(&self) -> FilterSignature {
@@ -1469,8 +1641,7 @@ fn select_finding_by_id(state: &mut TuiState, fid: &str) {
 fn export_report(state: &mut TuiState, fmt: &str) {
     let verified_vec: Vec<VerifiedFinding> = state.verified_map.values().cloned().collect();
     let dir = state.project_root.join(".shellmind-guard");
-    let is_symlink = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    if is_symlink(&dir) {
+    if is_symlink_or_reparse(&dir) {
         state.push_log_entry(
             "ERROR",
             format!("Refused export: {} is a symlink", dir.display()),
@@ -1481,19 +1652,12 @@ fn export_report(state: &mut TuiState, fmt: &str) {
     match fmt {
         "html" => {
             let out = dir.join("report.html");
-            if is_symlink(&out) {
-                state.push_log_entry(
-                    "ERROR",
-                    format!("Refused export: {} is a symlink", out.display()),
-                );
-                return;
-            }
             let html = to_html_graph(
                 &state.project_root.display().to_string(),
                 &state.graph,
                 &verified_vec,
             );
-            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, html)) {
+            match atomic_write_no_symlink(&out, html.as_bytes(), false) {
                 Ok(_) => {
                     state.push_log_entry("INFO", format!("Exported HTML -> {}", out.display()));
                     state.push_tool_block(
@@ -1515,15 +1679,8 @@ fn export_report(state: &mut TuiState, fmt: &str) {
         }
         "sarif" => {
             let out = dir.join("report.sarif");
-            if is_symlink(&out) {
-                state.push_log_entry(
-                    "ERROR",
-                    format!("Refused export: {} is a symlink", out.display()),
-                );
-                return;
-            }
             let sarif = to_sarif_json(&state.graph.findings, &verified_vec);
-            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, sarif)) {
+            match atomic_write_no_symlink(&out, sarif.as_bytes(), false) {
                 Ok(_) => {
                     state.push_log_entry("INFO", format!("Exported SARIF -> {}", out.display()));
                     state.triage_toast = format!("Exported {}", out.display());
@@ -1546,15 +1703,8 @@ fn export_report(state: &mut TuiState, fmt: &str) {
         }
         "pr-markdown" | "pr" | "md" => {
             let out = dir.join("pr.md");
-            if is_symlink(&out) {
-                state.push_log_entry(
-                    "ERROR",
-                    format!("Refused export: {} is a symlink", out.display()),
-                );
-                return;
-            }
             let md = to_pr_markdown_summary(&state.graph.findings, &verified_vec);
-            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, md)) {
+            match atomic_write_no_symlink(&out, md.as_bytes(), false) {
                 Ok(_) => {
                     state.push_log_entry(
                         "INFO",
@@ -1580,20 +1730,13 @@ fn export_report(state: &mut TuiState, fmt: &str) {
         }
         "openvex" | "vex" | "cyclonedx" => {
             let out = dir.join("vex.json");
-            if is_symlink(&out) {
-                state.push_log_entry(
-                    "ERROR",
-                    format!("Refused export: {} is a symlink", out.display()),
-                );
-                return;
-            }
             let proj = state
                 .project_root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("workspace");
             let vex = to_cyclonedx_vex_json(proj, &[], &state.graph.findings, &verified_vec);
-            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, vex)) {
+            match atomic_write_no_symlink(&out, vex.as_bytes(), false) {
                 Ok(_) => {
                     state.push_log_entry("INFO", format!("Exported VEX -> {}", out.display()));
                     state.triage_toast = format!("Exported {}", out.display());
@@ -1772,6 +1915,8 @@ fn spawn_bg_rescan(
     let min_conf = launch_cfg.min_confidence;
     let trust_cfg = state.trust_repo_config || launch_cfg.trust_repo_config;
     let rescan_hook = launch_cfg.rescan_hook.clone();
+    state.scan_gen = state.scan_gen.wrapping_add(1);
+    let scan_gen = state.scan_gen;
     let scope_clone = scope.clone();
     start_bg_job(
         state,
@@ -1821,6 +1966,7 @@ fn spawn_bg_rescan(
             })()
             .map_err(|e| e.to_string());
             BgEvent::Rescan {
+                scan_gen,
                 scope,
                 show_all,
                 result,
@@ -2106,10 +2252,14 @@ fn handle_bg_events(state: &mut TuiState) {
                 }
             },
             BgEvent::Rescan {
+                scan_gen,
                 scope,
                 show_all,
                 result,
             } => {
+                if scan_gen != state.scan_gen {
+                    continue;
+                }
                 state.file_cache.clear();
                 match result {
                     Ok((mut graph, elapsed_ms)) => {
@@ -2180,7 +2330,7 @@ fn handle_bg_events(state: &mut TuiState) {
                 if let Some(ref d) = diff {
                     let display_file = views::extract_diff_display_file(d, &fallback_file);
                     let file_lines = state.read_lines_contained(&display_file);
-                    state.session_blocks.push(SessionBlock::PatchDiff {
+                    state.push_session_block(SessionBlock::PatchDiff {
                         fallback_file: display_file,
                         file_lines,
                         raw_diff: d.clone(),
@@ -2368,6 +2518,88 @@ fn handle_bg_events(state: &mut TuiState) {
     }
 }
 
+/// Quote-aware non-shell argv tokenizer for `$VISUAL` / `$EDITOR` (never invokes a shell).
+fn parse_editor_command(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('\\') if quote == Some('"') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(c),
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' if cfg!(unix) => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        args.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+/// Validates containment under `canon_root` and builds shell-free `(program, argv)`.
+fn build_editor_argv(
+    editor_raw: &str,
+    canon_root: &Path,
+    rel_file: &str,
+    line: usize,
+) -> Result<(String, Vec<String>), String> {
+    let abs_file = fs::canonicalize(canon_root.join(rel_file))
+        .map_err(|_| format!("File not found on disk: {}", rel_file))?;
+    if !abs_file.starts_with(canon_root) {
+        return Err(format!(
+            "Blocked opening path outside project: {}",
+            rel_file
+        ));
+    }
+    let parts = parse_editor_command(editor_raw);
+    let Some(bin) = parts.first() else {
+        return Err("Empty editor command.".into());
+    };
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let mut argv: Vec<String> = parts[1..].to_vec();
+    let abs_str = abs_file.to_string_lossy().into_owned();
+    if matches!(base.as_str(), "code" | "codium" | "cursor" | "code.cmd") {
+        argv.push("-g".into());
+        argv.push(format!("{}:{}", abs_str, line));
+    } else if matches!(
+        base.as_str(),
+        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient"
+    ) {
+        argv.push(format!("+{}", line));
+        argv.push("--".into());
+        argv.push(abs_str);
+    } else if matches!(base.as_str(), "notepad" | "notepad.exe") {
+        argv.push(abs_str);
+    } else {
+        argv.push("--".into());
+        argv.push(abs_str);
+    }
+    Ok((bin.clone(), argv))
+}
+
 fn launch_editor_for_hop(
     guard: &mut TerminalGuard,
     state: &mut TuiState,
@@ -2378,17 +2610,11 @@ fn launch_editor_for_hop(
         state.push_log_entry("WARN", "Cannot resolve workspace root for editor.".into());
         return;
     };
-    let Ok(abs_file) = fs::canonicalize(root.join(rel_file)) else {
-        state.push_log_entry("WARN", format!("File not found on disk: {}", rel_file));
-        return;
-    };
-    if !abs_file.starts_with(root) {
-        state.push_log_entry(
-            "ERROR",
-            format!("Blocked opening path outside project: {}", rel_file),
-        );
-        return;
-    }
+
+    #[cfg(target_os = "windows")]
+    let default_editor = "notepad.exe";
+    #[cfg(not(target_os = "windows"))]
+    let default_editor = "vi";
 
     let editor_raw = std::env::var("VISUAL")
         .ok()
@@ -2398,49 +2624,24 @@ fn launch_editor_for_hop(
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_else(|| "vi".to_string());
-    let mut parts = editor_raw.split_whitespace();
-    let Some(bin) = parts.next() else {
-        return;
+        .unwrap_or_else(|| default_editor.to_string());
+
+    let (bin, argv) = match build_editor_argv(&editor_raw, root, rel_file, line) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let lvl = if msg.starts_with("Blocked") {
+                "ERROR"
+            } else {
+                "WARN"
+            };
+            state.push_log_entry(lvl, msg);
+            return;
+        }
     };
-    let base = Path::new(bin)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(bin)
-        .to_ascii_lowercase();
 
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        guard.terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    );
-    let _ = guard.terminal.show_cursor();
-
-    let mut cmd = Command::new(bin);
-    for arg in parts {
-        cmd.arg(arg);
-    }
-    if matches!(base.as_str(), "code" | "codium" | "cursor") {
-        cmd.arg("-g")
-            .arg(format!("{}:{}", abs_file.display(), line));
-    } else if matches!(
-        base.as_str(),
-        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient"
-    ) {
-        cmd.arg(format!("+{}", line)).arg(&abs_file);
-    } else {
-        cmd.arg(&abs_file);
-    }
-    let run_res = cmd.status();
-
-    let _ = enable_raw_mode();
-    let _ = execute!(
-        guard.terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    );
-    let _ = guard.terminal.clear();
+    guard.suspend();
+    let run_res = Command::new(&bin).args(&argv).status();
+    guard.resume();
 
     match run_res {
         Ok(st) if st.success() => {
@@ -2652,23 +2853,60 @@ fn step_workspace_selection(state: &mut TuiState, delta: isize, jump: Option<boo
 
 fn validate_safe_patch_save_rel(raw: &str) -> Result<PathBuf, String> {
     use std::path::Component;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
+    if raw.is_empty()
+        || raw.trim().is_empty()
+        || raw.contains('\0')
+        || raw.contains('\r')
+        || raw.contains('\n')
+        || raw.contains('\x1b')
     {
         return Err("Invalid output path.".into());
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.chars().nth(1) == Some(':')
-    {
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.chars().nth(1) == Some(':') {
         return Err("Output path must be relative to the workspace root.".into());
     }
+    let trimmed = raw;
     let mut out = PathBuf::new();
     for comp in Path::new(trimmed).components() {
         match comp {
             Component::Normal(seg) => {
-                let low = seg.to_string_lossy().to_ascii_lowercase();
+                let seg_str = seg.to_string_lossy();
+                // Reject NTFS Alternate Data Streams (`:`), trailing dots/spaces, and Windows reserved device names
+                if seg_str.contains(':') || seg_str.ends_with('.') || seg_str.ends_with(' ') {
+                    return Err(format!("Refusing unsafe path segment '{}'.", seg_str));
+                }
+                let low = seg_str.to_ascii_lowercase();
+                let stem = low.split('.').next().unwrap_or(low.as_str());
+                if matches!(
+                    stem,
+                    "con"
+                        | "prn"
+                        | "aux"
+                        | "nul"
+                        | "com1"
+                        | "com2"
+                        | "com3"
+                        | "com4"
+                        | "com5"
+                        | "com6"
+                        | "com7"
+                        | "com8"
+                        | "com9"
+                        | "lpt1"
+                        | "lpt2"
+                        | "lpt3"
+                        | "lpt4"
+                        | "lpt5"
+                        | "lpt6"
+                        | "lpt7"
+                        | "lpt8"
+                        | "lpt9"
+                ) {
+                    return Err(format!(
+                        "Refusing Windows reserved device name '{}'.",
+                        seg_str
+                    ));
+                }
                 if matches!(
                     low.as_str(),
                     ".git" | ".env" | ".shellmind-guard" | ".shellmind-guard.toml"
@@ -2692,28 +2930,28 @@ fn validate_safe_patch_save_rel(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn write_patch_diff_confined(root: &Path, rel_path: &Path, diff: &str) -> Result<usize, String> {
+    if diff.contains('\x1b') {
+        return Err("Refusing to write diff containing ANSI escape bytes (0x1B).".into());
+    }
     let canon_root = fs::canonicalize(root).map_err(|e| format!("Workspace root error: {e}"))?;
     let mut cur = canon_root.clone();
     for comp in rel_path.components() {
         cur.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to write through symlink '{}'.",
-                    rel_path.display()
-                ));
-            }
-            if let Ok(c) = fs::canonicalize(&cur)
-                && !c.starts_with(&canon_root)
-            {
-                return Err("Target path escapes workspace root.".into());
-            }
+        if is_symlink_or_reparse(&cur) {
+            return Err(format!(
+                "Refusing to write through symlink '{}'.",
+                rel_path.display()
+            ));
+        }
+        if fs::symlink_metadata(&cur).is_ok()
+            && let Ok(c) = fs::canonicalize(&cur)
+            && !c.starts_with(&canon_root)
+        {
+            return Err("Target path escapes workspace root.".into());
         }
     }
-    if let Some(parent) = cur.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent directory: {e}"))?;
-    }
-    fs::write(&cur, diff).map_err(|e| format!("Failed writing {}: {e}", rel_path.display()))?;
+    atomic_write_no_symlink(&cur, diff.as_bytes(), false)
+        .map_err(|e| format!("Failed writing {}: {e}", rel_path.display()))?;
     Ok(diff.len())
 }
 
@@ -3714,6 +3952,7 @@ fn execute_slash_action(
         SlashAction::ToggleHelp => {
             if state.screen == UiScreen::Triage {
                 state.show_help = !state.show_help;
+                state.help_scroll = 0;
             } else {
                 let all_cmds = palette::SLASH_COMMANDS;
                 let primary: Vec<SemLine> = all_cmds
@@ -3800,7 +4039,9 @@ pub fn run_tui(
             }
         }
 
-        guard.terminal.draw(|f| views::render_app(f, &mut state))?;
+        guard
+            .terminal_mut()
+            .draw(|f| views::render_app(f, &mut state))?;
 
         if !event::poll(Duration::from_millis(80))? {
             continue;
@@ -3812,7 +4053,44 @@ pub fn run_tui(
         let mut processed = 0usize;
         while processed == 0 || (processed < 64 && event::poll(Duration::ZERO)?) {
             processed += 1;
-            match event::read()? {
+            let ev = match event::read() {
+                Ok(e) => e,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    quit_now = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match ev {
+                Event::Paste(raw_paste) => {
+                    let clean = smg_core::sanitize_terminal_inline(&raw_paste);
+                    let mut cut = clean.len().min(MAX_PASTE_BYTES);
+                    while cut > 0 && !clean.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    let slice = &clean[..cut];
+                    // NEVER auto-execute pasted text (`P2_B10_019` / `P2_B10_064`)
+                    if let Some(ref mut rq) = state.rev_search {
+                        rq.push_str(slice);
+                    } else if state.screen == UiScreen::Triage && state.search_mode {
+                        state.search_query.push_str(slice);
+                        state.invalidate_filter_cache();
+                        state.set_selected(0);
+                    } else if state.screen == UiScreen::Session
+                        && state.confirm_modal.is_none()
+                        && state.picker_modal.is_none()
+                    {
+                        for ch in slice.chars() {
+                            state.prompt_insert_char(ch);
+                        }
+                        state.show_shortcuts = false;
+                    }
+                }
                 Event::Mouse(mouse) => match state.screen {
                     UiScreen::Session => {
                         let menu_blocked = state.bg_running.is_some()
@@ -3822,7 +4100,13 @@ pub fn run_tui(
                         let in_slash_menu = !menu_blocked
                             && state.prompt_input.starts_with('/')
                             && !state.prompt_input.contains(' ');
-                        let at_menu_q = if !menu_blocked && !in_slash_menu {
+                        let in_arg_menu = if !menu_blocked && !in_slash_menu {
+                            active_arg_completion(&state.prompt_input).map(|(_, o)| o.len())
+                        } else {
+                            None
+                        };
+                        let at_menu_q = if !menu_blocked && !in_slash_menu && in_arg_menu.is_none()
+                        {
                             extract_at_mention(&state.prompt_input).map(str::to_string)
                         } else {
                             None
@@ -3848,6 +4132,33 @@ pub fn run_tui(
                                     && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
                             {
                                 let m = filter_slash_commands(&state.prompt_input).len();
+                                let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
+                                let idx = state.menu_scroll.saturating_add(rel);
+                                if idx < m {
+                                    state.menu_selected = idx;
+                                    state.menu_touched = true;
+                                }
+                            }
+                            MouseEventKind::ScrollUp if in_arg_menu.is_some() => {
+                                let m = in_arg_menu.unwrap_or(0);
+                                if m > 0 {
+                                    state.menu_selected = state.menu_selected.saturating_sub(1);
+                                    state.menu_touched = true;
+                                }
+                            }
+                            MouseEventKind::ScrollDown if in_arg_menu.is_some() => {
+                                let m = in_arg_menu.unwrap_or(0);
+                                if m > 0 {
+                                    state.menu_selected =
+                                        (state.menu_selected + 1).min(m.saturating_sub(1));
+                                    state.menu_touched = true;
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if in_arg_menu.is_some()
+                                    && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
+                            {
+                                let m = in_arg_menu.unwrap_or(0);
                                 let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
                                 let idx = state.menu_scroll.saturating_add(rel);
                                 if idx < m {
@@ -3953,7 +4264,7 @@ pub fn run_tui(
                     UiScreen::Trust => {}
                 },
                 Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
+                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4038,11 +4349,24 @@ pub fn run_tui(
                         }
                         UiScreen::Triage => {
                             if state.show_help {
-                                if matches!(
-                                    key.code,
-                                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-                                ) {
-                                    state.show_help = false;
+                                match key.code {
+                                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                                        state.show_help = false;
+                                        state.help_scroll = 0;
+                                    }
+                                    KeyCode::Down | KeyCode::Char('j') => {
+                                        state.help_scroll = state.help_scroll.saturating_add(1);
+                                    }
+                                    KeyCode::Up | KeyCode::Char('k') => {
+                                        state.help_scroll = state.help_scroll.saturating_sub(1);
+                                    }
+                                    KeyCode::PageDown => {
+                                        state.help_scroll = state.help_scroll.saturating_add(6);
+                                    }
+                                    KeyCode::PageUp => {
+                                        state.help_scroll = state.help_scroll.saturating_sub(6);
+                                    }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -4293,19 +4617,21 @@ pub fn run_tui(
                             }
                             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                                 let idx = usize::from(c as u8 - b'1');
-                                if idx < n {
-                                    let chosen = state.confirm_modal.take().unwrap();
+                                if idx < n
+                                    && let Some(chosen) = state.confirm_modal.take()
+                                {
                                     apply_confirm_choice(idx, chosen, &mut state, &launch_cfg);
                                 }
                             }
                             KeyCode::Enter => {
-                                let chosen = state.confirm_modal.take().unwrap();
-                                apply_confirm_choice(
-                                    chosen.selected,
-                                    chosen,
-                                    &mut state,
-                                    &launch_cfg,
-                                );
+                                if let Some(chosen) = state.confirm_modal.take() {
+                                    apply_confirm_choice(
+                                        chosen.selected,
+                                        chosen,
+                                        &mut state,
+                                        &launch_cfg,
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -4326,8 +4652,9 @@ pub fn run_tui(
                                 state.picker_modal = None;
                             }
                             KeyCode::Enter => {
-                                let picked = state.picker_modal.take().unwrap();
-                                if let Some(item) = picked.items.get(picked.selected) {
+                                if let Some(picked) = state.picker_modal.take()
+                                    && let Some(item) = picked.items.get(picked.selected)
+                                {
                                     let val = item.value.clone();
                                     match picked.kind {
                                         PickerKind::Explain => state.push_explain_block(&val),
@@ -4478,14 +4805,97 @@ pub fn run_tui(
                                 state.prompt_delete_prev_word();
                                 continue;
                             }
+                            KeyCode::Char('n') | KeyCode::Char('N') => {
+                                if state.bg_running.is_none() {
+                                    let in_sl = state.prompt_input.starts_with('/')
+                                        && !state.prompt_input.contains(' ');
+                                    if in_sl {
+                                        let m = filter_slash_commands(&state.prompt_input).len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + 1) % m;
+                                            state.menu_touched = true;
+                                        }
+                                    } else if let Some((_, opts)) =
+                                        active_arg_completion(&state.prompt_input)
+                                    {
+                                        let m = opts.len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + 1) % m;
+                                            state.menu_touched = true;
+                                        }
+                                    } else if let Some(aq) = extract_at_mention(&state.prompt_input)
+                                    {
+                                        let m = filter_repo_files(aq, &state.repo_files).len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + 1) % m;
+                                        }
+                                    } else if let Some(i) = state.history_idx {
+                                        if i == 0 {
+                                            state.history_idx = None;
+                                            state.clear_prompt();
+                                        } else {
+                                            state.history_idx = Some(i - 1);
+                                            let h = state.prompt_history[i - 1].clone();
+                                            state.set_prompt_input(h);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('p') | KeyCode::Char('P') => {
+                                if state.bg_running.is_none() {
+                                    let in_sl = state.prompt_input.starts_with('/')
+                                        && !state.prompt_input.contains(' ');
+                                    if in_sl {
+                                        let m = filter_slash_commands(&state.prompt_input).len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + m - 1) % m;
+                                            state.menu_touched = true;
+                                        }
+                                    } else if let Some((_, opts)) =
+                                        active_arg_completion(&state.prompt_input)
+                                    {
+                                        let m = opts.len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + m - 1) % m;
+                                            state.menu_touched = true;
+                                        }
+                                    } else if let Some(aq) = extract_at_mention(&state.prompt_input)
+                                    {
+                                        let m = filter_repo_files(aq, &state.repo_files).len();
+                                        if m > 0 {
+                                            state.menu_selected = (state.menu_selected + m - 1) % m;
+                                        }
+                                    } else if !state.prompt_history.is_empty() {
+                                        let next = match state.history_idx {
+                                            None => 0,
+                                            Some(i) => (i + 1).min(state.prompt_history.len() - 1),
+                                        };
+                                        state.history_idx = Some(next);
+                                        let h = state.prompt_history[next].clone();
+                                        state.set_prompt_input(h);
+                                    }
+                                }
+                                continue;
+                            }
                             _ => {}
                         }
                     }
 
                     // 6. Session Scroll & Full Mid-Line Prompt Box Editing
-                    let in_slash =
-                        state.prompt_input.starts_with('/') && !state.prompt_input.contains(' ');
-                    let at_q = extract_at_mention(&state.prompt_input).map(str::to_string);
+                    let in_slash = state.bg_running.is_none()
+                        && state.prompt_input.starts_with('/')
+                        && !state.prompt_input.contains(' ');
+                    let arg_menu = if state.bg_running.is_none() && !in_slash {
+                        active_arg_completion(&state.prompt_input)
+                    } else {
+                        None
+                    };
+                    let at_q = if state.bg_running.is_none() && !in_slash && arg_menu.is_none() {
+                        extract_at_mention(&state.prompt_input).map(str::to_string)
+                    } else {
+                        None
+                    };
 
                     match key.code {
                         KeyCode::PageUp if in_slash => {
@@ -4569,6 +4979,28 @@ pub fn run_tui(
                                 state.menu_touched = true;
                             }
                         }
+                        KeyCode::Down if arg_menu.is_some() => {
+                            let m = arg_menu.as_ref().map(|(_, o)| o.len()).unwrap_or(0);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + 1) % m;
+                                state.menu_touched = true;
+                            }
+                        }
+                        KeyCode::Up if arg_menu.is_some() => {
+                            let m = arg_menu.as_ref().map(|(_, o)| o.len()).unwrap_or(0);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + m - 1) % m;
+                                state.menu_touched = true;
+                            }
+                        }
+                        KeyCode::Tab if arg_menu.is_some() => {
+                            if let Some((cmd, ref opts)) = arg_menu
+                                && let Some(opt) =
+                                    opts.get(state.menu_selected.min(opts.len().saturating_sub(1)))
+                            {
+                                state.set_prompt_input(format!("{} {}", cmd, opt.value));
+                            }
+                        }
                         KeyCode::Down if at_q.is_some() => {
                             let m =
                                 filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
@@ -4618,7 +5050,7 @@ pub fn run_tui(
                                 state.menu_touched = false;
                             }
                         }
-                        KeyCode::Up if !in_slash && at_q.is_none() => {
+                        KeyCode::Up if !in_slash && arg_menu.is_none() && at_q.is_none() => {
                             if !state.prompt_history.is_empty() {
                                 let next = match state.history_idx {
                                     None => 0,
@@ -4629,17 +5061,19 @@ pub fn run_tui(
                                 state.set_prompt_input(h);
                             }
                         }
-                        KeyCode::Down if !in_slash && at_q.is_none() => match state.history_idx {
-                            Some(0) | None => {
-                                state.history_idx = None;
-                                state.clear_prompt();
+                        KeyCode::Down if !in_slash && arg_menu.is_none() && at_q.is_none() => {
+                            match state.history_idx {
+                                Some(0) | None => {
+                                    state.history_idx = None;
+                                    state.clear_prompt();
+                                }
+                                Some(i) => {
+                                    state.history_idx = Some(i - 1);
+                                    let h = state.prompt_history[i - 1].clone();
+                                    state.set_prompt_input(h);
+                                }
                             }
-                            Some(i) => {
-                                state.history_idx = Some(i - 1);
-                                let h = state.prompt_history[i - 1].clone();
-                                state.set_prompt_input(h);
-                            }
-                        },
+                        }
                         KeyCode::Esc => {
                             if !state.prompt_input.is_empty() {
                                 state.clear_prompt();
@@ -4697,6 +5131,14 @@ pub fn run_tui(
                             state.prompt_backspace();
                         }
                         KeyCode::Enter => {
+                            if let Some((cmd, ref opts)) = arg_menu
+                                && state.menu_touched
+                                && let Some(opt) =
+                                    opts.get(state.menu_selected.min(opts.len().saturating_sub(1)))
+                            {
+                                state.set_prompt_input(format!("{} {}", cmd, opt.value));
+                                continue;
+                            }
                             if let Some(ref at_tok) = at_q {
                                 let files = filter_repo_files(at_tok, &state.repo_files);
                                 if let Some(f) = files
@@ -4720,10 +5162,6 @@ pub fn run_tui(
                             let menu_touched = state.menu_touched;
                             if in_slash {
                                 let matches = filter_slash_commands(&raw);
-                                // Never let substring matches hijack exact aliases (`/e`, `/y`, `/o`)
-                                // or unknown commands (`/x`). Only auto-pick from menu when:
-                                // (a) bare `/`, (b) user explicitly moved menu selection, or
-                                // (c) unambiguous prefix match that is not already an exact alias.
                                 let should_autocomplete = raw == "/"
                                     || menu_touched
                                     || (!is_exact_slash_or_alias(&raw)
@@ -4736,6 +5174,17 @@ pub fn run_tui(
                                 {
                                     raw = spec.cmd.to_string();
                                 }
+                                // Prefill `"/cmd "` on arg-requiring slash commands (`P2_B10_004`)
+                                if let Some(spec) = matches.iter().find(|m| m.cmd == raw)
+                                    && command_requires_arg(spec)
+                                    && matches!(
+                                        spec.cmd,
+                                        "/export" | "/filter" | "/layer" | "/baseline" | "/theme"
+                                    )
+                                {
+                                    state.set_prompt_input(format!("{} ", spec.cmd));
+                                    continue;
+                                }
                             }
                             state.clear_prompt();
                             state.history_idx = None;
@@ -4744,9 +5193,7 @@ pub fn run_tui(
                                 continue;
                             }
                             state.prompt_history.insert(0, raw.clone());
-                            state
-                                .session_blocks
-                                .push(SessionBlock::UserPrompt(raw.clone()));
+                            state.push_session_block(SessionBlock::UserPrompt(raw.clone()));
                             state.session_follow_bottom = true;
 
                             let resolved_action = match parse_slash_command(&raw) {
@@ -5650,5 +6097,107 @@ mod tests {
             help_txt.contains("Return to session"),
             "80x24 triage Help overlay clipped bottom line"
         );
+    }
+
+    #[test]
+    fn test_p2_b10_057_063_067_patch_paths_sizes_and_editor_argv() {
+        // P2_B10_057: validate_safe_patch_save_rel rejects traversal, abs, .git/.GIT, Windows reserved, trailing dot/space, ADS
+        for bad in [
+            "../x",
+            "/etc/passwd",
+            "C:\\evil.diff",
+            "\\\\srv\\x",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            "CON",
+            "COM1.diff",
+            "fix.diff.",
+            "fix.diff ",
+            "a:b",
+            "ok\x1b.diff",
+        ] {
+            assert!(
+                validate_safe_patch_save_rel(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(validate_safe_patch_save_rel("fix.diff").is_ok());
+
+        // write_patch_diff_confined rejects ANSI 0x1B in diff body
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("smg_tui_w1_{}", nanos));
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(write_patch_diff_confined(&tmp, Path::new("fix.diff"), "+x\x1b[31m").is_err());
+
+        // P2_B10_067: build_editor_argv refuses escaping symlinks and passes `--` without shell
+        let safe_name = "file$(id);.js";
+        fs::write(tmp.join(safe_name), "console.log(1);\n").unwrap();
+        let canon = fs::canonicalize(&tmp).unwrap();
+        let (prog, argv) = build_editor_argv("vim \"--noplugin\"", &canon, safe_name, 1).unwrap();
+        assert_eq!(prog, "vim");
+        assert_eq!(argv[0], "--noplugin");
+        assert_eq!(argv[1], "+1");
+        assert_eq!(argv[2], "--");
+        assert!(argv[3].ends_with(safe_name));
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("smg_tui_esc_{}", nanos));
+            fs::write(&outside, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, tmp.join("escape.js")).unwrap();
+            assert!(build_editor_argv("vim", &canon, "escape.js", 1).is_err());
+            let _ = fs::remove_file(&outside);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+
+        // P2_B10_063: smg ui renders cleanly at 0x0, 40x12, 60x20, 80x24, 200x50 across all screens
+        let (graph, verified) = sample_graph();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("vuln-payment-node");
+        let mut state = TuiState::new(&root, graph, verified, 12);
+        // Also verify menu scroll clamps cleanly when narrowing `/` (28) -> `/s` (P2_B6_065)
+        state.menu_selected = 25;
+        state.menu_scroll = 21;
+        state.prompt_input = "/s".into();
+        for screen in [UiScreen::Session, UiScreen::Triage, UiScreen::Trust] {
+            state.screen = screen;
+            for (w, h) in [(0, 0), (40, 12), (60, 20), (80, 24), (200, 50)] {
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+            }
+        }
+        assert_eq!(state.menu_scroll, 0);
+
+        // Argument dropdown renders cleanly on `/theme ` and `/export `
+        state.screen = UiScreen::Session;
+        state.prompt_input = "/export ".into();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen_txt: String = (0..24)
+            .flat_map(|y| (0..80).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(screen_txt.contains("pr-markdown"));
+
+        // Verify 500-block ring cap pins Welcome/initial prompt at index 0
+        for i in 0..520 {
+            state.push_note_block(SemLine::single(format!("note {i}"), TextRole::Muted));
+        }
+        assert!(state.session_blocks.len() <= MAX_SESSION_BLOCKS);
+        assert!(matches!(
+            state.session_blocks[0],
+            SessionBlock::UserPrompt(_)
+        ));
+
+        // Verify centered_rect clamps >100% safely
+        let clamped = views::centered_rect(150, 120, Rect::new(0, 0, 80, 24));
+        assert_eq!(clamped, Rect::new(0, 0, 80, 24));
     }
 }
