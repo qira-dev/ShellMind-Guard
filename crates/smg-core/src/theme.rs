@@ -895,7 +895,24 @@ mod tests {
         assert_eq!(t.name, ThemeName::Ansi);
         assert!(t.styles);
         assert_eq!(t.depth, ColorDepth::Ansi16);
+        #[cfg(not(windows))]
         assert!(t.unicode);
+        #[cfg(windows)]
+        {
+            assert!(!t.unicode);
+            let wt_env = EnvSnapshot::from_map(&HashMap::from([("WT_SESSION", "1")]));
+            let t_wt = CliTheme::resolve(
+                None,
+                ThemeName::Ansi,
+                ColorChoice::Auto,
+                ColorChoice::Auto,
+                true,
+                false,
+                false,
+                &wt_env,
+            );
+            assert!(t_wt.unicode);
+        }
         assert_eq!(t.danger("err"), "\x1b[31merr\x1b[39m");
         assert_eq!(t.muted("hint"), "\x1b[2mhint\x1b[22m");
 
