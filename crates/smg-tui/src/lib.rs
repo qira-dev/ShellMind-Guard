@@ -21,9 +21,9 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use palette::{
-    DetailTab, SlashAction, UiScreen, VerifyMode, WorkspaceTab, complete_slash_input,
-    extract_at_mention, filter_repo_files, filter_slash_commands, has_prefix_slash_match,
-    is_exact_slash_or_alias, parse_slash_command,
+    AT_MENU_VISIBLE_ROWS, DetailTab, SLASH_MENU_VISIBLE_ROWS, SlashAction, UiScreen, VerifyMode,
+    WorkspaceTab, complete_slash_input, extract_at_mention, filter_repo_files,
+    filter_slash_commands, has_prefix_slash_match, is_exact_slash_or_alias, parse_slash_command,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -552,6 +552,8 @@ pub(crate) struct TuiState {
     pub(crate) prompt_history: Vec<String>,
     history_idx: Option<usize>,
     pub(crate) menu_selected: usize,
+    pub(crate) menu_scroll: usize,
+    pub(crate) menu_area: Rect,
     menu_touched: bool,
     pub(crate) repo_files: Vec<String>,
     active_scan_scope: Option<String>,
@@ -785,6 +787,8 @@ impl TuiState {
             prompt_history: vec!["scan".into(), "/findings".into(), "/doctor".into()],
             history_idx: None,
             menu_selected: 0,
+            menu_scroll: 0,
+            menu_area: Rect::default(),
             menu_touched: false,
             repo_files,
             active_scan_scope: None,
@@ -974,6 +978,7 @@ impl TuiState {
         self.prompt_cursor = text.chars().count();
         self.prompt_input = text;
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -981,6 +986,7 @@ impl TuiState {
         self.prompt_input.clear();
         self.prompt_cursor = 0;
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -990,6 +996,7 @@ impl TuiState {
         self.prompt_input.insert(byte_idx, c);
         self.prompt_cursor = cur + 1;
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -1003,6 +1010,7 @@ impl TuiState {
         self.prompt_input.drain(start_b..end_b);
         self.prompt_cursor = cur - 1;
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -1016,6 +1024,7 @@ impl TuiState {
         let end_b = self.prompt_byte_index(cur + 1);
         self.prompt_input.drain(start_b..end_b);
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -1037,6 +1046,7 @@ impl TuiState {
         self.prompt_input.drain(cut_b..end_b);
         self.prompt_cursor = self.prompt_input[..cut_b].chars().count();
         self.menu_selected = 0;
+        self.menu_scroll = 0;
         self.menu_touched = false;
     }
 
@@ -3804,22 +3814,99 @@ pub fn run_tui(
             processed += 1;
             match event::read()? {
                 Event::Mouse(mouse) => match state.screen {
-                    UiScreen::Session => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            state.session_follow_bottom = false;
-                            state.session_scroll = state.session_scroll.saturating_sub(3);
-                        }
-                        MouseEventKind::ScrollDown => {
-                            state.session_scroll = state
-                                .session_scroll
-                                .saturating_add(3)
-                                .min(state.last_max_scroll);
-                            if state.session_scroll >= state.last_max_scroll {
-                                state.session_follow_bottom = true;
+                    UiScreen::Session => {
+                        let menu_blocked = state.bg_running.is_some()
+                            || state.confirm_modal.is_some()
+                            || state.picker_modal.is_some()
+                            || state.rev_search.is_some();
+                        let in_slash_menu = !menu_blocked
+                            && state.prompt_input.starts_with('/')
+                            && !state.prompt_input.contains(' ');
+                        let at_menu_q = if !menu_blocked && !in_slash_menu {
+                            extract_at_mention(&state.prompt_input).map(str::to_string)
+                        } else {
+                            None
+                        };
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp if in_slash_menu => {
+                                let m = filter_slash_commands(&state.prompt_input).len();
+                                if m > 0 {
+                                    state.menu_selected = state.menu_selected.saturating_sub(1);
+                                    state.menu_touched = true;
+                                }
                             }
+                            MouseEventKind::ScrollDown if in_slash_menu => {
+                                let m = filter_slash_commands(&state.prompt_input).len();
+                                if m > 0 {
+                                    state.menu_selected =
+                                        (state.menu_selected + 1).min(m.saturating_sub(1));
+                                    state.menu_touched = true;
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if in_slash_menu
+                                    && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
+                            {
+                                let m = filter_slash_commands(&state.prompt_input).len();
+                                let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
+                                let idx = state.menu_scroll.saturating_add(rel);
+                                if idx < m {
+                                    state.menu_selected = idx;
+                                    state.menu_touched = true;
+                                }
+                            }
+                            MouseEventKind::ScrollUp if at_menu_q.is_some() => {
+                                let m = filter_repo_files(
+                                    at_menu_q.as_deref().unwrap_or(""),
+                                    &state.repo_files,
+                                )
+                                .len();
+                                if m > 0 {
+                                    state.menu_selected = state.menu_selected.saturating_sub(1);
+                                }
+                            }
+                            MouseEventKind::ScrollDown if at_menu_q.is_some() => {
+                                let m = filter_repo_files(
+                                    at_menu_q.as_deref().unwrap_or(""),
+                                    &state.repo_files,
+                                )
+                                .len();
+                                if m > 0 {
+                                    state.menu_selected =
+                                        (state.menu_selected + 1).min(m.saturating_sub(1));
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if at_menu_q.is_some()
+                                    && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
+                            {
+                                let m = filter_repo_files(
+                                    at_menu_q.as_deref().unwrap_or(""),
+                                    &state.repo_files,
+                                )
+                                .len();
+                                let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
+                                let idx = state.menu_scroll.saturating_add(rel);
+                                if idx < m {
+                                    state.menu_selected = idx;
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                state.session_follow_bottom = false;
+                                state.session_scroll = state.session_scroll.saturating_sub(3);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                state.session_scroll = state
+                                    .session_scroll
+                                    .saturating_add(3)
+                                    .min(state.last_max_scroll);
+                                if state.session_scroll >= state.last_max_scroll {
+                                    state.session_follow_bottom = true;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                     UiScreen::Triage => {
                         let in_queue = point_in_rect(mouse.column, mouse.row, state.queue_area);
                         let filtered_len = state.filtered_len_mut();
@@ -4379,6 +4466,7 @@ pub fn run_tui(
                                 let b = state.prompt_byte_index(state.prompt_cursor);
                                 state.prompt_input.truncate(b);
                                 state.menu_selected = 0;
+                                state.menu_scroll = 0;
                                 state.menu_touched = false;
                                 continue;
                             }
@@ -4400,6 +4488,41 @@ pub fn run_tui(
                     let at_q = extract_at_mention(&state.prompt_input).map(str::to_string);
 
                     match key.code {
+                        KeyCode::PageUp if in_slash => {
+                            let m = filter_slash_commands(&state.prompt_input).len();
+                            if m > 0 {
+                                state.menu_selected =
+                                    state.menu_selected.saturating_sub(SLASH_MENU_VISIBLE_ROWS);
+                                state.menu_touched = true;
+                            }
+                        }
+                        KeyCode::PageDown if in_slash => {
+                            let m = filter_slash_commands(&state.prompt_input).len();
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected
+                                    + SLASH_MENU_VISIBLE_ROWS)
+                                    .min(m.saturating_sub(1));
+                                state.menu_touched = true;
+                            }
+                        }
+                        KeyCode::PageUp if at_q.is_some() => {
+                            let m =
+                                filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
+                                    .len();
+                            if m > 0 {
+                                state.menu_selected =
+                                    state.menu_selected.saturating_sub(AT_MENU_VISIBLE_ROWS);
+                            }
+                        }
+                        KeyCode::PageDown if at_q.is_some() => {
+                            let m =
+                                filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
+                                    .len();
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + AT_MENU_VISIBLE_ROWS)
+                                    .min(m.saturating_sub(1));
+                            }
+                        }
                         KeyCode::PageUp => {
                             state.session_follow_bottom = false;
                             state.session_scroll = state.session_scroll.saturating_sub(8);
@@ -4433,14 +4556,14 @@ pub fn run_tui(
                             state.show_shortcuts = !state.show_shortcuts;
                         }
                         KeyCode::Down if in_slash => {
-                            let m = filter_slash_commands(&state.prompt_input).len().min(8);
+                            let m = filter_slash_commands(&state.prompt_input).len();
                             if m > 0 {
                                 state.menu_selected = (state.menu_selected + 1) % m;
                                 state.menu_touched = true;
                             }
                         }
                         KeyCode::Up if in_slash => {
-                            let m = filter_slash_commands(&state.prompt_input).len().min(8);
+                            let m = filter_slash_commands(&state.prompt_input).len();
                             if m > 0 {
                                 state.menu_selected = (state.menu_selected + m - 1) % m;
                                 state.menu_touched = true;
@@ -4449,8 +4572,7 @@ pub fn run_tui(
                         KeyCode::Down if at_q.is_some() => {
                             let m =
                                 filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
-                                    .len()
-                                    .min(6);
+                                    .len();
                             if m > 0 {
                                 state.menu_selected = (state.menu_selected + 1) % m;
                             }
@@ -4458,8 +4580,7 @@ pub fn run_tui(
                         KeyCode::Up if at_q.is_some() => {
                             let m =
                                 filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
-                                    .len()
-                                    .min(6);
+                                    .len();
                             if m > 0 {
                                 state.menu_selected = (state.menu_selected + m - 1) % m;
                             }
@@ -4493,6 +4614,7 @@ pub fn run_tui(
                                 state.prompt_input.push(' ');
                                 state.prompt_cursor = state.prompt_char_len();
                                 state.menu_selected = 0;
+                                state.menu_scroll = 0;
                                 state.menu_touched = false;
                             }
                         }
@@ -4588,6 +4710,7 @@ pub fn run_tui(
                                     state.prompt_input.push(' ');
                                     state.prompt_cursor = state.prompt_char_len();
                                     state.menu_selected = 0;
+                                    state.menu_scroll = 0;
                                     state.menu_touched = false;
                                     continue;
                                 }

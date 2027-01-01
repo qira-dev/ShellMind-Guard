@@ -5,8 +5,9 @@
 //! welcome cards, prompt boxes, and focused overlays (`accent` border).
 
 use crate::palette::{
-    DetailTab, UiScreen, VerifyMode, WorkspaceTab, extract_at_mention, filter_repo_files,
-    filter_slash_commands, ghost_hint_for_input,
+    AT_MENU_VISIBLE_ROWS, DetailTab, SLASH_MENU_VISIBLE_ROWS, UiScreen, VerifyMode, WorkspaceTab,
+    compute_menu_window, extract_at_mention, filter_repo_files, filter_slash_commands,
+    ghost_hint_for_input,
 };
 use crate::theme::TuiTheme;
 use crate::{
@@ -564,11 +565,15 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
     let below_h: u16 = if !show_prompt || state.bg_running.is_some() {
         1
     } else if state.prompt_input.starts_with('/') && !state.prompt_input.contains(' ') {
-        let n = filter_slash_commands(&state.prompt_input).len().min(8);
-        n.max(1) as u16
+        let total = filter_slash_commands(&state.prompt_input).len();
+        let vis = total.min(SLASH_MENU_VISIBLE_ROWS);
+        let footer = usize::from(total > SLASH_MENU_VISIBLE_ROWS);
+        (vis.max(1) + footer) as u16
     } else if let Some(at_q) = extract_at_mention(&state.prompt_input) {
-        let n = filter_repo_files(at_q, &state.repo_files).len().min(6);
-        (n.max(1) + 1) as u16
+        let total = filter_repo_files(at_q, &state.repo_files).len();
+        let vis = total.min(AT_MENU_VISIBLE_ROWS);
+        let footer = usize::from(total > AT_MENU_VISIBLE_ROWS);
+        (vis.max(1) + 1 + footer) as u16
     } else if state.show_shortcuts {
         3
     } else {
@@ -1593,11 +1598,12 @@ fn render_reverse_search_box(
     }
 }
 
-fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt: bool) {
+fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_prompt: bool) {
     let theme = state.theme;
     let sym = theme.symbols();
     let pad_n = session_pad(area.width);
     let pad_str = " ".repeat(pad_n);
+    state.menu_area = Rect::default();
 
     if !show_prompt {
         f.render_widget(
@@ -1615,7 +1621,9 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt
         && !state.prompt_input.contains(' ')
     {
         let matches = filter_slash_commands(&state.prompt_input);
+        let total = matches.len();
         let lines: Vec<Line> = if matches.is_empty() {
+            state.menu_scroll = 0;
             vec![Line::from(vec![
                 Span::raw(pad_str.clone()),
                 Span::styled(format!("{} ", sym.err), theme.danger()),
@@ -1625,13 +1633,27 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt
                 ),
             ])]
         } else {
-            let sel = state.menu_selected.min(matches.len() - 1);
-            matches
+            let sel = state.menu_selected.min(total - 1);
+            let show_footer = total > SLASH_MENU_VISIBLE_ROWS && area.height > 1;
+            let avail_vis = (area.height as usize)
+                .saturating_sub(usize::from(show_footer))
+                .clamp(1, SLASH_MENU_VISIBLE_ROWS);
+            let (win_start, win_end) =
+                compute_menu_window(total, sel, state.menu_scroll, avail_vis);
+            state.menu_scroll = win_start;
+            state.menu_area = Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: (win_end - win_start) as u16,
+            };
+            let summary_max = (area.width as usize).saturating_sub(pad_n + 20);
+            let mut out: Vec<Line> = matches[win_start..win_end]
                 .iter()
-                .take(8)
                 .enumerate()
-                .map(|(i, spec)| {
-                    let is_sel = i == sel;
+                .map(|(offset, spec)| {
+                    let abs_idx = win_start + offset;
+                    let is_sel = abs_idx == sel;
                     Line::from(vec![
                         Span::raw(pad_str.clone()),
                         Span::styled(
@@ -1647,10 +1669,52 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt
                         } else {
                             Span::styled(format!(" {:<15} ", spec.cmd), theme.text_bold())
                         },
-                        Span::styled(format!(" {}", spec.summary), theme.muted()),
+                        Span::styled(
+                            format!(
+                                " {}",
+                                clip_right_chars(spec.summary, summary_max, sym.ellipsis)
+                            ),
+                            theme.muted(),
+                        ),
                     ])
                 })
-                .collect()
+                .collect();
+            if show_footer {
+                let avail_w = (area.width as usize).saturating_sub(pad_n + 2);
+                let footer_txt = if avail_w >= 62 {
+                    format!(
+                        "{}/{} ({}-{}) {} {} or scroll {} PgUp/PgDn {} Tab complete {} Enter run",
+                        sel + 1,
+                        total,
+                        win_start + 1,
+                        win_end,
+                        sym.dot,
+                        sym.arrow_ud,
+                        sym.dot,
+                        sym.dot,
+                        sym.dot,
+                    )
+                } else {
+                    format!(
+                        "{}/{} ({}-{}) {} {} scroll",
+                        sel + 1,
+                        total,
+                        win_start + 1,
+                        win_end,
+                        sym.dot,
+                        sym.arrow_ud,
+                    )
+                };
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "{}  {}",
+                        pad_str,
+                        clip_right_chars(&footer_txt, avail_w, sym.ellipsis)
+                    ),
+                    theme.muted(),
+                )));
+            }
+            out
         };
         f.render_widget(Paragraph::new(lines), area);
         return;
@@ -1660,20 +1724,36 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt
         && let Some(at_q) = extract_at_mention(&state.prompt_input)
     {
         let files = filter_repo_files(at_q, &state.repo_files);
+        let total = files.len();
         let mut lines = vec![Line::from(Span::styled(
             format!("{}@ file scope (Tab/Enter insert)", pad_str),
             theme.muted(),
         ))];
         if files.is_empty() {
+            state.menu_scroll = 0;
             lines.push(Line::from(vec![
                 Span::raw(pad_str.clone()),
                 Span::styled(format!("{} ", sym.err), theme.danger()),
                 Span::styled(format!("No file matches @{}", at_q), theme.text()),
             ]));
         } else {
-            let sel = state.menu_selected.min(files.len() - 1);
-            for (i, file) in files.iter().enumerate() {
-                let is_sel = i == sel;
+            let sel = state.menu_selected.min(total - 1);
+            let show_footer = total > AT_MENU_VISIBLE_ROWS && area.height > 2;
+            let avail_vis = (area.height as usize)
+                .saturating_sub(1 + usize::from(show_footer))
+                .clamp(1, AT_MENU_VISIBLE_ROWS);
+            let (win_start, win_end) =
+                compute_menu_window(total, sel, state.menu_scroll, avail_vis);
+            state.menu_scroll = win_start;
+            state.menu_area = Rect {
+                x: area.x,
+                y: area.y.saturating_add(1),
+                width: area.width,
+                height: (win_end - win_start) as u16,
+            };
+            for (offset, file) in files[win_start..win_end].iter().enumerate() {
+                let abs_idx = win_start + offset;
+                let is_sel = abs_idx == sel;
                 lines.push(Line::from(vec![
                     Span::raw(pad_str.clone()),
                     Span::styled(
@@ -1691,6 +1771,26 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &TuiState, show_prompt
                     },
                     Span::styled("  scope target", theme.muted()),
                 ]));
+            }
+            if show_footer {
+                let avail_w = (area.width as usize).saturating_sub(pad_n + 2);
+                let footer_txt = format!(
+                    "{}/{} ({}-{}) {} {} or scroll",
+                    sel + 1,
+                    total,
+                    win_start + 1,
+                    win_end,
+                    sym.dot,
+                    sym.arrow_ud,
+                );
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}  {}",
+                        pad_str,
+                        clip_right_chars(&footer_txt, avail_w, sym.ellipsis)
+                    ),
+                    theme.muted(),
+                )));
             }
         }
         f.render_widget(Paragraph::new(lines), area);

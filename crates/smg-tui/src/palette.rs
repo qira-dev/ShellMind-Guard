@@ -262,12 +262,40 @@ pub enum SlashAction {
     ApplyCheck,
 }
 
+/// Compact visible viewport rows for the `/` slash command menu (keeps dock compact while scrolling all 28 commands).
+pub const SLASH_MENU_VISIBLE_ROWS: usize = 7;
+
+/// Compact visible viewport rows for the `@path` file autocomplete menu.
+pub const AT_MENU_VISIBLE_ROWS: usize = 6;
+
+/// Computes a smooth sliding viewport window `(start, end)` for a scrollable list menu.
+pub fn compute_menu_window(
+    total: usize,
+    selected: usize,
+    prev_scroll: usize,
+    visible_rows: usize,
+) -> (usize, usize) {
+    if total == 0 || visible_rows == 0 {
+        return (0, 0);
+    }
+    let vis = visible_rows.min(total);
+    let sel = selected.min(total - 1);
+    let mut start = prev_scroll.min(total.saturating_sub(vis));
+    if sel < start {
+        start = sel;
+    } else if sel >= start + vis {
+        start = sel + 1 - vis;
+    }
+    (start, (start + vis).min(total))
+}
+
 /// Filters `SLASH_COMMANDS` for autocomplete as the user types `/...`.
+/// Returns all matching commands (all 28 on bare `/`) so the compact 7-row popup can scroll through every command.
 pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
     let trimmed = input.trim().to_ascii_lowercase();
     let head = trimmed.split_whitespace().next().unwrap_or("");
     if head.is_empty() || head == "/" {
-        return SLASH_COMMANDS.iter().take(9).collect();
+        return SLASH_COMMANDS.iter().collect();
     }
     let q = head.trim_start_matches('/');
     let mut prefix: Vec<&'static SlashCommandSpec> = Vec::new();
@@ -281,7 +309,6 @@ pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
         }
     }
     prefix.extend(contains);
-    prefix.truncate(9);
     prefix
 }
 
@@ -326,7 +353,6 @@ pub fn filter_repo_files(query: &str, files: &[String]) -> Vec<String> {
         }
     }
     prefix.extend(contains);
-    prefix.truncate(6);
     prefix
 }
 
@@ -534,5 +560,22 @@ mod tests {
         assert!(!has_prefix_slash_match("/x"));
         assert!(has_prefix_slash_match("/pa"));
         assert!(has_prefix_slash_match("/doc"));
+
+        // Bare `/` exposes every canonical slash command (all 28) for scrollable navigation
+        let all = filter_slash_commands("/");
+        assert_eq!(all.len(), SLASH_COMMANDS.len());
+        assert_eq!(all.first().map(|c| c.cmd), Some("/patch"));
+        assert_eq!(all.last().map(|c| c.cmd), Some("/quit"));
+        assert!(all.iter().any(|c| c.cmd == "/help"));
+        assert!(all.iter().any(|c| c.cmd == "/commands"));
+
+        // Sliding 7-row viewport math stays smooth across top, middle, bottom, and wrap-around
+        assert_eq!(compute_menu_window(28, 0, 0, 7), (0, 7));
+        assert_eq!(compute_menu_window(28, 6, 0, 7), (0, 7));
+        assert_eq!(compute_menu_window(28, 7, 0, 7), (1, 8));
+        assert_eq!(compute_menu_window(28, 27, 1, 7), (21, 28));
+        assert_eq!(compute_menu_window(28, 0, 21, 7), (0, 7));
+        assert_eq!(compute_menu_window(3, 2, 5, 7), (0, 3));
+        assert_eq!(compute_menu_window(0, 0, 0, 7), (0, 0));
     }
 }
