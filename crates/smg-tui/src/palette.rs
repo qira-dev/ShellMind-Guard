@@ -1,26 +1,57 @@
-/// Workspace identifier for the 4-screen Power-User TUI architecture.
+//! Slash command palette & `@path` file-mention autocomplete for ShellMind Guard TUI.
+
+/// Top-level TUI display surface (hybrid Claude-Code architecture):
+/// - `Session`: Inline scrollback session with `❯` prompt box, tool blocks, `/` and `@path` menus.
+/// - `Triage`: Full-screen `smg ui` hairline split workbench (`1 Findings · 2 Proof · 3 Rules · 4 Health`).
+/// - `Trust`: First-run `--trust-repo-config` onboarding & live `/theme` selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceTab {
-    Overview = 1,
-    Findings = 2,
-    Sandbox = 3,
-    Rules = 4,
+pub enum UiScreen {
+    Session,
+    Triage,
+    Trust,
 }
 
-impl WorkspaceTab {
-    pub const ALL: [Self; 4] = [Self::Overview, Self::Findings, Self::Sandbox, Self::Rules];
+/// Shift+Tab verification safety mode shown on the session status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyMode {
+    StaticOnly,
+    SandboxBwrap,
+    LabTraffic,
+}
 
-    pub fn label(self) -> &'static str {
+impl VerifyMode {
+    pub fn next(self) -> Self {
         match self {
-            Self::Overview => "1 Overview",
-            Self::Findings => "2 Findings",
-            Self::Sandbox => "3 Sandbox",
-            Self::Rules => "4 Rules",
+            Self::StaticOnly => Self::SandboxBwrap,
+            Self::SandboxBwrap => Self::LabTraffic,
+            Self::LabTraffic => Self::StaticOnly,
         }
     }
 }
 
-/// Right-hand detail pane mode inside `[2] Findings` (`[t]` cycle).
+/// Workspace tab inside the full-screen `smg ui` Triage overlay (`[1]..[4]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Findings = 1,
+    Sandbox = 2,
+    Rules = 3,
+    Overview = 4,
+}
+
+impl WorkspaceTab {
+    pub const ALL: [Self; 4] = [Self::Findings, Self::Sandbox, Self::Rules, Self::Overview];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Findings => "1 Findings",
+            Self::Sandbox => "2 Proof",
+            Self::Rules => "3 Rules",
+            Self::Overview => "4 Health",
+        }
+    }
+}
+
+/// Right-hand detail pane mode inside `[1 Findings]` (`[t]` cycle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
     TraceSource,
@@ -39,7 +70,7 @@ impl DetailTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TraceSource => "Trace+Source",
+            Self::TraceSource => "Rail+Code",
             Self::ProofDiff => "Proof+Diff",
             Self::RuleDocs => "Rule Docs",
         }
@@ -55,132 +86,188 @@ pub struct SlashCommandSpec {
 
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
-        cmd: "/overview",
-        usage: "/overview",
-        summary: "Switch to Workspace [1] Security Overview & Posture",
+        cmd: "/patch",
+        usage: "/patch <id | save>",
+        summary: "Preview diff on a copy, verify fix, or save fix.diff",
+    },
+    SlashCommandSpec {
+        cmd: "/scan",
+        usage: "/scan [--all | @path]",
+        summary: "Run incremental scan (optional @path scope or --all)",
     },
     SlashCommandSpec {
         cmd: "/findings",
         usage: "/findings",
-        summary: "Switch to Workspace [2] Findings Queue & Inspector",
+        summary: "Open full-screen triage workbench (Esc returns)",
     },
     SlashCommandSpec {
-        cmd: "/sandbox",
-        usage: "/sandbox",
-        summary: "Switch to Workspace [3] Sandbox & Live Wire Event Feed",
-    },
-    SlashCommandSpec {
-        cmd: "/rules",
-        usage: "/rules",
-        summary: "Switch to Workspace [4] Built-in Security Rule Catalog",
-    },
-    SlashCommandSpec {
-        cmd: "/filter",
-        usage: "/filter <query|clear>",
-        summary: "Filter queue by rule ID, file, route, or symbol",
-    },
-    SlashCommandSpec {
-        cmd: "/layer",
-        usage: "/layer <all|auth|race|inj|sec|deps|eng|mob|fe>",
-        summary: "Filter queue by guard/vulnerability category",
-    },
-    SlashCommandSpec {
-        cmd: "/proven",
-        usage: "/proven",
-        summary: "Toggle PROVEN-only high-assurance filter",
-    },
-    SlashCommandSpec {
-        cmd: "/all",
-        usage: "/all",
-        summary: "Reset status & category filters to ALL",
-    },
-    SlashCommandSpec {
-        cmd: "/critical",
-        usage: "/critical",
-        summary: "Show CRITICAL severity findings only",
+        cmd: "/explain",
+        usage: "/explain <id|rule>",
+        summary: "Show witness rail, source, proof, and fix",
     },
     SlashCommandSpec {
         cmd: "/replay",
-        usage: "/replay",
-        summary: "Execute Bubblewrap/Wire Oracle proof on selected finding",
+        usage: "/replay [id]",
+        summary: "Run isolated bwrap sandbox exploit proof",
     },
     SlashCommandSpec {
-        cmd: "/rescan",
-        usage: "/rescan",
-        summary: "Run non-blocking repository rescan in background",
+        cmd: "/fix",
+        usage: "/fix [id]",
+        summary: "Alias for /patch - preview diff and check on a copy",
     },
     SlashCommandSpec {
-        cmd: "/patch",
-        usage: "/patch",
-        summary: "Open patch modal / request AI remediation plan",
+        cmd: "/watch",
+        usage: "/watch",
+        summary: "Toggle live incremental file-change watch mode",
     },
     SlashCommandSpec {
-        cmd: "/apply-check",
-        usage: "/apply-check",
-        summary: "Verify active AI diff inside isolated temporary copy",
+        cmd: "/proxy",
+        usage: "/proxy",
+        summary: "Show smg proxy MITM inspection TUI launch & keybindings",
+    },
+    SlashCommandSpec {
+        cmd: "/lab",
+        usage: "/lab",
+        summary: "Active loopback traffic tools (dast, sqli, idor, tls, oob)",
+    },
+    SlashCommandSpec {
+        cmd: "/rules",
+        usage: "/rules [layer]",
+        summary: "Inspect 541 canonical rules, 32 layers and 337 chains",
     },
     SlashCommandSpec {
         cmd: "/baseline",
-        usage: "/baseline <write|load|toggle>",
-        summary: "Write, reload, or toggle Net-New vs Baselined filter",
+        usage: "/baseline <toggle|write|load>",
+        summary: "Check Net-New baseline or overwrite baseline.json (asks No/Yes)",
     },
     SlashCommandSpec {
         cmd: "/export",
-        usage: "/export <sarif|html>",
-        summary: "Export findings report to `.shellmind-guard/`",
+        usage: "/export <sarif|html|openvex|pr-markdown>",
+        summary: "Export clean report to .shellmind-guard/ (0 ANSI bytes)",
     },
     SlashCommandSpec {
-        cmd: "/copy",
-        usage: "/copy",
-        summary: "Copy finding summary via OSC 52 / OS clipboard",
-    },
-    SlashCommandSpec {
-        cmd: "/edit",
-        usage: "/edit",
-        summary: "Open current trace line safely in $VISUAL / $EDITOR",
+        cmd: "/doctor",
+        usage: "/doctor",
+        summary: "Check bwrap, cgroups v2, git, OSV DB, hooks and MCP",
     },
     SlashCommandSpec {
         cmd: "/logs",
         usage: "/logs",
-        summary: "Toggle bottom Event Log ring-buffer drawer",
+        summary: "Show stderr DEBUG/INFO/WARN/ERROR diagnostic log",
+    },
+    SlashCommandSpec {
+        cmd: "/commands",
+        usage: "/commands",
+        summary: "Show exact 23-subcommand map (CHECK / GUARD / LAB / MORE)",
+    },
+    SlashCommandSpec {
+        cmd: "/trust",
+        usage: "/trust",
+        summary: "Open first-run repo trust (--trust-repo-config) & theme setup",
+    },
+    SlashCommandSpec {
+        cmd: "/color-audit",
+        usage: "/color-audit",
+        summary: "Inspect live CLI Color System v1.0 resolution & release rules",
+    },
+    SlashCommandSpec {
+        cmd: "/theme",
+        usage: "/theme <ansi|dark|light>",
+        summary: "Switch terminal color theme live (default: ansi)",
+    },
+    SlashCommandSpec {
+        cmd: "/filter",
+        usage: "/filter <query|clear>",
+        summary: "Filter findings by ID, rule, file, route, or symbol",
+    },
+    SlashCommandSpec {
+        cmd: "/layer",
+        usage: "/layer <all|auth|race|inj|sec|deps|eng|mob|fe>",
+        summary: "Filter findings by guard/vulnerability category",
+    },
+    SlashCommandSpec {
+        cmd: "/proven",
+        usage: "/proven",
+        summary: "Filter to execution/bytecode-proven findings",
+    },
+    SlashCommandSpec {
+        cmd: "/critical",
+        usage: "/critical",
+        summary: "Filter to CRITICAL severity findings only",
+    },
+    SlashCommandSpec {
+        cmd: "/all",
+        usage: "/all",
+        summary: "Reset status, category and heuristic filters",
+    },
+    SlashCommandSpec {
+        cmd: "/copy",
+        usage: "/copy",
+        summary: "Copy selected finding summary via OSC 52 / OS clipboard",
+    },
+    SlashCommandSpec {
+        cmd: "/edit",
+        usage: "/edit",
+        summary: "Open current witness hop safely in $VISUAL / $EDITOR",
+    },
+    SlashCommandSpec {
+        cmd: "/clear",
+        usage: "/clear",
+        summary: "Clear session scrollback back to welcome box",
     },
     SlashCommandSpec {
         cmd: "/help",
         usage: "/help",
-        summary: "Toggle full TUI shortcuts & slash command help",
+        summary: "Show keyboard shortcuts and slash command reference",
     },
     SlashCommandSpec {
         cmd: "/quit",
         usage: "/quit",
-        summary: "Exit ShellMind Guard TUI cleanly",
+        summary: "Exit ShellMind Guard cleanly (restores ESC[0m)",
     },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashAction {
-    Workspace(WorkspaceTab),
+    Scan(String),
+    OpenTriage(WorkspaceTab),
+    Explain(String),
+    Replay(String),
+    Fix(String),
+    PatchSave(String),
+    ToggleWatch,
+    ShowProxyHelp,
+    ShowLabConfirm,
+    Rules(String),
+    BaselineOp(String),
+    ExportFormat(String),
+    Doctor,
+    ShowLogs,
+    ShowCommands,
+    OpenTrust,
+    ColorAudit,
+    SetTheme(String),
     FilterQuery(String),
     CategoryLayer(String),
     FilterStatus(&'static str),
-    ReplaySelected,
-    Rescan,
-    PatchSelected,
-    ApplyCheck,
-    BaselineOp(String),
-    ExportFormat(String),
     CopySelected,
     OpenEditor,
-    ToggleLogs,
+    ClearSession,
     ToggleHelp,
     Quit,
+    // Compatibility alias preserved for Workspace switching
+    Workspace(WorkspaceTab),
+    ReplaySelected,
+    Rescan,
+    ApplyCheck,
 }
 
-/// Filters `SLASH_COMMANDS` for floating autocomplete popup as the user types `/...`.
+/// Filters `SLASH_COMMANDS` for autocomplete as the user types `/...`.
 pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
     let trimmed = input.trim().to_ascii_lowercase();
     let head = trimmed.split_whitespace().next().unwrap_or("");
     if head.is_empty() || head == "/" {
-        return SLASH_COMMANDS.iter().take(10).collect();
+        return SLASH_COMMANDS.iter().take(9).collect();
     }
     let q = head.trim_start_matches('/');
     let mut prefix: Vec<&'static SlashCommandSpec> = Vec::new();
@@ -189,16 +276,61 @@ pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommandSpec> {
         let name = spec.cmd.trim_start_matches('/');
         if name.starts_with(q) {
             prefix.push(spec);
-        } else if name.contains(q) || spec.summary.to_ascii_lowercase().contains(q) {
+        } else if name.contains(q) {
             contains.push(spec);
         }
     }
     prefix.extend(contains);
-    prefix.truncate(10);
+    prefix.truncate(9);
     prefix
 }
 
-/// Computes the inline gray ghost suffix (`filter <query|clear>` after `/fi`) on the `smg>` prompt.
+/// Returns true if `input` (starting with `/`) is a strict prefix of at least one canonical
+/// slash command in [`SLASH_COMMANDS`]. Prevents substring matches (e.g. `/x` -> `/explain`)
+/// from hijacking unknown commands on `Enter`.
+pub fn has_prefix_slash_match(input: &str) -> bool {
+    let trimmed = input.trim().to_ascii_lowercase();
+    let head = trimmed.split_whitespace().next().unwrap_or("");
+    if !head.starts_with('/') || head == "/" {
+        return false;
+    }
+    SLASH_COMMANDS.iter().any(|spec| spec.cmd.starts_with(head))
+}
+
+/// Returns true if `input` (with leading `/`) is already an exact command or documented alias
+/// recognized by [`parse_slash_command`] (e.g. `/e`, `/y`, `/o`, `/q`, `/1`..`/4`, `/ex`, `/log`).
+pub fn is_exact_slash_or_alias(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.starts_with('/') && parse_slash_command(trimmed).is_ok()
+}
+
+/// Extracts an active trailing `@path` mention token from prompt input (e.g. `scan @src/re` -> `Some("src/re")`).
+pub fn extract_at_mention(input: &str) -> Option<&str> {
+    let last_token = input
+        .rsplit_once(char::is_whitespace)
+        .map_or(input, |(_, t)| t);
+    last_token.strip_prefix('@')
+}
+
+/// Filters indexed repository paths for inline `@path` autocomplete.
+pub fn filter_repo_files(query: &str, files: &[String]) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for f in files {
+        let fl = f.to_ascii_lowercase();
+        if q.is_empty() || fl.starts_with(&q) {
+            prefix.push(f.clone());
+        } else if fl.contains(&q) {
+            contains.push(f.clone());
+        }
+    }
+    prefix.extend(contains);
+    prefix.truncate(6);
+    prefix
+}
+
+/// Computes inline muted ghost suffix (`export ` after `/exp`).
 pub fn ghost_hint_for_input(input: &str) -> Option<String> {
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') {
@@ -215,11 +347,11 @@ pub fn ghost_hint_for_input(input: &str) -> Option<String> {
     None
 }
 
-/// Tab-completes a partial slash command to its full canonical verb (plus trailing space when args expected).
+/// Tab-completes a partial slash command to its canonical verb.
 pub fn complete_slash_input(input: &str) -> Option<String> {
     let matches = filter_slash_commands(input);
     let top = matches.first()?;
-    let needs_arg = top.usage.contains('<');
+    let needs_arg = top.usage.contains('<') || top.usage.contains('[');
     Some(if needs_arg {
         format!("{} ", top.cmd)
     } else {
@@ -227,58 +359,122 @@ pub fn complete_slash_input(input: &str) -> Option<String> {
     })
 }
 
-/// Parses an executed `/command ...` line from the `smg>` command bar.
+/// Parses an executed command line (with or without leading `/`) from the `❯` prompt box.
 pub fn parse_slash_command(raw: &str) -> Result<SlashAction, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Empty slash command.".to_string());
+        return Err("Empty command.".to_string());
     }
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let mut parts = normalized.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_ascii_lowercase();
     let rest = parts.next().unwrap_or("").trim();
 
     match verb.as_str() {
-        "/overview" | "/o" | "/1" => Ok(SlashAction::Workspace(WorkspaceTab::Overview)),
-        "/findings" | "/f" | "/2" => Ok(SlashAction::Workspace(WorkspaceTab::Findings)),
-        "/sandbox" | "/sb" | "/3" => Ok(SlashAction::Workspace(WorkspaceTab::Sandbox)),
-        "/rules" | "/ru" | "/4" => Ok(SlashAction::Workspace(WorkspaceTab::Rules)),
-        "/filter" | "/search" => {
+        "scan" | "rescan" => Ok(if rest.is_empty() && trimmed.starts_with("/rescan") {
+            SlashAction::Rescan
+        } else {
+            SlashAction::Scan(rest.to_string())
+        }),
+        "findings" | "ui" | "f" | "1" => Ok(SlashAction::OpenTriage(WorkspaceTab::Findings)),
+        "sandbox" | "proof" | "sb" | "2" => Ok(SlashAction::Workspace(WorkspaceTab::Sandbox)),
+        "rules" | "ru" | "3" => {
+            if rest.is_empty() && trimmed == "/rules" {
+                Ok(SlashAction::Rules(String::new()))
+            } else {
+                Ok(SlashAction::Rules(rest.to_string()))
+            }
+        }
+        "overview" | "health" | "o" | "4" => Ok(SlashAction::Workspace(WorkspaceTab::Overview)),
+        "explain" | "ex" => Ok(SlashAction::Explain(rest.to_string())),
+        "replay" | "prove" => {
+            if rest.is_empty() {
+                Ok(SlashAction::ReplaySelected)
+            } else {
+                Ok(SlashAction::Replay(rest.to_string()))
+            }
+        }
+        "fix" | "patch" => {
+            let mut r_parts = rest.splitn(2, char::is_whitespace);
+            let sub = r_parts.next().unwrap_or("");
+            if sub.eq_ignore_ascii_case("save") {
+                let target = r_parts.next().unwrap_or("").trim();
+                let out = if target.is_empty() {
+                    "fix.diff".to_string()
+                } else {
+                    target.to_string()
+                };
+                Ok(SlashAction::PatchSave(out))
+            } else {
+                Ok(SlashAction::Fix(rest.to_string()))
+            }
+        }
+        "apply-check" | "apply" => Ok(SlashAction::ApplyCheck),
+        "watch" => Ok(SlashAction::ToggleWatch),
+        "proxy" => Ok(SlashAction::ShowProxyHelp),
+        "lab" => Ok(SlashAction::ShowLabConfirm),
+        "doctor" => Ok(SlashAction::Doctor),
+        "commands" => Ok(SlashAction::ShowCommands),
+        "trust" | "onboard" => Ok(SlashAction::OpenTrust),
+        "color-audit" | "colors" => Ok(SlashAction::ColorAudit),
+        "theme" => Ok(SlashAction::SetTheme(rest.to_ascii_lowercase())),
+        "filter" | "search" => {
             if rest.eq_ignore_ascii_case("clear") {
                 Ok(SlashAction::FilterQuery(String::new()))
             } else {
                 Ok(SlashAction::FilterQuery(rest.to_string()))
             }
         }
-        "/layer" | "/cat" => Ok(SlashAction::CategoryLayer(rest.to_ascii_lowercase())),
-        "/proven" => Ok(SlashAction::FilterStatus("proven")),
-        "/critical" => Ok(SlashAction::FilterStatus("critical")),
-        "/confirmed" => Ok(SlashAction::FilterStatus("confirmed")),
-        "/all" => Ok(SlashAction::FilterStatus("all")),
-        "/replay" => Ok(SlashAction::ReplaySelected),
-        "/rescan" | "/scan" => Ok(SlashAction::Rescan),
-        "/patch" => Ok(SlashAction::PatchSelected),
-        "/apply-check" | "/apply" => Ok(SlashAction::ApplyCheck),
-        "/baseline" | "/base" => {
-            let op = if rest.is_empty() { "toggle" } else { rest };
+        "layer" | "cat" => Ok(SlashAction::CategoryLayer(rest.to_ascii_lowercase())),
+        "proven" => Ok(SlashAction::FilterStatus("proven")),
+        "critical" => Ok(SlashAction::FilterStatus("critical")),
+        "confirmed" => Ok(SlashAction::FilterStatus("confirmed")),
+        "all" => Ok(SlashAction::FilterStatus("all")),
+        "baseline" | "base" => {
+            let op = if rest.is_empty() { "status" } else { rest };
             Ok(SlashAction::BaselineOp(op.to_ascii_lowercase()))
         }
-        "/export" => {
+        "export" => {
             if rest.is_empty() {
-                Err("Specify `/export sarif` or `/export html`.".to_string())
+                Err("Specify `/export sarif`, `/export html`, `/export openvex`, or `/export pr-markdown`.".to_string())
             } else {
                 Ok(SlashAction::ExportFormat(rest.to_ascii_lowercase()))
             }
         }
-        "/copy" | "/y" => Ok(SlashAction::CopySelected),
-        "/edit" | "/e" => Ok(SlashAction::OpenEditor),
-        "/logs" | "/log" => Ok(SlashAction::ToggleLogs),
-        "/help" | "/?" => Ok(SlashAction::ToggleHelp),
-        "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
-        other => Err(format!(
-            "Unknown command `{}` — press `/` then `Tab` or `/help`.",
-            other
-        )),
+        "copy" | "y" => Ok(SlashAction::CopySelected),
+        "edit" | "e" => Ok(SlashAction::OpenEditor),
+        "logs" | "log" => Ok(SlashAction::ShowLogs),
+        "clear" => Ok(SlashAction::ClearSession),
+        "help" | "?" => Ok(SlashAction::ToggleHelp),
+        "quit" | "exit" | "q" => Ok(SlashAction::Quit),
+        other => {
+            // Bare finding or rule IDs (e.g. `SMG-RACE-001`, `RACE-001`) map directly to `/explain`
+            if !trimmed.starts_with('/') && rest.is_empty() && looks_like_finding_id(trimmed) {
+                Ok(SlashAction::Explain(trimmed.to_string()))
+            } else {
+                Err(format!(
+                    "Unknown command `{}` - type `/` for commands or a finding ID.",
+                    other
+                ))
+            }
+        }
     }
+}
+
+/// Returns true for bare finding/rule IDs typed directly at `❯` (e.g. `SMG-RACE-001`, `RACE-001`).
+pub fn looks_like_finding_id(token: &str) -> bool {
+    let t = token.trim();
+    if t.len() < 4 || t.contains(char::is_whitespace) {
+        return false;
+    }
+    let upper = t.to_ascii_uppercase();
+    upper.starts_with("SMG-")
+        || (upper.contains('-')
+            && upper
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && upper.chars().any(|c| c.is_ascii_digit())
+            && upper.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
 #[cfg(test)]
@@ -286,15 +482,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_slash_autocomplete_ghost_and_parser() {
+    fn test_slash_autocomplete_at_mention_and_parser() {
         let list = filter_slash_commands("/re");
         assert!(list.iter().any(|c| c.cmd == "/replay"));
-        assert!(list.iter().any(|c| c.cmd == "/rescan"));
 
         let ghost = ghost_hint_for_input("/fi");
         assert_eq!(ghost.as_deref(), Some("ndings"));
 
-        assert_eq!(complete_slash_input("/exp"), Some("/export ".to_string()));
+        assert_eq!(complete_slash_input("/exp"), Some("/explain ".to_string()));
         assert_eq!(
             parse_slash_command("/export sarif").unwrap(),
             SlashAction::ExportFormat("sarif".to_string())
@@ -304,8 +499,40 @@ mod tests {
             SlashAction::BaselineOp("write".to_string())
         );
         assert_eq!(
-            parse_slash_command("/sandbox").unwrap(),
-            SlashAction::Workspace(WorkspaceTab::Sandbox)
+            parse_slash_command("explain RACE-001").unwrap(),
+            SlashAction::Explain("RACE-001".to_string())
         );
+        assert_eq!(
+            parse_slash_command("SMG-RACE-001").unwrap(),
+            SlashAction::Explain("SMG-RACE-001".to_string())
+        );
+        assert_eq!(
+            parse_slash_command("/patch SMG-RACE-001").unwrap(),
+            SlashAction::Fix("SMG-RACE-001".to_string())
+        );
+        assert_eq!(
+            parse_slash_command("/patch save").unwrap(),
+            SlashAction::PatchSave("fix.diff".to_string())
+        );
+        assert_eq!(
+            parse_slash_command("/patch save custom.diff").unwrap(),
+            SlashAction::PatchSave("custom.diff".to_string())
+        );
+        assert_eq!(extract_at_mention("scan @src/pay"), Some("src/pay"));
+        assert_eq!(extract_at_mention("scan ."), None);
+        let hits = filter_repo_files(
+            "refund",
+            &["src/routes/refund.mjs".into(), "src/export.js".into()],
+        );
+        assert_eq!(hits, vec!["src/routes/refund.mjs".to_string()]);
+
+        // Short aliases must be recognized as exact aliases and never hijacked by substring matches
+        assert!(is_exact_slash_or_alias("/e"));
+        assert!(is_exact_slash_or_alias("/y"));
+        assert!(is_exact_slash_or_alias("/o"));
+        assert!(!is_exact_slash_or_alias("/x"));
+        assert!(!has_prefix_slash_match("/x"));
+        assert!(has_prefix_slash_match("/pa"));
+        assert!(has_prefix_slash_match("/doc"));
     }
 }

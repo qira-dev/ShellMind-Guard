@@ -21,6 +21,9 @@ pub struct ShellMindGuardConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    /// Terminal UI & CLI Color System v1.0 preferences (`theme`, `color`, `no_animation`, `ascii_warn`).
+    #[serde(default)]
+    pub ui: UiConfig,
     /// Phase 4 (Q161): Safe declarative custom security annotations (never executes shell commands).
     #[serde(default)]
     pub custom_guards: CustomRulePackConfig,
@@ -30,6 +33,22 @@ pub struct ShellMindGuardConfig {
     pub custom_sinks: CustomRulePackConfig,
     #[serde(default)]
     pub custom_secrets: CustomRulePackConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Theme name: `ansi` (default), `dark`, or `light`.
+    #[serde(default)]
+    pub theme: crate::theme::ThemeName,
+    /// Color policy: `auto` (default), `always`, or `never`.
+    #[serde(default)]
+    pub color: crate::theme::ColorChoice,
+    /// Disable spinners / animation (screen readers, slow SSH).
+    #[serde(default)]
+    pub no_animation: bool,
+    /// Render `!` instead of `⚠` on terminals where U+26A0 becomes 2-column emoji.
+    #[serde(default)]
+    pub ascii_warn: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

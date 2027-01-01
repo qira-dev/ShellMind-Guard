@@ -20,6 +20,8 @@ pub struct TuiSessionPrefs {
     pub category_filter: String,
     pub detail_tab: String,
     pub hide_baselined: bool,
+    #[serde(default)]
+    pub theme: String,
 }
 
 impl Default for TuiSessionPrefs {
@@ -30,6 +32,7 @@ impl Default for TuiSessionPrefs {
             category_filter: "all".to_string(),
             detail_tab: "trace".to_string(),
             hide_baselined: false,
+            theme: "ansi".to_string(),
         }
     }
 }
@@ -343,6 +346,7 @@ mod tests {
             category_filter: "auth".into(),
             detail_tab: "rules".into(),
             hide_baselined: true,
+            theme: "dark".into(),
         };
         save_session_prefs(&tmp, &prefs);
         let raw = fs::read_to_string(tmp.join(SESSION_REL_PATH)).unwrap();

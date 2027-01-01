@@ -15,7 +15,7 @@ pub(crate) fn render_shell_completions(cmd: &Command, shell: CompletionShell) ->
         .filter(|s| !s.is_hide_set())
         .map(|s| s.get_name().to_string())
         .collect();
-    let global_opts = "--color --help --version -h -V";
+    let global_opts = "--color --theme --no-anim --yes --help --version -h -V";
     match shell {
         CompletionShell::Bash => {
             let sub_list = subs.join(" ");

@@ -371,18 +371,52 @@ pub fn synthesize_deterministic_codemod_diff(
     }
 
     // Phase 31/32 fallback: 16-language multi-hunk semantic AST patcher for Auth/TxLock findings
-    let lang = Language::from_path(Path::new(rel_path))?;
-    if matches!(finding.missing_guard, GuardKind::Auth | GuardKind::TxLock)
-        && let Some((udiff, patched)) = crate::semantic_patcher::synthesize_16lang_multi_hunk_patch(
-            lang,
-            finding.missing_guard,
-            rel_path,
-            &content,
-            target_line,
-        )
-        && check_source_syntax(lang, rel_path, &patched).is_ok()
-    {
-        return Some(udiff);
+    if matches!(finding.missing_guard, GuardKind::Auth | GuardKind::TxLock) {
+        // Choose the most idiomatic architectural hop first:
+        // - `Auth`: entry route handler (`witness_path.first()`) before downstream helpers.
+        // - `TxLock`: service/ledger boundary hop (`witness_path[len - 2]`) before low-level query sink.
+        let mut candidates: Vec<(&str, usize)> = Vec::new();
+        if finding.missing_guard == GuardKind::Auth {
+            if let Some(first) = finding.witness_path.first()
+                && !first.file.is_empty()
+                && first.line > 0
+            {
+                candidates.push((first.file.as_str(), first.line));
+            }
+        } else if finding.missing_guard == GuardKind::TxLock && finding.witness_path.len() >= 3 {
+            let svc = &finding.witness_path[finding.witness_path.len() - 2];
+            if !svc.file.is_empty() && svc.line > 0 {
+                candidates.push((svc.file.as_str(), svc.line));
+            }
+        }
+        candidates.push((rel_path, target_line));
+
+        for (cand_rel, cand_line) in candidates {
+            let Some(cand_lang) = Language::from_path(Path::new(cand_rel)) else {
+                continue;
+            };
+            let Ok(cand_canon) = fs::canonicalize(canon_root.join(cand_rel)) else {
+                continue;
+            };
+            if !cand_canon.starts_with(&canon_root) {
+                continue;
+            }
+            let Ok(cand_src) = fs::read_to_string(&cand_canon) else {
+                continue;
+            };
+            if let Some((udiff, patched)) =
+                crate::semantic_patcher::synthesize_16lang_multi_hunk_patch(
+                    cand_lang,
+                    finding.missing_guard,
+                    cand_rel,
+                    &cand_src,
+                    cand_line,
+                )
+                && check_source_syntax(cand_lang, cand_rel, &patched).is_ok()
+            {
+                return Some(udiff);
+            }
+        }
     }
     None
 }

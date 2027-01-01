@@ -74,60 +74,98 @@ pub(crate) enum ColorMode {
     Never,
 }
 
+impl ColorMode {
+    pub(crate) fn to_core(self) -> smg_core::ColorChoice {
+        match self {
+            ColorMode::Auto => smg_core::ColorChoice::Auto,
+            ColorMode::Always => smg_core::ColorChoice::Always,
+            ColorMode::Never => smg_core::ColorChoice::Never,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThemeArg {
+    Ansi,
+    Dark,
+    Light,
+}
+
+impl ThemeArg {
+    pub(crate) fn to_core(self) -> smg_core::ThemeName {
+        match self {
+            ThemeArg::Ansi => smg_core::ThemeName::Ansi,
+            ThemeArg::Dark => smg_core::ThemeName::Dark,
+            ThemeArg::Light => smg_core::ThemeName::Light,
+        }
+    }
+}
+
+/// CLI Color System v1.0 wrapper around [`smg_core::CliTheme`].
+/// Enforces all 6 roles (`text`, `muted`, `accent`, `success`, `warning`, `danger`),
+/// Solarized safety (never bold on `success`/`warning`), and `NO_COLOR`/`FORCE_COLOR`/`TERM=dumb`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AnsiPalette {
-    pub(crate) enabled: bool,
+    pub(crate) theme: smg_core::CliTheme,
 }
 
 impl AnsiPalette {
-    pub(crate) fn resolve(mode: ColorMode, stream_is_tty: bool) -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let enabled = match mode {
-            ColorMode::Always => true,
-            ColorMode::Never => false,
-            ColorMode::Auto => !no_color && stream_is_tty,
-        };
-        Self { enabled }
-    }
-
-    pub(crate) fn wrap(&self, code: &str, text: &str) -> String {
-        if self.enabled {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
+    pub(crate) fn resolve_with_theme(
+        flag_theme: Option<smg_core::ThemeName>,
+        cfg_theme: smg_core::ThemeName,
+        flag_color: ColorMode,
+        cfg_color: smg_core::ColorChoice,
+        stream_is_tty: bool,
+        no_anim: bool,
+        ascii_warn: bool,
+    ) -> Self {
+        Self {
+            theme: smg_core::CliTheme::from_process(
+                flag_theme,
+                cfg_theme,
+                flag_color.to_core(),
+                cfg_color,
+                stream_is_tty,
+                no_anim,
+                ascii_warn,
+            ),
         }
     }
 
+    pub(crate) fn symbols(&self) -> &'static smg_core::Symbols {
+        self.theme.symbols()
+    }
+
     pub(crate) fn bold(&self, text: &str) -> String {
-        self.wrap("1", text)
+        self.theme.text_bold(text)
     }
 
-    pub(crate) fn dim(&self, text: &str) -> String {
-        self.wrap("2;37", text)
+    pub(crate) fn muted(&self, text: &str) -> String {
+        self.theme.muted(text)
     }
 
-    pub(crate) fn red(&self, text: &str) -> String {
-        self.wrap("1;31", text)
+    pub(crate) fn accent(&self, text: &str) -> String {
+        self.theme.accent(text)
     }
 
-    pub(crate) fn amber(&self, text: &str) -> String {
-        self.wrap("1;33", text)
+    pub(crate) fn success(&self, text: &str) -> String {
+        self.theme.success(text)
     }
 
-    pub(crate) fn green(&self, text: &str) -> String {
-        self.wrap("1;32", text)
+    pub(crate) fn warning(&self, text: &str) -> String {
+        self.theme.warning(text)
     }
 
-    pub(crate) fn cyan(&self, text: &str) -> String {
-        self.wrap("1;36", text)
+    pub(crate) fn danger(&self, text: &str) -> String {
+        self.theme.danger(text)
     }
 
-    pub(crate) fn purple(&self, text: &str) -> String {
-        self.wrap("1;35", text)
+    pub(crate) fn danger_bold(&self, text: &str) -> String {
+        self.theme.danger_bold(text)
     }
 
-    pub(crate) fn coral(&self, text: &str) -> String {
-        self.wrap("38;5;209", text)
+    pub(crate) fn severity_badge(&self, severity: &str, proof_glyph: &str) -> String {
+        self.theme.severity_badge(severity, proof_glyph)
     }
 }
 
@@ -318,12 +356,22 @@ pub(crate) enum EnterpriseAction {
 #[command(
     name = "smg",
     version,
-    about = "ShellMind Guard (smg) — Zero-false-positive multi-file business-logic & security verifier"
+    about = "ShellMind Guard (smg) - Deterministic polyglot security, logic, concurrency & frontier verifier",
+    after_help = "COMMAND GROUPS (23 subcommands):\n  CHECK   scan  ui  explain  replay\n  GUARD   init  hook  deps  rules  doctor\n  LAB     dast  sqli  idor  templates  tls  http-audit  proxy  oob\n          ! sends traffic: loopback-default; only target systems you own or may test\n  MORE    image  mcp  index  completions  verify-attestation  enterprise\n\nCOLOR SYSTEM v1.0:\n  --theme ansi|dark|light (default: ansi) | --color auto|always|never | respects NO_COLOR / FORCE_COLOR / LC_ALL=C"
 )]
 pub(crate) struct Cli {
     /// Control colored terminal output (auto, always, never)
     #[arg(long, global = true, value_enum, default_value_t = ColorMode::Auto)]
     pub(crate) color: ColorMode,
+    /// Terminal color theme (ansi [default], dark, light)
+    #[arg(long, global = true, value_enum)]
+    pub(crate) theme: Option<ThemeArg>,
+    /// Disable spinners and animation (helpful for screen readers or slow SSH)
+    #[arg(long, global = true)]
+    pub(crate) no_anim: bool,
+    /// Confirm risky prompts non-interactively (required for risky flags without a TTY)
+    #[arg(short = 'y', long, global = true)]
+    pub(crate) yes: bool,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }

@@ -977,67 +977,127 @@ pub(crate) fn binary_on_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn run_doctor(path: &Path, probe_ai: bool) {
+pub(crate) fn run_doctor(path: &Path, probe_ai: bool, pal: AnsiPalette) {
+    let sym = pal.symbols();
     println!(
-        "ShellMind Guard (smg) Doctor | v{} ({}/{})",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
+        "{} {} {}",
+        pal.bold("smg doctor"),
+        pal.muted(sym.dot),
+        pal.muted(&format!(
+            "v{} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
     );
     let backend = detect_sandbox_backend();
     let bwrap_ok = smg_sandbox::has_bwrap();
-    println!("  Sandbox Backend : {}", backend.label());
     println!(
-        "  Sandbox (bwrap) : {}",
+        "  {}  {} {}",
+        pal.muted("Sandbox    "),
         if bwrap_ok {
-            "OK (bwrap available; --unshare-all netns isolation active)"
+            pal.success(sym.ok)
         } else {
-            "UNAVAILABLE (static scan, TUI, SARIF & MCP work; fallback sandbox uses host loopback if authorized)"
+            pal.warning(sym.warn)
+        },
+        if bwrap_ok {
+            format!("{} (--unshare-all netns isolation active)", backend.label())
+        } else {
+            format!(
+                "{} unavailable (static scan, TUI, SARIF & MCP work)",
+                backend.label()
+            )
         }
     );
-    let systemd_status = match Command::new("systemd-run")
+    let systemd_ok = Command::new("systemd-run")
         .args(["--user", "--version"])
         .output()
-    {
-        Ok(out) if out.status.success() => {
-            "OK (systemd-run --user available for --cgroup-v2)".to_string()
+        .is_ok_and(|out| out.status.success());
+    println!(
+        "  {}  {} {}",
+        pal.muted("cgroups v2 "),
+        if systemd_ok {
+            pal.success(sym.ok)
+        } else {
+            pal.accent(sym.info)
+        },
+        if systemd_ok {
+            "systemd-run --user available for --cgroup-v2"
+        } else {
+            "unavailable (falling back to RLIMIT_AS memory bounds)"
         }
-        _ => "unavailable (falling back to RLIMIT_AS memory bounds)".to_string(),
+    );
+    let git_out = Command::new("git").arg("--version").output();
+    let (git_ok, git_status) = match git_out {
+        Ok(out) if out.status.success() => (
+            true,
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ),
+        _ => (false, "not found".to_string()),
     };
-    println!("  cgroups v2      : {}", systemd_status);
-    let git_status = match Command::new("git").arg("--version").output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        _ => "NOT FOUND".to_string(),
-    };
-    println!("  Git CLI         : {}", git_status);
+    println!(
+        "  {}  {} {}",
+        pal.muted("Git CLI    "),
+        if git_ok {
+            pal.success(sym.ok)
+        } else {
+            pal.warning(sym.warn)
+        },
+        git_status
+    );
     let cfg_exists = path.join(".shellmind-guard.toml").exists();
     println!(
-        "  Config          : {}",
+        "  {}  {} {}",
+        pal.muted("Config     "),
+        if cfg_exists {
+            pal.success(sym.ok)
+        } else {
+            pal.accent(sym.info)
+        },
         if cfg_exists {
             ".shellmind-guard.toml present"
         } else {
-            "using built-in defaults (run `smg init` to customize)"
+            "built-in defaults (run smg init to customize)"
         }
     );
     let osv_db = smg_core::default_advisories_db_path();
-    let osv_status = if osv_db.exists() {
+    let (osv_ok, osv_status) = if osv_db.exists() {
         match smg_core::AdvisoryStore::open_at(&osv_db, true).and_then(|s| s.stats()) {
-            Ok((total, _)) => format!("{} ({} cached advisories)", osv_db.display(), total),
-            Err(_) => format!("{} (unreadable)", osv_db.display()),
+            Ok((total, _)) => (
+                true,
+                format!("{} ({} cached advisories)", osv_db.display(), total),
+            ),
+            Err(_) => (false, format!("{} (unreadable)", osv_db.display())),
         }
     } else {
-        format!(
-            "not initialized ({}; run `smg deps sync`)",
-            osv_db.display()
+        (
+            false,
+            format!("not initialized ({}; run smg deps sync)", osv_db.display()),
         )
     };
-    println!("  Offline OSV DB  : {}", osv_status);
     println!(
-        "  Git Pre-Commit  : {}",
-        if git_hook_status(path) {
-            "ACTIVE"
+        "  {}  {} {}",
+        pal.muted("Offline OSV"),
+        if osv_ok {
+            pal.success(sym.ok)
         } else {
-            "not installed (run `smg hook install` for zero-AI commit protection)"
+            pal.warning(sym.warn)
+        },
+        osv_status
+    );
+    let hook_on = git_hook_status(path);
+    println!(
+        "  {}  {} {}",
+        pal.muted("Pre-Commit "),
+        if hook_on {
+            pal.success(sym.ok)
+        } else {
+            pal.warning(sym.warn)
+        },
+        if hook_on {
+            "active"
+        } else {
+            "not installed (run smg hook install)"
         }
     );
     let smg_on_path = binary_on_path("smg");
@@ -1045,16 +1105,27 @@ pub(crate) fn run_doctor(path: &Path, probe_ai: bool) {
     let has_plugin = path.join(".claude-plugin").join("plugin.json").exists();
     let has_mcp = path.join(".mcp.json").exists();
     let path_summary = match (&smg_on_path, &legacy_on_path) {
-        (Some(p1), Some(p2)) => format!("smg={} · shellmind-guard={}", p1.display(), p2.display()),
-        (Some(p1), None) => format!("smg={} (shellmind-guard not on PATH)", p1.display()),
-        (None, Some(p2)) => format!("shellmind-guard={} (install `smg` alias)", p2.display()),
-        (None, None) => "NEITHER `smg` NOR `shellmind-guard` on PATH".to_string(),
+        (Some(p1), Some(p2)) => format!(
+            "smg={} {} shellmind-guard={}",
+            p1.display(),
+            sym.dot,
+            p2.display()
+        ),
+        (Some(p1), None) => format!("smg={}", p1.display()),
+        (None, Some(p2)) => format!("shellmind-guard={} (install smg alias)", p2.display()),
+        (None, None) => "neither smg nor shellmind-guard on PATH".to_string(),
     };
     println!(
-        "  CLI / Plugin    : {}{}",
+        "  {}  {} {}{}",
+        pal.muted("CLI / MCP  "),
+        if smg_on_path.is_some() || legacy_on_path.is_some() {
+            pal.success(sym.ok)
+        } else {
+            pal.warning(sym.warn)
+        },
         path_summary,
         if has_plugin || has_mcp {
-            format!(" [plugin_manifest={}, mcp_config={}]", has_plugin, has_mcp)
+            format!(" [plugin={}, mcp={}]", has_plugin, has_mcp)
         } else {
             String::new()
         }
@@ -1064,7 +1135,10 @@ pub(crate) fn run_doctor(path: &Path, probe_ai: bool) {
             Ok(cfg) => {
                 if !cfg.ai.is_enabled() {
                     println!(
-                        "  AI Provider     : disabled (zero network calls; configure [ai] in .shellmind-guard.toml)"
+                        "  {}  {} disabled {}",
+                        pal.muted("AI Provider"),
+                        pal.accent(sym.info),
+                        pal.muted(&format!("(optional {} zero network calls)", sym.dot))
                     );
                 } else {
                     match provider_from_config(&cfg.ai) {
@@ -1084,13 +1158,14 @@ pub(crate) fn run_doctor(path: &Path, probe_ai: bool) {
                                     .and_then(|c| c.get(&ping_url).send());
                                 match probe_res {
                                     Ok(r) if r.status().is_success() => println!(
-                                        "  AI Provider     : Ollama reachable ({}) · model={}",
-                                        endpoint, model
+                                        "  AI Provider     : Ollama reachable ({}) {} model={}",
+                                        endpoint, sym.dot, model
                                     ),
                                     Ok(r) => println!(
-                                        "  AI Provider     : Ollama HTTP {} at {} · model={}",
+                                        "  AI Provider     : Ollama HTTP {} at {} {} model={}",
                                         r.status(),
                                         endpoint,
+                                        sym.dot,
                                         model
                                     ),
                                     Err(e) => println!(
@@ -1104,10 +1179,13 @@ pub(crate) fn run_doctor(path: &Path, probe_ai: bool) {
                             let env_set = std::env::var_os(&cfg.ai.api_key_env)
                                 .is_some_and(|v| !v.is_empty());
                             println!(
-                                "  AI Provider     : {:?} · endpoint={} · model={} · {}={}",
+                                "  AI Provider     : {:?} {} endpoint={} {} model={} {} {}={}",
                                 other,
+                                sym.dot,
                                 cfg.ai.endpoint,
+                                sym.dot,
                                 cfg.ai.model,
+                                sym.dot,
                                 cfg.ai.api_key_env,
                                 if env_set { "SET" } else { "UNSET" }
                             );

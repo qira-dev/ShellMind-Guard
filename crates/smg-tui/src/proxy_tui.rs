@@ -3,6 +3,7 @@
 //! entry export. The proxy engine lives in the root crate and pushes
 //! [`ProxyEntry`] snapshots into the shared history this view renders.
 
+use crate::theme::TuiTheme;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -13,15 +14,14 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use std::io::stdout;
+use smg_core::{CliTheme, ColorChoice, RESET_ALL, ThemeName};
+use std::io::{Write as _, stdout};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -404,9 +404,9 @@ struct IntruderState {
 
 enum Modal {
     None,
-    Decoder(Vec<(String, String)>),
+    Decoder(Vec<(String, String)>, u16),
     Intruder(IntruderState),
-    Diff(Vec<(char, String)>, u64, u64),
+    Diff(Vec<(char, String)>, u64, u64, u16),
 }
 
 struct App {
@@ -421,6 +421,7 @@ struct App {
     quit: bool,
     status_message: Option<String>,
     compare_from: Option<u64>,
+    theme: TuiTheme,
 }
 
 impl App {
@@ -508,33 +509,35 @@ impl App {
     }
 }
 
-fn detail_lines(content: &str, accent: Color) -> Vec<Line<'static>> {
+fn detail_lines(content: &str, theme: TuiTheme) -> Vec<Line<'static>> {
     content
         .lines()
         .take(2_000)
         .enumerate()
         .map(|(i, l)| {
-            let style = if i < 6 {
-                Style::default().fg(accent)
+            let style = if i == 0 {
+                theme.text_bold()
             } else {
-                Style::default()
+                theme.text()
             };
             Line::from(Span::styled(l.to_string(), style))
         })
         .collect()
 }
 
-fn status_color(status: u16) -> Color {
+fn status_style(status: u16, theme: TuiTheme) -> Style {
     match status {
-        200..=299 => Color::Green,
-        300..=399 => Color::Blue,
-        400..=499 => Color::Yellow,
-        500..=599 => Color::Red,
-        _ => Color::DarkGray,
+        200..=299 => theme.success(),
+        300..=399 => theme.accent(),
+        400..=499 => theme.warning(),
+        500..=599 => theme.danger(),
+        _ => theme.muted(),
     }
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
+    let theme = app.theme;
+    let sym = theme.symbols();
     let summary = app
         .summary
         .lock()
@@ -543,43 +546,61 @@ fn draw(f: &mut Frame, app: &mut App) {
         .unwrap_or_default();
     let entries_len = app.entries.lock().map(|e| e.len()).unwrap_or(0);
 
+    let toast_h = u16::from(app.status_message.is_some());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(toast_h),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(f.area());
 
+    // Clean single-line header (zero background pills!)
     let header = Line::from(vec![
+        Span::styled(" smg proxy", theme.text_bold()),
+        Span::styled(format!("  {}  ", summary.bind), theme.muted()),
+        Span::styled(format!("{} ", sym.ok), theme.success()),
         Span::styled(
-            format!(" smg proxy {} ", summary.bind),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            format!(
+                "conns: {} {} http: {} {} tls: {} {} errors: {} {} captured: {}",
+                summary.connections,
+                sym.dot,
+                summary.http_intercepted,
+                sym.dot,
+                summary.https_tunneled,
+                sym.dot,
+                summary.errors,
+                sym.dot,
+                entries_len
+            ),
+            theme.muted(),
         ),
-        Span::raw(format!(
-            "  conns: {}  http: {}  tls-tunnels: {}  errors: {}  captured: {}",
-            summary.connections,
-            summary.http_intercepted,
-            summary.https_tunneled,
-            summary.errors,
-            entries_len
-        )),
     ]);
     f.render_widget(Paragraph::new(header), chunks[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            sym.hr.repeat(chunks[1].width as usize),
+            theme.muted(),
+        ))),
+        chunks[1],
+    );
 
     let main = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-        .split(chunks[1]);
+        .constraints([
+            Constraint::Percentage(38),
+            Constraint::Length(3),
+            Constraint::Min(24),
+        ])
+        .split(chunks[2]);
 
-    // History list (newest first). The three lock sites in `draw` are strictly
-    // sequential (each guard drops at the end of its statement/block) — never
-    // nested, so no self-deadlock is possible here.
+    // History list (newest first) with `❯` + reverse video (ZERO background fills!).
     app.sync_selection();
+    let sel_vis = app.list_state.selected();
     let items: Vec<ListItem> = {
         let entries = app.entries.lock(); // smg-ignore: SMG-ENG-DEADLOCK
         match entries {
@@ -587,53 +608,75 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .iter()
                 .rev()
                 .take(500)
-                .map(|e| {
-                    let kind_tag = if e.kind == "tls" { "TLS" } else { "HTTP" };
+                .enumerate()
+                .map(|(i, e)| {
+                    let is_sel = sel_vis == Some(i);
+                    let kind_tag = if e.kind == "tls" { "TLS " } else { "HTTP" };
                     let replay_tag = if e.replay_of.is_some() { " [R]" } else { "" };
                     let status_txt = if e.status == 0 {
-                        "-".to_string()
+                        "  -".to_string()
                     } else {
-                        e.status.to_string()
+                        format!("{:>3}", e.status)
                     };
+                    let url_txt = format!("{} {}{}", e.method, e.url, replay_tag);
                     ListItem::new(Line::from(vec![
                         Span::styled(
-                            format!("{kind_tag} "),
-                            Style::default().fg(if e.kind == "tls" {
-                                Color::Cyan
+                            if is_sel {
+                                format!("{} ", sym.prompt)
                             } else {
-                                Color::Yellow
-                            }),
+                                "  ".to_string()
+                            },
+                            theme.accent(),
                         ),
-                        Span::styled(
-                            format!("{status_txt:>3} "),
-                            Style::default().fg(status_color(e.status)),
-                        ),
-                        Span::raw(format!("{} {}{}", e.method, e.url, replay_tag)),
+                        Span::styled(format!("{kind_tag} "), theme.muted()),
+                        Span::styled(format!("{status_txt} "), status_style(e.status, theme)),
+                        if is_sel {
+                            Span::styled(format!(" {url_txt} "), theme.reverse_bold())
+                        } else {
+                            Span::styled(url_txt, theme.text())
+                        },
                     ]))
                 })
                 .collect(),
             Err(_) => Vec::new(),
         }
     };
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(" History (j/k) "),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        );
-    f.render_stateful_widget(list, main[0], &mut app.list_state);
+    let hist_hdr = if app.focus == 0 {
+        format!("HISTORY {}", sym.dot)
+    } else {
+        "HISTORY".to_string()
+    };
+    let hist_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(main[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {hist_hdr}"),
+            if app.focus == 0 {
+                theme.accent_bold()
+            } else {
+                theme.text_bold()
+            },
+        ))),
+        hist_chunks[0],
+    );
+    f.render_stateful_widget(List::new(items), hist_chunks[1], &mut app.list_state);
 
-    // Detail panes
+    let vrule: Vec<Line> = (0..main[1].height)
+        .map(|_| Line::from(Span::styled(format!(" {} ", sym.vr), theme.muted())))
+        .collect();
+    f.render_widget(Paragraph::new(vrule), main[1]);
+
+    // Detail panes (borderless hairline split)
     let detail = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(main[1]);
+        .constraints([
+            Constraint::Percentage(48),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(main[2]);
 
     let selected = app.selected();
     if let Some(entry) = selected {
@@ -641,76 +684,143 @@ fn draw(f: &mut Frame, app: &mut App) {
             "{} {}\r\n{}\r\n{}",
             entry.method, entry.url, entry.req_headers, entry.req_body
         );
-        let req_title = if entry.replay_of.is_some() {
-            format!(" Request (replay of #{}) ", entry.replay_of.unwrap_or(0))
+        let req_title = if let Some(orig) = entry.replay_of {
+            format!("REQUEST (replay of #{orig})")
         } else {
-            " Request ".to_string()
+            format!("REQUEST #{}", entry.id)
         };
-        let req_title = if app.focus == 1 {
-            format!("{req_title}[req · Tab]")
-        } else {
-            req_title
-        };
-        let req_par = Paragraph::new(detail_lines(&req_content, Color::Yellow))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .title(req_title),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((app.req_scroll, 0));
-        f.render_widget(req_par, detail[0]);
+        let req_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(detail[0]);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    req_title,
+                    if app.focus == 1 {
+                        theme.accent_bold()
+                    } else {
+                        theme.text_bold()
+                    },
+                ),
+                Span::styled(format!("  {}ms", entry.duration_ms), theme.muted()),
+            ])),
+            req_split[0],
+        );
+        f.render_widget(
+            Paragraph::new(detail_lines(&req_content, theme))
+                .wrap(Wrap { trim: false })
+                .scroll((app.req_scroll, 0)),
+            req_split[1],
+        );
+
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                sym.hr.repeat(detail[1].width as usize),
+                theme.muted(),
+            ))),
+            detail[1],
+        );
 
         let resp_content = format!("{}\r\n{}", entry.resp_headers, entry.resp_body);
-        let resp_title = format!(" Response · {} · {}ms ", entry.status, entry.duration_ms);
-        let resp_title = if app.focus == 2 {
-            format!("{resp_title}[resp · Tab]")
-        } else {
-            resp_title
-        };
-        let resp_par = Paragraph::new(detail_lines(&resp_content, Color::Green))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .title(resp_title),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((app.resp_scroll, 0));
-        f.render_widget(resp_par, detail[1]);
+        let resp_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(detail[2]);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "RESPONSE ",
+                    if app.focus == 2 {
+                        theme.accent_bold()
+                    } else {
+                        theme.text_bold()
+                    },
+                ),
+                Span::styled(
+                    if entry.status == 0 {
+                        "TUNNEL".to_string()
+                    } else {
+                        entry.status.to_string()
+                    },
+                    status_style(entry.status, theme),
+                ),
+            ])),
+            resp_split[0],
+        );
+        f.render_widget(
+            Paragraph::new(detail_lines(&resp_content, theme))
+                .wrap(Wrap { trim: false })
+                .scroll((app.resp_scroll, 0)),
+            resp_split[1],
+        );
     } else {
         f.render_widget(
-            Paragraph::new(" No captured traffic yet — point your app/browser at the proxy. "),
-            main[1],
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "No captured traffic yet {} point your app/browser at the proxy.",
+                    sym.dot
+                ),
+                theme.muted(),
+            ))),
+            main[2],
         );
     }
 
-    let help = match &app.status_message {
-        Some(msg) => Line::from(Span::styled(
-            format!(" {msg} "),
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        )),
-        None => Line::from(Span::raw(
-            " j/k select · Tab focus · PgUp/PgDn scroll · r replay · d decode · i intruder · e export · x compare · q quit ",
-        )),
-    };
-    f.render_widget(Paragraph::new(help), chunks[2]);
+    if let Some(ref msg) = app.status_message {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {} ", sym.info), theme.accent()),
+                Span::styled(msg.clone(), theme.text()),
+                Span::styled("  (Esc dismiss)", theme.muted()),
+            ])),
+            chunks[3],
+        );
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            sym.hr.repeat(chunks[4].width as usize),
+            theme.muted(),
+        ))),
+        chunks[4],
+    );
+
+    // Compact 80-column-safe keybar (66 chars — never clips on 80x24 and never replaced by toasts!)
+    let mut help_spans = vec![Span::raw(" ")];
+    for (k, lbl) in [
+        ("j/k", " sel  "),
+        ("Tab", " pane  "),
+        ("r", " replay  "),
+        ("d", " dec  "),
+        ("i", " fuzz  "),
+        ("x", " diff  "),
+        ("e", " exp  "),
+        ("q", " quit"),
+    ] {
+        help_spans.push(Span::styled(k, theme.accent()));
+        help_spans.push(Span::styled(lbl, theme.muted()));
+    }
+    f.render_widget(Paragraph::new(Line::from(help_spans)), chunks[5]);
 
     match &app.modal {
-        Modal::Decoder(decoded) => draw_decoder_modal(f, decoded),
-        Modal::Intruder(state) => draw_intruder_modal(f, state),
-        Modal::Diff(diff, from_id, to_id) => draw_diff_modal(f, diff, *from_id, *to_id),
+        Modal::Decoder(decoded, scroll) => draw_decoder_modal(f, decoded, *scroll, theme),
+        Modal::Intruder(state) => draw_intruder_modal(f, state, theme),
+        Modal::Diff(diff, from_id, to_id, scroll) => {
+            draw_diff_modal(f, diff, *from_id, *to_id, *scroll, theme)
+        }
         Modal::None => {}
     }
 }
 
 fn centered_rect(width: u16, height: u16, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let w = width.min(area.width.saturating_sub(2)).max(10);
+    let h = height.min(area.height.saturating_sub(2)).max(6);
     let popup = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Fill(1),
-            Constraint::Length(height),
+            Constraint::Length(h),
             Constraint::Fill(1),
         ])
         .split(area);
@@ -718,49 +828,50 @@ fn centered_rect(width: u16, height: u16, area: ratatui::layout::Rect) -> ratatu
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Fill(1),
-            Constraint::Length(width),
+            Constraint::Length(w),
             Constraint::Fill(1),
         ])
         .split(popup[1])[1]
 }
 
-fn draw_decoder_modal(f: &mut Frame, decoded: &[(String, String)]) {
+fn draw_decoder_modal(f: &mut Frame, decoded: &[(String, String)], scroll: u16, theme: TuiTheme) {
     let area = centered_rect(76, 20, f.area());
     f.render_widget(Clear, area);
     let mut lines: Vec<Line> = Vec::new();
     if decoded.is_empty() {
-        lines.push(Line::from(Span::raw(" (no decodable content) ")));
+        lines.push(Line::from(Span::styled(
+            "(no decodable content)",
+            theme.muted(),
+        )));
     }
     for (name, value) in decoded {
         lines.push(Line::from(Span::styled(
-            format!("── {name} "),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            format!("{} {name}", theme.symbols().hr.repeat(2)),
+            theme.text_bold(),
         )));
-        for l in value.lines().take(60) {
-            lines.push(Line::from(Span::raw(format!("  {l}"))));
+        for l in value.lines().take(200) {
+            lines.push(Line::from(Span::styled(format!("  {l}"), theme.text())));
         }
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .title(" Decoder (Esc to close) ");
+    let title = format!("Decoder (j/k scroll · Esc close · L{})", scroll + 1);
     f.render_widget(
         Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
+            .block(theme.box_block(&title, true))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
         area,
     );
 }
 
-fn draw_intruder_modal(f: &mut Frame, state: &IntruderState) {
+fn draw_intruder_modal(f: &mut Frame, state: &IntruderState, theme: TuiTheme) {
+    let sym = theme.symbols();
     let area = centered_rect(84, 22, f.area());
     f.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .title(" Intruder — wordlist fuzz ({FUZZ} marker, GET, max 100 words) (Esc closes) ");
+    let title = format!(
+        "Intruder ({{FUZZ}}, GET, max 100 words {} Esc closes)",
+        sym.dot
+    );
+    let block = theme.box_block(&title, true);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -776,29 +887,54 @@ fn draw_intruder_modal(f: &mut Frame, state: &IntruderState) {
         ])
         .split(inner);
 
-    let cursor = |on: bool| if on { "▸ " } else { "  " };
+    let cursor = |on: bool| {
+        if on {
+            format!("{} ", sym.prompt)
+        } else {
+            "  ".into()
+        }
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(cursor(state.focus == 0), Style::default().fg(Color::Yellow)),
-            Span::raw("URL template: "),
-            Span::styled(&state.url_field, Style::default().fg(Color::White)),
+            Span::styled(cursor(state.focus == 0), theme.accent()),
+            Span::styled("URL template: ", theme.muted()),
+            Span::styled(&state.url_field, theme.text()),
         ])),
         rows[0],
     );
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(cursor(state.focus == 1), Style::default().fg(Color::Yellow)),
-            Span::raw("Wordlist file: "),
-            Span::styled(&state.wordlist_field, Style::default().fg(Color::White)),
+            Span::styled(cursor(state.focus == 1), theme.accent()),
+            Span::styled("Wordlist file: ", theme.muted()),
+            Span::styled(&state.wordlist_field, theme.text()),
         ])),
         rows[2],
     );
+    // Real terminal cursor positioned inside the active input field
+    let active_row = if state.focus == 0 { rows[0] } else { rows[2] };
+    let active_prefix_w = Span::raw(sym.prompt).width()
+        + 1
+        + if state.focus == 0 {
+            "URL template: ".len()
+        } else {
+            "Wordlist file: ".len()
+        };
+    let active_val_w = if state.focus == 0 {
+        Span::raw(&state.url_field).width()
+    } else {
+        Span::raw(&state.wordlist_field).width()
+    };
+    if active_row.width > 4 {
+        let cx = (active_row.x + (active_prefix_w + active_val_w) as u16)
+            .min(active_row.x + active_row.width.saturating_sub(1));
+        f.set_cursor_position((cx, active_row.y));
+    }
     if let Some(msg) = &state.message {
         f.render_widget(
-            Paragraph::new(Span::styled(
-                msg.clone(),
-                Style::default().fg(Color::Magenta),
-            )),
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{} ", sym.info), theme.accent()),
+                Span::styled(msg.clone(), theme.text()),
+            ])),
             rows[4],
         );
     }
@@ -807,22 +943,32 @@ fn draw_intruder_modal(f: &mut Frame, state: &IntruderState) {
         .iter()
         .map(|(word, status, len)| {
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{status:>3} "),
-                    Style::default().fg(status_color(*status)),
-                ),
-                Span::raw(format!("{len:>6}B ")),
-                Span::raw(word.clone()),
+                Span::styled(format!("{status:>3} "), status_style(*status, theme)),
+                Span::styled(format!("{len:>6}B "), theme.muted()),
+                Span::styled(word.clone(), theme.text()),
             ]))
         })
         .collect();
     f.render_widget(
-        List::new(result_items).block(Block::default().borders(Borders::TOP).title(" Results ")),
+        List::new(result_items).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_set(theme.border_set())
+                .border_style(theme.muted())
+                .title(Span::styled(" Results ", theme.text_bold())),
+        ),
         rows[5],
     );
 }
 
-fn draw_diff_modal(f: &mut Frame, diff: &[(char, String)], from_id: u64, to_id: u64) {
+fn draw_diff_modal(
+    f: &mut Frame,
+    diff: &[(char, String)],
+    from_id: u64,
+    to_id: u64,
+    scroll: u16,
+    theme: TuiTheme,
+) {
     let area = centered_rect(88, 24, f.area());
     f.render_widget(Clear, area);
     let mut lines: Vec<Line> = Vec::new();
@@ -830,37 +976,38 @@ fn draw_diff_modal(f: &mut Frame, diff: &[(char, String)], from_id: u64, to_id: 
     let removed = diff.iter().filter(|(t, _)| *t == '-').count();
     let added = diff.iter().filter(|(t, _)| *t == '+').count();
     lines.push(Line::from(Span::styled(
-        format!(" #{from_id} → #{to_id}   same: {same}   removed: {removed}   added: {added} "),
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
+        format!(" #{from_id} -> #{to_id}   same: {same}   removed: {removed}   added: {added} "),
+        theme.reverse_bold(),
     )));
     for (tag, text) in diff.iter().take(900) {
         let style = match tag {
-            '-' => Style::default().fg(Color::Red),
-            '+' => Style::default().fg(Color::Green),
-            _ => Style::default().fg(Color::DarkGray),
+            '-' => theme.danger(),
+            '+' => theme.success(),
+            _ => theme.text(),
         };
         lines.push(Line::from(Span::styled(format!("{tag} {text}"), style)));
     }
     if diff.len() > 900 {
         lines.push(Line::from(Span::styled(
             format!(
-                " … {} more lines (export entries with `e` for the full text)",
+                " ... {} more lines (export entries with `e` for the full text)",
                 diff.len() - 900
             ),
-            Style::default().fg(Color::Yellow),
+            theme.muted(),
         )));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .title(" Compare — line diff A → B (Esc closes) ");
+    let title = format!(
+        "Compare {} line diff A -> B (j/k scroll {} Esc closes {} L{})",
+        theme.symbols().dot,
+        theme.symbols().dot,
+        theme.symbols().dot,
+        scroll + 1
+    );
     f.render_widget(
         Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
+            .block(theme.box_block(&title, true))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
         area,
     );
 }
@@ -875,7 +1022,9 @@ impl ProxyTerminalGuard {
             let orig = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 let _ = disable_raw_mode();
-                let _ = execute!(stdout(), LeaveAlternateScreen);
+                let _ = execute!(stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
+                let _ = write!(stdout(), "{RESET_ALL}");
+                let _ = stdout().flush();
                 orig(info);
             }));
         });
@@ -891,15 +1040,33 @@ impl ProxyTerminalGuard {
 impl Drop for ProxyTerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen);
+        let _ = execute!(stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
+        let _ = write!(stdout(), "{RESET_ALL}");
+        let _ = stdout().flush();
     }
 }
 
-/// Blocking TUI loop. Returns when the user presses `q` (or `Esc` closes a
-/// modal / `Ctrl+C` quits) or the terminal fails.
+/// Blocking TUI loop using default resolved CLI Color System v1.0 theme.
 pub fn run_proxy_tui(
     entries: Arc<Mutex<Vec<Arc<ProxyEntry>>>>,
     summary: Arc<Mutex<ProxySummary>>,
+) -> Result<()> {
+    let theme = TuiTheme::from_process(
+        None,
+        ThemeName::Ansi,
+        ColorChoice::Auto,
+        ColorChoice::Auto,
+        false,
+        false,
+    );
+    run_proxy_tui_with_theme(entries, summary, theme.inner)
+}
+
+/// Blocking TUI loop with an explicit resolved [`CliTheme`].
+pub fn run_proxy_tui_with_theme(
+    entries: Arc<Mutex<Vec<Arc<ProxyEntry>>>>,
+    summary: Arc<Mutex<ProxySummary>>,
+    cli_theme: CliTheme,
 ) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _term_guard = ProxyTerminalGuard::enter()?;
@@ -917,6 +1084,7 @@ pub fn run_proxy_tui(
         quit: false,
         status_message: None,
         compare_from: None,
+        theme: TuiTheme::new(cli_theme),
     };
 
     enum ProxyBgMsg {
@@ -964,16 +1132,24 @@ pub fn run_proxy_tui(
             }
 
             match &mut app.modal {
-                Modal::Decoder(_) => {
-                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                        app.modal = Modal::None;
-                    }
-                }
-                Modal::Diff(_, _, _) => {
-                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                        app.modal = Modal::None;
-                    }
-                }
+                Modal::Decoder(_, scroll) => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+                    KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    _ => {}
+                },
+                Modal::Diff(_, _, _, scroll) => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+                    KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    _ => {}
+                },
                 Modal::Intruder(state) => match key.code {
                     KeyCode::Esc => app.modal = Modal::None,
                     KeyCode::Tab => state.focus = (state.focus + 1) % 2,
@@ -1040,6 +1216,9 @@ pub fn run_proxy_tui(
                     _ => {}
                 },
                 Modal::None => match key.code {
+                    KeyCode::Esc => {
+                        app.status_message = None;
+                    }
                     KeyCode::Char('q') => app.quit = true,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         app.quit = true;
@@ -1103,7 +1282,7 @@ pub fn run_proxy_tui(
                         } else {
                             entry.req_body.clone()
                         };
-                        app.modal = Modal::Decoder(decode_all(&source));
+                        app.modal = Modal::Decoder(decode_all(&source), 0);
                     }
                     KeyCode::Char('i') => {
                         app.modal = Modal::Intruder(IntruderState::default());
@@ -1194,7 +1373,7 @@ pub fn run_proxy_tui(
                                     &entry_transaction_text(base),
                                     &entry_transaction_text(&entry),
                                 );
-                                app.modal = Modal::Diff(diff, from_id, entry.id);
+                                app.modal = Modal::Diff(diff, from_id, entry.id, 0);
                                 app.compare_from = None;
                             }
                         }
@@ -1220,7 +1399,7 @@ pub fn run_proxy_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     use std::net::TcpListener;
     use std::thread;
 
@@ -1394,5 +1573,67 @@ mod tests {
         assert_eq!(results[0].0, "admin");
         assert_eq!(results[0].1, 200);
         assert!(results[0].2 > 0);
+    }
+
+    #[test]
+    fn proxy_tui_zero_bg_fills_and_ascii_purity_under_lc_all_c() {
+        use ratatui::backend::TestBackend;
+        use smg_core::EnvSnapshot;
+        use std::collections::HashMap;
+
+        let ascii_env = EnvSnapshot::from_map(&HashMap::from([("LC_ALL", "C")]));
+        let theme = TuiTheme::new(CliTheme::resolve(
+            Some(ThemeName::Ansi),
+            ThemeName::Ansi,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            true,
+            false,
+            false,
+            &ascii_env,
+        ));
+        let entries = Arc::new(Mutex::new(vec![Arc::new(sample_entry(
+            "http://127.0.0.1:3000/api/refund".into(),
+        ))]));
+        let summary = Arc::new(Mutex::new(ProxySummary {
+            bind: "127.0.0.1:8099".into(),
+            connections: 4,
+            http_intercepted: 3,
+            https_tunneled: 1,
+            errors: 0,
+        }));
+        let mut app = App {
+            entries,
+            summary,
+            list_state: ListState::default(),
+            selected_id: Some(7),
+            focus: 0,
+            req_scroll: 0,
+            resp_scroll: 0,
+            modal: Modal::None,
+            compare_from: None,
+            status_message: None,
+            quit: false,
+            theme,
+        };
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..28 {
+            for x in 0..100 {
+                let cell = &buf[(x, y)];
+                assert_eq!(
+                    cell.bg,
+                    ratatui::style::Color::Reset,
+                    "proxy_tui must have 0 bg fills at ({x},{y})"
+                );
+                assert!(
+                    cell.symbol().is_ascii(),
+                    "proxy_tui leaked non-ASCII {:?} at ({x},{y}) under LC_ALL=C",
+                    cell.symbol()
+                );
+            }
+        }
     }
 }

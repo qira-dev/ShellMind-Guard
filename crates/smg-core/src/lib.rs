@@ -2,6 +2,7 @@ pub mod advisories;
 pub mod config;
 pub mod scanner;
 pub mod store;
+pub mod theme;
 pub mod yaml;
 
 pub use advisories::{
@@ -10,7 +11,7 @@ pub use advisories::{
     parse_semver_with_prerelease, version_matches_range,
 };
 pub use config::{
-    AiConfig, STRICT_ONLY_RULES, SandboxConfig, ScanProfile, ShellMindGuardConfig,
+    AiConfig, STRICT_ONLY_RULES, SandboxConfig, ScanProfile, ShellMindGuardConfig, UiConfig,
     is_strict_only_rule, rule_enabled_in_profile,
 };
 pub use scanner::{
@@ -20,3 +21,7 @@ pub use scanner::{
     strip_utf8_bom, whitespace_normalized_line_hash,
 };
 pub use store::{DeltaStats, StateStore, StoredFinding};
+pub use theme::{
+    ASCII_SYMBOLS, CliTheme, ColorChoice, ColorDepth, EnvSnapshot, HexRoleSpec, RESET_ALL, Role,
+    Symbols, ThemeName, UNICODE_BANG_WARN_SYMBOLS, UNICODE_SYMBOLS, wcag_contrast,
+};

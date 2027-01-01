@@ -149,6 +149,26 @@ fn import_insert_index(lang: Language, lines: &[String]) -> usize {
     idx
 }
 
+/// Finds the closing `}` line index matching an opening `{` on `header_idx`.
+fn find_matching_block_end(lines: &[String], header_idx: usize) -> Option<usize> {
+    let mut depth: isize = 0;
+    let mut seen_open = false;
+    for (i, line) in lines.iter().enumerate().skip(header_idx) {
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+                seen_open = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if seen_open && depth <= 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Synthesizes a multi-hunk unified diff AND the resulting patched source for any of the 16
 /// supported languages: Hunk 1 inserts a required import after leading directives/shebangs (if
 /// absent), and Hunk 2 inserts or wraps the semantic guard around `sink_line_1based` matching
@@ -168,7 +188,123 @@ pub fn synthesize_16lang_multi_hunk_patch(
     let (opt_import, guard_stmt) = lang_semantic_guard_snippet(lang, guard);
     let sink_idx = sink_line_1based - 1;
     let sink_line = &lines[sink_idx];
-    let indent: String = sink_line
+
+    // Special case A: Express/Fastify/Router TS/JS route line missing `Auth` middleware
+    // e.g. `router.post('/api/v1/checkout/withdraw', async (req, res) => {`
+    if matches!(lang, Language::TypeScript | Language::JavaScript)
+        && guard == GuardKind::Auth
+        && sink_line.contains("=>")
+        && !sink_line.contains("requireAuth")
+        && (sink_line.contains(".get(")
+            || sink_line.contains(".post(")
+            || sink_line.contains(".put(")
+            || sink_line.contains(".patch(")
+            || sink_line.contains(".delete("))
+    {
+        let patched_route = if sink_line.contains(", async (") {
+            Some(sink_line.replacen(", async (", ", requireAuth, async (", 1))
+        } else if sink_line.contains(", (") {
+            Some(sink_line.replacen(", (", ", requireAuth, (", 1))
+        } else {
+            None
+        };
+        if let Some(new_route_line) = patched_route {
+            let mut hunks: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
+            let mut new_lines = lines.clone();
+            let mut line_shift = 0usize;
+            if let Some(import_stmt) = opt_import
+                && !source.contains("requireAuth")
+            {
+                let ins_idx = import_insert_index(lang, &lines);
+                if ins_idx < sink_idx {
+                    let anchor = lines[ins_idx].clone();
+                    hunks.push((
+                        ins_idx + 1,
+                        vec![anchor.clone()],
+                        vec![import_stmt.to_string(), anchor],
+                    ));
+                    new_lines.insert(ins_idx, import_stmt.to_string());
+                    line_shift = 1;
+                }
+            }
+            hunks.push((
+                sink_line_1based,
+                vec![sink_line.clone()],
+                vec![new_route_line.clone()],
+            ));
+            new_lines[sink_idx + line_shift] = new_route_line;
+            let udiff = format_multi_hunk_udiff(rel_path, &hunks);
+            let mut patched = new_lines.join("\n");
+            if source.ends_with('\n') {
+                patched.push('\n');
+            }
+            return Some((udiff, patched));
+        }
+    }
+
+    // Special case B: TS/JS function header ending in `{` missing `TxLock` — wrap function body cleanly
+    if matches!(lang, Language::TypeScript | Language::JavaScript)
+        && guard == GuardKind::TxLock
+        && sink_line.trim_end().ends_with('{')
+        && let Some(end_idx) = find_matching_block_end(&lines, sink_idx)
+        && end_idx > sink_idx + 1
+    {
+        let body_start = sink_idx + 1;
+        let old_body: Vec<String> = lines[body_start..end_idx].to_vec();
+        let body_indent: String = old_body
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect())
+            .unwrap_or_else(|| "  ".to_string());
+
+        let code_lines: Vec<&String> = old_body
+            .iter()
+            .filter(|l| {
+                let t = l.trim();
+                !(t.starts_with("//")
+                    && (t.to_ascii_lowercase().contains("missing transaction")
+                        || t.to_ascii_lowercase().contains("race condition")
+                        || t.to_ascii_lowercase().contains("vulnerable")))
+            })
+            .collect();
+
+        if !code_lines.is_empty() {
+            let mut wrapped = Vec::with_capacity(code_lines.len() + 2);
+            wrapped.push(format!(
+                "{body_indent}return await db.transaction(async (tx) => {{"
+            ));
+            for cl in code_lines {
+                if cl.trim().is_empty() {
+                    wrapped.push(String::new());
+                } else {
+                    wrapped.push(format!("{body_indent}  {}", cl.trim_start()));
+                }
+            }
+            wrapped.push(format!("{body_indent}}});"));
+
+            let hunks = vec![(body_start + 1, old_body, wrapped.clone())];
+            let mut new_lines = lines.clone();
+            new_lines.splice(body_start..end_idx, wrapped);
+            let udiff = format_multi_hunk_udiff(rel_path, &hunks);
+            let mut patched = new_lines.join("\n");
+            if source.ends_with('\n') {
+                patched.push('\n');
+            }
+            return Some((udiff, patched));
+        }
+    }
+
+    // If `sink_line` is a function declaration ending in `{`, target the first body line inside it
+    let (eff_idx, eff_line_1based) = if sink_line.trim_end().ends_with('{')
+        && sink_idx + 1 < lines.len()
+        && !lines[sink_idx + 1].trim().starts_with('}')
+    {
+        (sink_idx + 1, sink_line_1based + 1)
+    } else {
+        (sink_idx, sink_line_1based)
+    };
+    let eff_line = &lines[eff_idx];
+    let indent: String = eff_line
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
@@ -181,7 +317,7 @@ pub fn synthesize_16lang_multi_hunk_patch(
         && !source.contains(import_stmt)
     {
         let ins_idx = import_insert_index(lang, &lines);
-        if ins_idx < sink_idx {
+        if ins_idx < eff_idx {
             let anchor = lines[ins_idx].clone();
             hunks.push((
                 ins_idx + 1,
@@ -198,34 +334,34 @@ pub fn synthesize_16lang_multi_hunk_patch(
             // Indent sink line inside `with db.begin():` so Python indentation stays valid
             vec![
                 format!("{indent}{guard_stmt}"),
-                format!("{indent}    {}", sink_line.trim_start()),
+                format!("{indent}    {}", eff_line.trim_start()),
             ]
         }
         (Language::TypeScript | Language::JavaScript, GuardKind::TxLock) => {
-            let trimmed = sink_line.trim();
+            let trimmed = eff_line.trim();
             if let Some(ret_expr) = trimmed.strip_prefix("return ") {
                 vec![
-                    format!("{indent}return await db.transaction(async (_tx) => {{"),
+                    format!("{indent}return await db.transaction(async (tx) => {{"),
                     format!("{indent}  return {ret_expr}"),
                     format!("{indent}}});"),
                 ]
             } else {
                 vec![
-                    format!("{indent}await db.transaction(async (_tx) => {{"),
+                    format!("{indent}await db.transaction(async (tx) => {{"),
                     format!("{indent}  {trimmed}"),
                     format!("{indent}}});"),
                 ]
             }
         }
-        _ => vec![format!("{indent}{guard_stmt}"), sink_line.clone()],
+        _ => vec![format!("{indent}{guard_stmt}"), eff_line.clone()],
     };
 
     hunks.push((
-        sink_line_1based,
-        vec![sink_line.clone()],
+        eff_line_1based,
+        vec![eff_line.clone()],
         replacement_lines.clone(),
     ));
-    let target_pos = sink_idx + line_shift;
+    let target_pos = eff_idx + line_shift;
     new_lines.splice(target_pos..=target_pos, replacement_lines);
 
     let udiff = format_multi_hunk_udiff(rel_path, &hunks);

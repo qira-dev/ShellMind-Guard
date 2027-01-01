@@ -1,6 +1,14 @@
+//! ShellMind Guard (`smg`) interactive terminal UI — Claude-Code-style hybrid session + triage.
+//!
+//! Strictly enforces **CLI Color System v1.0** (`smg_core::CliTheme` via `theme::TuiTheme`):
+//! - 6 roles (`text`, `muted`, `accent`, `success`, `warning`, `danger`), default `ansi`.
+//! - Zero background fills; true reverse video (`Modifier::REVERSED`) for selection & active tabs.
+//! - Guaranteed `ESC[0m` reset and cursor/screen restoration on exit, Ctrl+C, or UI panic.
+
 mod palette;
 pub mod proxy_tui;
 mod session;
+pub mod theme;
 mod views;
 
 use anyhow::Result;
@@ -13,73 +21,47 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use palette::{
-    DetailTab, SlashAction, WorkspaceTab, complete_slash_input, filter_slash_commands,
-    ghost_hint_for_input, parse_slash_command,
+    DetailTab, SlashAction, UiScreen, VerifyMode, WorkspaceTab, complete_slash_input,
+    extract_at_mention, filter_repo_files, filter_slash_commands, has_prefix_slash_match,
+    is_exact_slash_or_alias, parse_slash_command,
 };
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
-};
-use ratatui::{Frame, Terminal};
+use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
 use session::{
     BaselineEntry, TuiSessionPrefs, copy_clipboard, finding_matches_baseline, load_baseline_keys,
     load_session_prefs, save_session_prefs, write_baseline_file,
 };
 use smg_ai::{
     ApplyCheckParams, build_minimal_patch_prompt, generate_patch_plan, provider_from_config,
-    verify_patch_in_isolated_copy,
+    synthesize_deterministic_codemod_diff, verify_patch_in_isolated_copy,
 };
-use smg_core::{ShellMindGuardConfig, StateStore, scan_repository};
+use smg_core::{
+    ColorChoice, RESET_ALL, ShellMindGuardConfig, StateStore, ThemeName, scan_repository,
+    scan_repository_metadata_signature,
+};
 use smg_graph::{
-    Confidence, GraphAnalysisResult, GuardKind, LatticeFinding, RULE_CATALOG, SinkKind,
-    analyze_codebase_cached, collect_deep_schema_findings, finding_matches_layer,
+    CompoundAttackChain, Confidence, GraphAnalysisResult, GuardKind, LatticeFinding, RULE_CATALOG,
+    analyze_codebase_cached, collect_deep_schema_findings, find_rule_doc, finding_matches_layer,
 };
-use smg_report::{to_html_graph, to_sarif_json};
+use smg_report::{to_cyclonedx_vex_json, to_html_graph, to_pr_markdown_summary, to_sarif_json};
 use smg_sandbox::{
-    SandboxProbeConfig, VerificationStatus, VerifiedFinding, verify_findings_in_sandbox_with_config,
+    SandboxProbeConfig, VerificationStatus, VerifiedFinding, detect_sandbox_backend,
+    verify_findings_in_sandbox_with_config,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+use theme::{SemLine, SemSpan, TextRole, TuiTheme};
 
 const MAX_LOG_LINES: usize = 200;
 const MAX_WIRE_FEED: usize = 256;
-const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-// ============================================================================
-// STRICT SEMANTIC COLOR SYSTEM (Zero Arbitrary Colors)
-// - RED        (#f85149): ONLY Proven Exploit / Active Vulnerable Line
-// - AMBER      (#d29922): ONLY Static Suspect / Unverified Warning
-// - GREEN      (#3fb950): ONLY Safe / Mitigated / Isolated Sandbox
-// - CYAN       (#58a6ff): ONLY Brand Identity / Active Focus / Navigation
-// - PURPLE     (#bc8cff): Concurrency / Race Category & Language Keywords
-// - CORAL      (#ffa657): Auth / Access Category & Target Symbols
-// ============================================================================
-pub(crate) const BG_CANVAS: Color = Color::Rgb(13, 17, 23);
-pub(crate) const BG_CARD_SELECTED: Color = Color::Rgb(24, 34, 50);
-pub(crate) const BG_VULN_LINE: Color = Color::Rgb(62, 22, 28);
-pub(crate) const BG_PILL_DARK: Color = Color::Rgb(33, 38, 45);
-pub(crate) const BORDER_SUBTLE: Color = Color::Rgb(48, 54, 61);
-pub(crate) const BORDER_ACTIVE: Color = Color::Rgb(88, 166, 255);
-
-pub(crate) const FG_PRIMARY: Color = Color::Rgb(230, 237, 243);
-pub(crate) const FG_SECONDARY: Color = Color::Rgb(149, 157, 165);
-const FG_DIM: Color = Color::Rgb(110, 118, 129);
-
-pub(crate) const SEM_PROVEN_RED: Color = Color::Rgb(248, 81, 73);
-pub(crate) const SEM_SUSPECT_AMBER: Color = Color::Rgb(210, 153, 34);
-pub(crate) const SEM_SAFE_GREEN: Color = Color::Rgb(63, 185, 80);
-pub(crate) const SEM_BRAND_CYAN: Color = Color::Rgb(88, 166, 255);
-pub(crate) const SEM_RACE_PURPLE: Color = Color::Rgb(188, 140, 255);
-pub(crate) const SEM_AUTH_CORAL: Color = Color::Rgb(255, 166, 87);
-const SYN_STRING_BLUE: Color = Color::Rgb(165, 214, 255);
+const MAX_CACHED_FILES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
@@ -102,9 +84,9 @@ impl FilterMode {
     fn label(self) -> &'static str {
         match self {
             FilterMode::All => "ALL",
-            FilterMode::ProvenOnly => "PROVEN ONLY",
+            FilterMode::ProvenOnly => "PROVEN",
             FilterMode::ConfirmedOrProven => "CONFIRMED+",
-            FilterMode::CriticalOnly => "CRITICAL ONLY",
+            FilterMode::CriticalOnly => "CRITICAL",
         }
     }
 
@@ -158,7 +140,7 @@ impl CategoryFilter {
     fn label(self) -> &'static str {
         match self {
             CategoryFilter::All => "ALL",
-            CategoryFilter::Auth => "AUTH/IDOR/CSRF",
+            CategoryFilter::Auth => "AUTH/IDOR",
             CategoryFilter::RaceLock => "RACE/LOCK",
             CategoryFilter::Injection => "TAINT/INJ",
             CategoryFilter::SecretsCfg => "SEC/CFG",
@@ -254,7 +236,7 @@ pub fn virtualized_window(total: usize, selected: usize, viewport_rows: usize) -
     (start, end)
 }
 
-/// UX-002: Live cross-layer compound attack chains summary for the TUI Chains view.
+/// UX-002: Live cross-layer compound attack chains summary for TUI Chains & Session views.
 pub fn compound_chains_summary(
     findings: &[smg_graph::LatticeFinding],
 ) -> Vec<smg_graph::CompoundAttackChain> {
@@ -275,7 +257,13 @@ pub struct TuiLaunchConfig {
     pub sandbox_tls: bool,
     pub mock_shims: bool,
     pub cgroup_v2: bool,
-    /// Optional full multi-domain rescan callback (preserves Web3/HW/PQC/AI findings on `[r]`).
+    /// Optional explicit `--theme` override (else `[ui].theme` -> `ansi` default).
+    pub theme: Option<ThemeName>,
+    /// Optional `--color` flag policy.
+    pub color: ColorChoice,
+    /// Disable spinner animation (`--no-anim`).
+    pub no_anim: bool,
+    /// Optional full multi-domain rescan callback (preserves Web3/HW/PQC/AI findings).
     pub rescan_hook: Option<TuiRescanHook>,
 }
 
@@ -294,6 +282,9 @@ impl std::fmt::Debug for TuiLaunchConfig {
             .field("sandbox_tls", &self.sandbox_tls)
             .field("mock_shims", &self.mock_shims)
             .field("cgroup_v2", &self.cgroup_v2)
+            .field("theme", &self.theme)
+            .field("color", &self.color)
+            .field("no_anim", &self.no_anim)
             .field("rescan_hook", &self.rescan_hook.is_some())
             .finish()
     }
@@ -314,9 +305,132 @@ impl Default for TuiLaunchConfig {
             sandbox_tls: false,
             mock_shims: false,
             cgroup_v2: false,
+            theme: None,
+            color: ColorChoice::Auto,
+            no_anim: false,
             rescan_hook: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SessionIcon {
+    Ok,
+    Err,
+    Warn,
+    Info,
+}
+
+pub(crate) struct ScanBlockSnapshot {
+    pub id: usize,
+    pub scope: String,
+    pub show_all: bool,
+    pub parsed_files: usize,
+    pub symbol_count: usize,
+    pub edge_count: usize,
+    pub route_entries: usize,
+    pub elapsed_ms: u128,
+    pub active_domains: Vec<String>,
+    pub chains_count: usize,
+    pub baseline_count: usize,
+    pub degraded_files: usize,
+    pub verified_empty: bool,
+    pub findings: Vec<LatticeFinding>,
+    pub chains: Vec<CompoundAttackChain>,
+}
+
+pub(crate) struct ExplainBlockSnapshot {
+    pub finding: LatticeFinding,
+    pub verified: Option<VerifiedFinding>,
+    pub snippet_file: String,
+    pub snippet_line: usize,
+    pub snippet_lines: Vec<(usize, String)>,
+}
+
+pub(crate) enum SessionBlock {
+    UserPrompt(String),
+    Note(SemLine),
+    Scan(Box<ScanBlockSnapshot>),
+    Explain(Box<ExplainBlockSnapshot>),
+    PatchDiff {
+        fallback_file: String,
+        file_lines: Vec<String>,
+        raw_diff: String,
+    },
+    Tool {
+        id: usize,
+        icon: SessionIcon,
+        name: String,
+        arg: String,
+        meta: String,
+        preview: Vec<SemLine>,
+        body: Vec<SemLine>,
+        collapsible_label: String,
+        collapsible_lines: Vec<SemLine>,
+    },
+}
+
+pub(crate) struct BgProgress {
+    pub label: String,
+    pub tick: usize,
+    pub pct: u8,
+    pub started: Instant,
+    pub phases: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ConfirmKind {
+    OverwriteBaseline,
+    OverwritePatchFile {
+        rel_path: String,
+        diff: String,
+    },
+    UnsafeHostFallback {
+        scope: Option<String>,
+        show_all: bool,
+    },
+    LabTraffic,
+}
+
+pub(crate) struct ConfirmModal {
+    pub danger_verb: Option<String>,
+    pub warn_prefix: bool,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub options: Vec<String>,
+    pub selected: usize,
+    pub kind: ConfirmKind,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PickerItem {
+    pub prefix: String,
+    pub prefix_role: TextRole,
+    pub label: String,
+    pub meta: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PickerKind {
+    Explain,
+    Replay,
+    Fix,
+    Theme,
+    Rewind,
+}
+
+pub(crate) struct PickerModal {
+    pub title: String,
+    pub items: Vec<PickerItem>,
+    pub selected: usize,
+    pub kind: PickerKind,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LogEntry {
+    pub level: &'static str, // "DEBUG" | "INFO" | "WARN" | "ERROR"
+    pub message: String,
 }
 
 enum BgEvent {
@@ -325,12 +439,16 @@ enum BgEvent {
         result: Result<(bool, Option<VerifiedFinding>), String>,
     },
     Rescan {
+        scope: Option<String>,
+        show_all: bool,
         result: Result<(GraphAnalysisResult, u128), String>,
     },
     Patch {
         fid: String,
-        content: String,
+        rule_id: String,
+        fallback_file: String,
         diff: Option<String>,
+        check_result: Option<(bool, String, bool, usize)>,
         note: String,
     },
     ApplyCheck {
@@ -347,7 +465,6 @@ struct TerminalGuard {
 
 static TUI_PANIC_HOOK_INIT: std::sync::Once = std::sync::Once::new();
 static TUI_UI_THREAD_ID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
-const MAX_CACHED_FILES: usize = 64;
 
 impl TerminalGuard {
     fn init() -> Result<Self> {
@@ -355,14 +472,14 @@ impl TerminalGuard {
         TUI_PANIC_HOOK_INIT.call_once(|| {
             let orig_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                // Only tear down raw mode / alternate screen if the panic occurs on the UI thread;
-                // caught panics inside background worker threads must not corrupt the active TUI.
                 if TUI_UI_THREAD_ID
                     .get()
                     .is_some_and(|id| *id == std::thread::current().id())
                 {
                     let _ = disable_raw_mode();
                     let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+                    let _ = write!(io::stdout(), "{RESET_ALL}");
+                    let _ = io::stdout().flush();
                 }
                 orig_hook(info);
             }));
@@ -378,6 +495,8 @@ impl TerminalGuard {
         let terminal = Terminal::new(backend).inspect_err(|_| {
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+            let _ = write!(io::stdout(), "{RESET_ALL}");
+            let _ = io::stdout().flush();
         })?;
         Ok(Self { terminal })
     }
@@ -392,6 +511,8 @@ impl Drop for TerminalGuard {
             LeaveAlternateScreen
         );
         let _ = self.terminal.show_cursor();
+        let _ = write!(io::stdout(), "{RESET_ALL}");
+        let _ = io::stdout().flush();
     }
 }
 
@@ -400,6 +521,7 @@ struct FilterSignature {
     filter_mode: FilterMode,
     category_filter: CategoryFilter,
     hide_baselined: bool,
+    show_heuristics: bool,
     findings_len: usize,
     verified_len: usize,
     baseline_len: usize,
@@ -412,47 +534,88 @@ pub(crate) struct TuiState {
     pub(crate) graph: GraphAnalysisResult,
     pub(crate) verified_map: HashMap<String, VerifiedFinding>,
     pub(crate) elapsed_ms: u128,
+    pub(crate) theme: TuiTheme,
+    persisted_theme: ThemeName,
+
+    // Hybrid Claude-Code Session State
+    pub(crate) screen: UiScreen,
+    pub(crate) verify_mode: VerifyMode,
+    pub(crate) session_blocks: Vec<SessionBlock>,
+    next_block_id: usize,
+    pub(crate) expanded_blocks: HashSet<usize>,
+    pub(crate) session_scroll: u16,
+    pub(crate) last_max_scroll: u16,
+    pub(crate) session_follow_bottom: bool,
+    pub(crate) last_stream_width: usize,
+    pub(crate) prompt_input: String,
+    pub(crate) prompt_cursor: usize,
+    pub(crate) prompt_history: Vec<String>,
+    history_idx: Option<usize>,
+    pub(crate) menu_selected: usize,
+    menu_touched: bool,
+    pub(crate) repo_files: Vec<String>,
+    active_scan_scope: Option<String>,
+    pub(crate) show_shortcuts: bool,
+    pub(crate) rev_search: Option<String>,
+    last_esc_at: Option<Instant>,
+    pub(crate) confirm_modal: Option<ConfirmModal>,
+    pub(crate) picker_modal: Option<PickerModal>,
+    pub(crate) watch_active: bool,
+    watch_signature: Option<Vec<(String, i64, u64)>>,
+    last_watch_poll: Instant,
+
+    // Full-Screen Triage (`smg ui` / `/findings`) State
+    pub(crate) workspace: WorkspaceTab,
+    pub(crate) detail_tab: DetailTab,
     pub(crate) selected_idx: usize,
-    selected_hop: usize,
-    source_scroll: isize,
-    zoom_source: bool,
-    queue_area: Rect,
-    list_state: ListState,
+    pub(crate) selected_hop: usize,
+    pub(crate) source_scroll: isize,
+    pub(crate) zoom_source: bool,
+    pub(crate) show_chains: bool,
+    pub(crate) chains_selected: usize,
+    pub(crate) show_heuristics: bool,
+    pub(crate) queue_area: Rect,
+    pub(crate) list_state: ListState,
     filter_mode: FilterMode,
     category_filter: CategoryFilter,
-    search_mode: bool,
-    search_query: String,
-    workspace: WorkspaceTab,
-    detail_tab: DetailTab,
-    palette_mode: bool,
-    palette_input: String,
-    palette_selected: usize,
+    pub(crate) search_mode: bool,
+    pub(crate) search_query: String,
     pub(crate) rules_selected: usize,
+    pub(crate) rules_doc_scroll: u16,
     pub(crate) wire_feed: VecDeque<String>,
     pub(crate) sandbox_scroll: usize,
     pub(crate) baseline_keys: HashSet<BaselineEntry>,
     pub(crate) hide_baselined: bool,
+    pub(crate) triage_toast: String,
+
+    // Trust Onboarding (`/trust`) State
+    pub(crate) trust_step: u8,
+    pub(crate) trust_cursor: usize,
+    pub(crate) trust_repo_config: bool,
+    trust_prev_theme: Option<ThemeName>,
+
+    // Sandbox & Cache Metadata
     pub(crate) sandbox_port: u16,
     pub(crate) sandbox_tls: bool,
     pub(crate) sandbox_cgroup_v2: bool,
     pub(crate) sandbox_mem_mb: Option<u64>,
     pub(crate) sandbox_mock_shims: bool,
     pub(crate) sandbox_has_boot_cmd: bool,
+    pub(crate) sandbox_isolated: bool,
+    unsafe_host_fallback: bool,
+
     cached_filtered_indices: Vec<usize>,
     cache_sig: Option<FilterSignature>,
-    virtual_window_start: usize,
-    cached_compound_chains_count: usize,
-    show_logs: bool,
-    show_help: bool,
-    patch_modal: Option<(String, String)>,
-    pub(crate) patch_diff: Option<String>,
-    patch_scroll: u16,
-    bg_running: Option<(String, usize)>,
+    pub(crate) virtual_window_start: usize,
+    pub(crate) cached_compound_chains_count: usize,
+    pub(crate) cached_compound_chains: Vec<CompoundAttackChain>,
+
+    pub(crate) show_help: bool,
+    pub(crate) patch_diff: Option<(String, String)>,
+    pub(crate) bg_running: Option<BgProgress>,
     bg_rx: Option<Receiver<BgEvent>>,
-    logs: VecDeque<String>,
+    pub(crate) logs: VecDeque<LogEntry>,
     file_cache: HashMap<String, Vec<String>>,
-    pub(crate) sandbox_isolated: bool,
-    last_action: String,
 }
 
 fn severity_priority(s: &str) -> u8 {
@@ -463,6 +626,51 @@ fn severity_priority(s: &str) -> u8 {
         "LOW" => 3,
         _ => 4,
     }
+}
+
+pub(crate) fn clip_right_chars(s: &str, max_chars: usize, ellipsis: &str) -> String {
+    let len = s.chars().count();
+    if len <= max_chars || max_chars == 0 {
+        return s.to_string();
+    }
+    let e_len = ellipsis.chars().count();
+    if max_chars <= e_len {
+        return ellipsis.chars().take(max_chars).collect();
+    }
+    let mut head: String = s.chars().take(max_chars - e_len).collect();
+    head.push_str(ellipsis);
+    head
+}
+
+fn collect_repo_file_list(graph: &GraphAnalysisResult, root: &Path) -> Vec<String> {
+    let mut set: HashSet<String> = HashSet::new();
+    for f in &graph.findings {
+        if !f.file.is_empty() {
+            set.insert(f.file.clone());
+        }
+        for h in &f.witness_path {
+            if !h.file.is_empty() {
+                set.insert(h.file.clone());
+            }
+        }
+    }
+    if set.len() < 12
+        && let Ok(rd) = fs::read_dir(root)
+    {
+        for ent in rd.flatten().take(32) {
+            // Only include actual files (never bare directories like `src` that shadow `src/...`)
+            if !ent.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                set.insert(name);
+            }
+        }
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort();
+    out
 }
 
 impl TuiState {
@@ -498,7 +706,7 @@ impl TuiState {
         for v in verified {
             if wire_feed.len() < MAX_WIRE_FEED {
                 wire_feed.push_back(format!(
-                    "[INIT] {} ({:?}) -> {} — {}",
+                    "{} ({:?}) -> {} - {}",
                     v.finding_id, v.status, v.entry_route, v.evidence
                 ));
             }
@@ -507,83 +715,135 @@ impl TuiState {
         Self::sort_findings(&mut graph.findings, &verified_map);
 
         let prefs = load_session_prefs(project_root);
-        let cached_compound_chains_count = compound_chains_summary(&graph.findings).len();
-        let baseline_keys = load_baseline_keys(project_root);
-        let init_msg = format!(
-            "Ready — Scanned {} files ({} sym · {} edges · {} routes) in {}ms. [/] Commands · [Ctrl+F] Search",
-            graph.parsed_files,
-            graph.symbol_count,
-            graph.edge_count,
-            graph.route_entries,
-            elapsed_ms
+        let cfg_theme = ThemeName::parse(&prefs.theme).unwrap_or(ThemeName::Ansi);
+        let theme = TuiTheme::from_process(
+            None,
+            cfg_theme,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            false,
+            false,
         );
+
+        let cached_compound_chains = compound_chains_summary(&graph.findings);
+        let cached_compound_chains_count = cached_compound_chains.len();
+        let baseline_keys = load_baseline_keys(project_root);
+        let repo_files = collect_repo_file_list(&graph, project_root);
+
         let logs = VecDeque::from([
-            init_msg.clone(),
-            format!(
-                "SMG Sandbox: {} ({} findings verified · {} baselined).",
-                if smg_sandbox::has_bwrap() {
-                    "Bubblewrap --unshare-all (PID/IPC/UTS/Net isolated)"
-                } else {
-                    "Host Loopback"
-                },
-                verified_map.len(),
-                baseline_keys.len()
-            ),
+            LogEntry {
+                level: "DEBUG",
+                message: format!(
+                    "BLAKE3 walk + graph: {} files, {} symbols, {} edges ({}ms)",
+                    graph.parsed_files, graph.symbol_count, graph.edge_count, elapsed_ms
+                ),
+            },
+            LogEntry {
+                level: "INFO",
+                message: format!(
+                    "Loaded {} findings ({} verified, {} baselined, {} chains)",
+                    graph.findings.len(),
+                    verified_map.len(),
+                    baseline_keys.len(),
+                    cached_compound_chains_count
+                ),
+            },
         ]);
+
         let mut list_state = ListState::default();
         if !graph.findings.is_empty() {
             list_state.select(Some(0));
         }
 
+        let has_bwrap = smg_sandbox::has_bwrap();
+        let term_w = crossterm::terminal::size()
+            .map(|(w, _)| w as usize)
+            .unwrap_or(80);
         let mut st = Self {
             project_root: project_root.to_path_buf(),
             canon_root,
             graph,
             verified_map,
             elapsed_ms,
+            theme,
+            persisted_theme: cfg_theme,
+            screen: UiScreen::Session,
+            verify_mode: if has_bwrap {
+                VerifyMode::SandboxBwrap
+            } else {
+                VerifyMode::StaticOnly
+            },
+            session_blocks: Vec::new(),
+            next_block_id: 1,
+            expanded_blocks: HashSet::new(),
+            session_scroll: 0,
+            last_max_scroll: 0,
+            session_follow_bottom: true,
+            last_stream_width: term_w,
+            prompt_input: String::new(),
+            prompt_cursor: 0,
+            prompt_history: vec!["scan".into(), "/findings".into(), "/doctor".into()],
+            history_idx: None,
+            menu_selected: 0,
+            menu_touched: false,
+            repo_files,
+            active_scan_scope: None,
+            show_shortcuts: false,
+            rev_search: None,
+            last_esc_at: None,
+            confirm_modal: None,
+            picker_modal: None,
+            watch_active: false,
+            watch_signature: None,
+            last_watch_poll: Instant::now(),
+            workspace: prefs.parse_workspace(),
+            detail_tab: prefs.parse_detail_tab(),
             selected_idx: 0,
             selected_hop: 0,
             source_scroll: 0,
             zoom_source: false,
+            show_chains: false,
+            chains_selected: 0,
+            show_heuristics: true,
             queue_area: Rect::default(),
             list_state,
             filter_mode: FilterMode::from_slug(&prefs.filter_mode),
             category_filter: CategoryFilter::from_slug(&prefs.category_filter),
             search_mode: false,
             search_query: String::new(),
-            workspace: prefs.parse_workspace(),
-            detail_tab: prefs.parse_detail_tab(),
-            palette_mode: false,
-            palette_input: String::new(),
-            palette_selected: 0,
             rules_selected: 0,
+            rules_doc_scroll: 0,
             wire_feed,
             sandbox_scroll: 0,
             baseline_keys,
             hide_baselined: prefs.hide_baselined,
+            triage_toast: String::new(),
+            trust_step: 0,
+            trust_cursor: 0,
+            trust_repo_config: false,
+            trust_prev_theme: None,
             sandbox_port: 39911,
             sandbox_tls: false,
             sandbox_cgroup_v2: false,
             sandbox_mem_mb: None,
             sandbox_mock_shims: false,
             sandbox_has_boot_cmd: false,
+            sandbox_isolated: has_bwrap,
+            unsafe_host_fallback: false,
             cached_filtered_indices: Vec::new(),
             cache_sig: None,
             virtual_window_start: 0,
             cached_compound_chains_count,
-            show_logs: false,
+            cached_compound_chains,
             show_help: false,
-            patch_modal: None,
             patch_diff: None,
-            patch_scroll: 0,
             bg_running: None,
             bg_rx: None,
             logs,
             file_cache: HashMap::new(),
-            sandbox_isolated: smg_sandbox::has_bwrap(),
-            last_action: init_msg,
         };
         st.refresh_filter_cache();
+        st.push_initial_scan_block();
         st
     }
 
@@ -594,6 +854,359 @@ impl TuiState {
         self.sandbox_mem_mb = cfg.sandbox_mem_mb;
         self.sandbox_mock_shims = cfg.mock_shims;
         self.sandbox_has_boot_cmd = cfg.boot_cmd.is_some();
+        self.trust_repo_config = cfg.trust_repo_config;
+        self.unsafe_host_fallback = cfg.unsafe_host_fallback;
+        if cfg.boot_cmd.is_some() {
+            self.verify_mode = VerifyMode::SandboxBwrap;
+        }
+        let ui_cfg = ShellMindGuardConfig::load_trusted_from_dir(&self.project_root, false)
+            .map(|c| c.ui)
+            .unwrap_or_default();
+        let prefs = load_session_prefs(&self.project_root);
+        let pref_theme = ThemeName::parse(&prefs.theme).unwrap_or(ui_cfg.theme);
+        // Preserve saved theme separately so one-off `--theme <X>` CLI overrides do not overwrite tui-session.json
+        self.persisted_theme = pref_theme;
+        self.theme = TuiTheme::from_process(
+            cfg.theme,
+            pref_theme,
+            cfg.color,
+            ui_cfg.color,
+            cfg.no_anim || ui_cfg.no_animation,
+            ui_cfg.ascii_warn,
+        );
+        // Rebuild initial scan block with final resolved state
+        self.session_blocks.clear();
+        self.push_initial_scan_block();
+    }
+
+    fn next_id(&mut self) -> usize {
+        let id = self.next_block_id;
+        self.next_block_id += 1;
+        id
+    }
+
+    fn push_log_entry(&mut self, level: &'static str, msg: String) {
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.triage_toast = msg.clone();
+        self.logs.push_back(LogEntry {
+            level,
+            message: msg,
+        });
+    }
+
+    fn push_wire_event(&mut self, msg: String) {
+        if self.wire_feed.len() >= MAX_WIRE_FEED {
+            self.wire_feed.pop_front();
+        }
+        self.wire_feed.push_back(msg);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tool_block(
+        &mut self,
+        icon: SessionIcon,
+        name: impl Into<String>,
+        arg: impl Into<String>,
+        meta: impl Into<String>,
+        preview: Vec<SemLine>,
+        body: Vec<SemLine>,
+        collapsible_label: impl Into<String>,
+        collapsible_lines: Vec<SemLine>,
+    ) {
+        let id = self.next_id();
+        self.session_blocks.push(SessionBlock::Tool {
+            id,
+            icon,
+            name: name.into(),
+            arg: arg.into(),
+            meta: meta.into(),
+            preview,
+            body,
+            collapsible_label: collapsible_label.into(),
+            collapsible_lines,
+        });
+        self.session_follow_bottom = true;
+    }
+
+    fn push_note_block(&mut self, line: SemLine) {
+        self.session_blocks.push(SessionBlock::Note(line));
+        self.session_follow_bottom = true;
+    }
+
+    pub(crate) fn patch_diff_for(&self, fid: &str) -> Option<&str> {
+        self.patch_diff
+            .as_ref()
+            .filter(|(owner, _)| owner == fid)
+            .map(|(_, d)| d.as_str())
+    }
+
+    pub(crate) fn filter_mode_label(&self) -> &'static str {
+        self.filter_mode.label()
+    }
+
+    pub(crate) fn category_filter_label(&self) -> &'static str {
+        self.category_filter.label()
+    }
+
+    pub(crate) fn is_filter_active(&self) -> bool {
+        self.filter_mode != FilterMode::All
+    }
+
+    pub(crate) fn is_category_active(&self) -> bool {
+        self.category_filter != CategoryFilter::All
+    }
+
+    fn prompt_char_len(&self) -> usize {
+        self.prompt_input.chars().count()
+    }
+
+    fn prompt_byte_index(&self, char_idx: usize) -> usize {
+        self.prompt_input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.prompt_input.len())
+    }
+
+    fn set_prompt_input(&mut self, text: String) {
+        self.prompt_cursor = text.chars().count();
+        self.prompt_input = text;
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    fn clear_prompt(&mut self) {
+        self.prompt_input.clear();
+        self.prompt_cursor = 0;
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    fn prompt_insert_char(&mut self, c: char) {
+        let cur = self.prompt_cursor.min(self.prompt_char_len());
+        let byte_idx = self.prompt_byte_index(cur);
+        self.prompt_input.insert(byte_idx, c);
+        self.prompt_cursor = cur + 1;
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    fn prompt_backspace(&mut self) {
+        let cur = self.prompt_cursor.min(self.prompt_char_len());
+        if cur == 0 {
+            return;
+        }
+        let start_b = self.prompt_byte_index(cur - 1);
+        let end_b = self.prompt_byte_index(cur);
+        self.prompt_input.drain(start_b..end_b);
+        self.prompt_cursor = cur - 1;
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    fn prompt_delete_forward(&mut self) {
+        let len = self.prompt_char_len();
+        let cur = self.prompt_cursor.min(len);
+        if cur >= len {
+            return;
+        }
+        let start_b = self.prompt_byte_index(cur);
+        let end_b = self.prompt_byte_index(cur + 1);
+        self.prompt_input.drain(start_b..end_b);
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    /// UTF-8-safe Ctrl+W word deletion before cursor (never panics on multi-byte whitespace like NBSP).
+    fn prompt_delete_prev_word(&mut self) {
+        let cur = self.prompt_cursor.min(self.prompt_char_len());
+        if cur == 0 {
+            return;
+        }
+        let end_b = self.prompt_byte_index(cur);
+        let before = &self.prompt_input[..end_b];
+        let trimmed = before.trim_end();
+        let cut_b = trimmed
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .unwrap_or(0);
+        self.prompt_input.drain(cut_b..end_b);
+        self.prompt_cursor = self.prompt_input[..cut_b].chars().count();
+        self.menu_selected = 0;
+        self.menu_touched = false;
+    }
+
+    pub(crate) fn blocking_count(&self) -> usize {
+        self.graph
+            .findings
+            .iter()
+            .filter(|f| {
+                let mitigated = matches!(
+                    self.verified_map.get(&f.id).map(|v| &v.status),
+                    Some(VerificationStatus::Mitigated)
+                ) || f.status == "MITIGATED";
+                !mitigated && matches!(f.severity.as_str(), "CRITICAL" | "HIGH")
+            })
+            .count()
+    }
+
+    /// Renders a calm, Slide-7-harmonized scan summary block into the session stream.
+    fn push_initial_scan_block(&mut self) {
+        self.session_blocks
+            .push(SessionBlock::UserPrompt("/scan".to_string()));
+        self.push_scan_summary_block(".", false);
+        self.session_follow_bottom = false;
+        self.session_scroll = 0;
+    }
+
+    fn push_scan_summary_block(&mut self, scope: &str, show_all: bool) {
+        let id = self.next_id();
+        let snap = ScanBlockSnapshot {
+            id,
+            scope: scope.to_string(),
+            show_all,
+            parsed_files: self.graph.parsed_files,
+            symbol_count: self.graph.symbol_count,
+            edge_count: self.graph.edge_count,
+            route_entries: self.graph.route_entries,
+            elapsed_ms: self.elapsed_ms,
+            active_domains: self.graph.active_domains.clone(),
+            chains_count: self.cached_compound_chains_count,
+            baseline_count: self.baseline_keys.len(),
+            degraded_files: self.graph.degraded_files,
+            verified_empty: self.verified_map.is_empty(),
+            findings: self.graph.findings.clone(),
+            chains: self.cached_compound_chains.clone(),
+        };
+        let first_id = snap
+            .findings
+            .iter()
+            .find(|f| show_all || f.confidence >= Confidence::Confirmed || f.status == "PROVEN")
+            .map(|f| f.id.clone());
+        self.session_blocks.push(SessionBlock::Scan(Box::new(snap)));
+        self.session_follow_bottom = true;
+        if let Some(first) = first_id {
+            self.push_note_block(SemLine::new(vec![
+                SemSpan::new("Type ", TextRole::Text),
+                SemSpan::new(first.clone(), TextRole::TextBold),
+                SemSpan::new(" to inspect, ", TextRole::Muted),
+                SemSpan::new(format!("/patch {}", first), TextRole::TextBold),
+                SemSpan::new(" to fix, or ", TextRole::Muted),
+                SemSpan::new("/findings", TextRole::TextBold),
+            ]));
+        }
+    }
+
+    /// Compact single-block Reference Board 2 `/explain <id>` right in the session stream!
+    fn push_explain_block(&mut self, query: &str) {
+        let sym = self.theme.symbols();
+        let ql = query.trim().to_ascii_lowercase();
+        let finding = self
+            .graph
+            .findings
+            .iter()
+            .find(|f| {
+                f.id.to_ascii_lowercase() == ql
+                    || f.rule_id.to_ascii_lowercase() == ql
+                    || f.id.to_ascii_lowercase().contains(&ql)
+            })
+            .cloned();
+
+        if let Some(f) = finding {
+            let ver = self.verified_map.get(&f.id).cloned();
+            let (snip_file, snip_line) = f
+                .witness_path
+                .last()
+                .map(|h| (h.file.clone(), h.line))
+                .unwrap_or_else(|| (f.file.clone(), f.line));
+            let all = self.read_lines_contained(&snip_file);
+            let mut snippet_lines = Vec::new();
+            if !all.is_empty() {
+                let target = snip_line.saturating_sub(1);
+                let start = target.saturating_sub(1);
+                let end = (target + 3).min(all.len());
+                for (i, raw) in all[start..end].iter().enumerate() {
+                    snippet_lines.push((start + i + 1, raw.clone()));
+                }
+            }
+            let fid = f.id.clone();
+            self.session_blocks
+                .push(SessionBlock::Explain(Box::new(ExplainBlockSnapshot {
+                    finding: f,
+                    verified: ver,
+                    snippet_file: snip_file,
+                    snippet_line: snip_line,
+                    snippet_lines,
+                })));
+            self.session_follow_bottom = true;
+            self.push_note_block(SemLine::new(vec![
+                SemSpan::new("Next: ", TextRole::Muted),
+                SemSpan::new(format!("/patch {}", fid), TextRole::TextBold),
+                SemSpan::new("  test fix on a copy  ", TextRole::Muted),
+                SemSpan::new(format!("/replay {}", fid), TextRole::TextBold),
+                SemSpan::new("  run sandbox proof", TextRole::Muted),
+            ]));
+        } else if let Some(doc) = find_rule_doc(query) {
+            let mut body = vec![
+                SemLine::single(format!("      {}", doc.description), TextRole::Text),
+                SemLine::default(),
+            ];
+            for l in doc.vulnerable_example.lines().take(4) {
+                let s = format!("- {}", l);
+                let role = TuiTheme::diff_line_role(&s);
+                body.push(SemLine::new(vec![
+                    SemSpan::new("      ", TextRole::Text),
+                    SemSpan::new(s, role),
+                ]));
+            }
+            for l in doc.fixed_example.lines().take(4) {
+                let s = format!("+ {}", l);
+                let role = TuiTheme::diff_line_role(&s);
+                body.push(SemLine::new(vec![
+                    SemSpan::new("      ", TextRole::Text),
+                    SemSpan::new(s, role),
+                ]));
+            }
+            body.push(SemLine::default());
+            body.push(SemLine::new(vec![
+                SemSpan::new("      Fix  ", TextRole::TextBold),
+                SemSpan::new(doc.remediation, TextRole::Text),
+            ]));
+            self.push_tool_block(
+                SessionIcon::Info,
+                "Explain",
+                doc.rule_id,
+                format!("{} {} {}", doc.severity, sym.dot, doc.layer),
+                vec![SemLine::single(doc.title, TextRole::Text)],
+                body,
+                "",
+                Vec::new(),
+            );
+        } else {
+            self.push_tool_block(
+                SessionIcon::Err,
+                "Explain",
+                query,
+                "",
+                vec![SemLine::new(vec![
+                    SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                    SemSpan::new(
+                        format!(
+                            "No finding or rule matches '{}' {} run /findings or /rules.",
+                            query, sym.dot
+                        ),
+                        TextRole::Text,
+                    ),
+                ])],
+                vec![],
+                "",
+                Vec::new(),
+            );
+        }
     }
 
     fn persist_prefs(&self) {
@@ -614,6 +1227,7 @@ impl TuiState {
             category_filter: self.category_filter.slug().to_string(),
             detail_tab: detail_tab.to_string(),
             hide_baselined: self.hide_baselined,
+            theme: self.persisted_theme.as_str().to_string(),
         };
         save_session_prefs(&self.project_root, &prefs);
     }
@@ -623,6 +1237,7 @@ impl TuiState {
             filter_mode: self.filter_mode,
             category_filter: self.category_filter,
             hide_baselined: self.hide_baselined,
+            show_heuristics: self.show_heuristics,
             findings_len: self.graph.findings.len(),
             verified_len: self.verified_map.len(),
             baseline_len: self.baseline_keys.len(),
@@ -641,12 +1256,18 @@ impl TuiState {
         } else {
             None
         };
-        let mut baseline_file_cache = std::collections::HashMap::new();
+        let mut baseline_file_cache = HashMap::new();
         self.graph
             .findings
             .iter()
             .enumerate()
             .filter(|(_, f)| {
+                if !self.show_heuristics
+                    && f.confidence == Confidence::Heuristic
+                    && f.status != "PROVEN"
+                {
+                    return false;
+                }
                 if self.hide_baselined
                     && !self.baseline_keys.is_empty()
                     && finding_matches_baseline(
@@ -719,21 +1340,6 @@ impl TuiState {
         self.source_scroll = 0;
     }
 
-    fn push_log(&mut self, msg: String) {
-        if self.logs.len() >= MAX_LOG_LINES {
-            self.logs.pop_front();
-        }
-        self.last_action = msg.clone();
-        self.logs.push_back(msg);
-    }
-
-    fn push_wire_event(&mut self, msg: String) {
-        if self.wire_feed.len() >= MAX_WIRE_FEED {
-            self.wire_feed.pop_front();
-        }
-        self.wire_feed.push_back(msg);
-    }
-
     fn filtered_findings(&self) -> Vec<&LatticeFinding> {
         let sig = self.filter_signature();
         if self.cache_sig.as_ref() == Some(&sig) {
@@ -758,7 +1364,7 @@ impl TuiState {
         Some(list[idx].clone())
     }
 
-    fn read_lines_contained(&mut self, rel_path: &str) -> Vec<String> {
+    pub(crate) fn read_lines_contained(&mut self, rel_path: &str) -> Vec<String> {
         if let Some(cached) = self.file_cache.get(rel_path) {
             return cached.clone();
         }
@@ -795,1537 +1401,6 @@ impl TuiState {
     }
 }
 
-fn truncate_left_chars(s: &str, max_chars: usize) -> String {
-    let len = s.chars().count();
-    if len <= max_chars || max_chars < 4 {
-        return s.chars().take(max_chars).collect();
-    }
-    let tail: String = s.chars().skip(len - (max_chars - 1)).collect();
-    format!("…{}", tail)
-}
-
-pub(crate) fn clip_right_chars(s: &str, max_chars: usize) -> String {
-    let len = s.chars().count();
-    if len <= max_chars || max_chars == 0 {
-        return s.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut head: String = s.chars().take(max_chars - 1).collect();
-    head.push('…');
-    head
-}
-
-fn render_ui(f: &mut Frame, state: &mut TuiState) {
-    let area = f.area();
-    let compact = area.height <= 28;
-    f.render_widget(Block::default().style(Style::default().bg(BG_CANVAS)), area);
-
-    let footer_h = if state.show_logs {
-        if compact { 6 } else { 8 }
-    } else if state.palette_mode || state.search_mode || state.bg_running.is_some() {
-        4
-    } else if compact {
-        3
-    } else {
-        4
-    };
-
-    let root_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Min(9),
-            Constraint::Length(footer_h),
-        ])
-        .split(area);
-
-    render_brand_header(f, root_chunks[0], state);
-    views::render_workspace_tab_bar(f, root_chunks[1], state);
-
-    match state.workspace {
-        WorkspaceTab::Overview => {
-            state.queue_area = Rect::default();
-            views::render_overview_workspace(f, root_chunks[2], state, compact);
-        }
-        WorkspaceTab::Findings => {
-            views::render_findings_workspace(f, root_chunks[2], state, compact);
-        }
-        WorkspaceTab::Sandbox => {
-            state.queue_area = Rect::default();
-            views::render_sandbox_workspace(f, root_chunks[2], state, compact);
-        }
-        WorkspaceTab::Rules => {
-            state.queue_area = Rect::default();
-            views::render_rules_workspace(f, root_chunks[2], state);
-        }
-    }
-
-    render_footer(f, root_chunks[3], state, compact);
-
-    if state.palette_mode {
-        views::render_slash_palette_popup(f, area, root_chunks[3].y, state);
-    }
-
-    if state.show_help {
-        render_help_modal(f, area);
-    } else if let Some((ref fid, ref prompt_txt)) = state.patch_modal {
-        render_patch_modal(
-            f,
-            area,
-            fid,
-            prompt_txt,
-            state.patch_diff.as_deref(),
-            state.patch_scroll,
-        );
-    }
-}
-
-fn render_brand_header(f: &mut Frame, area: Rect, state: &TuiState) {
-    let (proven, mitigated, suspect) = state.proof_counts();
-
-    let proven_span = if proven > 0 {
-        Span::styled(
-            format!(" ● PROVEN: {} ", proven),
-            Style::default()
-                .fg(Color::White)
-                .bg(SEM_PROVEN_RED)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(" ● PROVEN: 0 ", Style::default().fg(FG_DIM))
-    };
-
-    let suspect_span = if suspect > 0 {
-        Span::styled(
-            format!(" ◆ SUSPECT: {} ", suspect),
-            Style::default()
-                .fg(Color::Black)
-                .bg(SEM_SUSPECT_AMBER)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(" ◆ SUSPECT: 0 ", Style::default().fg(FG_DIM))
-    };
-
-    let mitigated_span = if mitigated > 0 {
-        Span::styled(
-            format!(" ✓ MITIGATED: {} ", mitigated),
-            Style::default()
-                .fg(Color::Black)
-                .bg(SEM_SAFE_GREEN)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(" ✓ MITIGATED: 0 ", Style::default().fg(FG_DIM))
-    };
-
-    let brand = if area.width < 95 {
-        " ◆ SMG · SHELLMIND "
-    } else {
-        " ◆ SMG · SHELLMIND GUARD "
-    };
-    let stats_str = format!(
-        " ({}f·{}s·{}ms) ",
-        state.graph.parsed_files, state.graph.symbol_count, state.elapsed_ms
-    );
-    let badge_w = proven_span.width() + suspect_span.width() + mitigated_span.width() + 2;
-    let fixed_w = brand.chars().count() + stats_str.chars().count() + badge_w + 8;
-    let max_path_w = (area.width as usize).saturating_sub(fixed_w).max(8);
-    let root_label = truncate_left_chars(&state.project_root.display().to_string(), max_path_w);
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            brand,
-            Style::default()
-                .fg(Color::Black)
-                .bg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
-        Span::styled(
-            root_label,
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(stats_str, Style::default().fg(FG_SECONDARY)),
-        Span::styled("│ ", Style::default().fg(BORDER_SUBTLE)),
-        proven_span,
-        Span::raw(" "),
-        suspect_span,
-        Span::raw(" "),
-        mitigated_span,
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(BORDER_SUBTLE)),
-    );
-    f.render_widget(header, area);
-}
-
-pub(crate) fn render_system_legend_card(f: &mut Frame, area: Rect, state: &TuiState) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
-        .title(Span::styled(
-            " ◆ SMG Engine Telemetry & Legend ",
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let sb_span = if state.sandbox_isolated {
-        Span::styled(
-            "● bwrap --unshare-all (Isolated)",
-            Style::default()
-                .fg(SEM_SAFE_GREEN)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            "◆ Host Loopback Fallback",
-            Style::default().fg(SEM_SUSPECT_AMBER),
-        )
-    };
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("  Sandbox : ", Style::default().fg(FG_SECONDARY)),
-            sb_span,
-        ]),
-        Line::from(vec![
-            Span::styled("  Engine  : ", Style::default().fg(FG_SECONDARY)),
-            Span::styled(
-                format!(
-                    "O(V+E) Lattice · Routes: {} · Edges: {}",
-                    state.graph.route_entries, state.graph.edge_count
-                ),
-                Style::default().fg(FG_PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Verdict : ", Style::default().fg(FG_SECONDARY)),
-            Span::styled(
-                "● PROVEN",
-                Style::default()
-                    .fg(SEM_PROVEN_RED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled("◆ SUSPECT", Style::default().fg(SEM_SUSPECT_AMBER)),
-            Span::raw("  "),
-            Span::styled("✓ MITIGATED", Style::default().fg(SEM_SAFE_GREEN)),
-        ]),
-    ];
-    if area.height >= 6 {
-        lines.push(Line::from(vec![
-            Span::styled("  Defect  : ", Style::default().fg(FG_SECONDARY)),
-            Span::styled(
-                "[CRIT · RACE]",
-                Style::default()
-                    .fg(SEM_RACE_PURPLE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Double-Spend  ", Style::default().fg(FG_SECONDARY)),
-            Span::styled(
-                "[HIGH · AUTH]",
-                Style::default()
-                    .fg(SEM_AUTH_CORAL)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Missing Auth", Style::default().fg(FG_SECONDARY)),
-        ]));
-    }
-
-    f.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-pub(crate) fn render_findings_queue(f: &mut Frame, area: Rect, state: &mut TuiState) {
-    state.refresh_filter_cache();
-    let total_findings = state.graph.findings.len();
-    let filter_label = state.filter_mode.label();
-    let filtered_count = state.cached_filtered_indices.len();
-    let sel_idx = if filtered_count == 0 {
-        0
-    } else {
-        state.selected_idx.min(filtered_count - 1)
-    };
-    let visible_items = ((area.height.saturating_sub(2)) as usize / 3).max(1) + 2;
-    let (win_start, win_end) = virtualized_window(filtered_count, sel_idx, visible_items);
-    state.virtual_window_start = win_start;
-    if filtered_count == 0 {
-        state.list_state.select(None);
-    } else {
-        *state.list_state.offset_mut() = 0;
-        state
-            .list_state
-            .select(Some(sel_idx.saturating_sub(win_start)));
-    }
-
-    let items: Vec<ListItem> = if filtered_count == 0 {
-        vec![ListItem::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  ✓ No matching vulnerabilities in current filter.",
-                Style::default()
-                    .fg(SEM_SAFE_GREEN)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        ])]
-    } else {
-        state.cached_filtered_indices[win_start..win_end]
-            .iter()
-            .enumerate()
-            .filter_map(|(offset_idx, &raw_idx)| {
-                let idx = win_start + offset_idx;
-                let item = state.graph.findings.get(raw_idx)?;
-                let is_sel = idx == sel_idx;
-                let row_bg = if is_sel { BG_CARD_SELECTED } else { BG_CANVAS };
-
-                let (verdict_icon, verdict_label, verdict_color) =
-                    match state.verified_map.get(&item.id).map(|v| &v.status) {
-                        Some(VerificationStatus::Proven) => ("●", "PROVEN", SEM_PROVEN_RED),
-                        Some(VerificationStatus::Mitigated) => ("✓", "MITIGATED", SEM_SAFE_GREEN),
-                        Some(VerificationStatus::Unbootable) => {
-                            ("✖", "UNBOOTABLE", SEM_SUSPECT_AMBER)
-                        }
-                        _ => ("◆", "SUSPECT", SEM_SUSPECT_AMBER),
-                    };
-
-                let (cat_tag, cat_color, missing_desc) = match item.missing_guard {
-                    GuardKind::TxLock => (
-                        "[CRIT · RACE]",
-                        SEM_RACE_PURPLE,
-                        "Missing: TxLock / FOR UPDATE",
-                    ),
-                    GuardKind::Auth => {
-                        ("[HIGH · AUTH]", SEM_AUTH_CORAL, "Missing: Auth Middleware")
-                    }
-                    GuardKind::SqlSanitizer => (
-                        "[CRIT · SQLI]",
-                        SEM_PROVEN_RED,
-                        "Missing: Parameterized Query",
-                    ),
-                    GuardKind::CmdSanitizer => (
-                        "[CRIT · CMDI]",
-                        SEM_PROVEN_RED,
-                        "Missing: Shell Escaping / execFile",
-                    ),
-                    GuardKind::PathSanitizer => (
-                        "[HIGH · PATH]",
-                        SEM_AUTH_CORAL,
-                        "Missing: Path Canonicalization",
-                    ),
-                    GuardKind::SsrfSanitizer => (
-                        "[HIGH · SSRF]",
-                        SEM_AUTH_CORAL,
-                        "Missing: URL Host Allowlist",
-                    ),
-                    GuardKind::XssSanitizer => (
-                        "[HIGH · XSS]",
-                        SEM_AUTH_CORAL,
-                        "Missing: HTML Sanitizer / Escaping",
-                    ),
-                    GuardKind::CsrfProtection => (
-                        "[HIGH · CSRF]",
-                        SEM_AUTH_CORAL,
-                        "Missing: Anti-CSRF Protection",
-                    ),
-                    GuardKind::OwnershipCheck => (
-                        "[HIGH · IDOR]",
-                        SEM_AUTH_CORAL,
-                        "Missing: Object Ownership Filter",
-                    ),
-                    GuardKind::SecretPolicy => (
-                        "[CRIT · SECRET]",
-                        SEM_PROVEN_RED,
-                        "Exposed Secret / Credential",
-                    ),
-                    GuardKind::ConfigPolicy => (
-                        "[HIGH · CONFIG]",
-                        SEM_SUSPECT_AMBER,
-                        "Security Misconfiguration",
-                    ),
-                    GuardKind::DependencyPolicy => (
-                        "[HIGH · DEPS]",
-                        SEM_SUSPECT_AMBER,
-                        "Vulnerable / Unpinned Dep",
-                    ),
-                    GuardKind::FrontendContract => (
-                        "[MED · FE/API]",
-                        SEM_BRAND_CYAN,
-                        "Frontend Contract / UI Bug",
-                    ),
-                    GuardKind::LockOrdering => (
-                        "[CRIT · ENGINE]",
-                        SEM_RACE_PURPLE,
-                        "Deadlock / Lock Inversion",
-                    ),
-                    GuardKind::ResourceCleanup => (
-                        "[HIGH · ENGINE]",
-                        SEM_SUSPECT_AMBER,
-                        "Unclosed Resource / Handle Leak",
-                    ),
-                    GuardKind::MemoryBounds => (
-                        "[CRIT · MEMORY]",
-                        SEM_PROVEN_RED,
-                        "Buffer Bounds / Int Overflow",
-                    ),
-                    GuardKind::MobilePolicy => (
-                        "[HIGH · MOBILE]",
-                        SEM_AUTH_CORAL,
-                        "Mobile Storage / IPC / TLS",
-                    ),
-                    GuardKind::InputValidation => (
-                        "[HIGH · FUZZ]",
-                        SEM_SUSPECT_AMBER,
-                        "Missing Input / Schema Bound",
-                    ),
-                };
-
-                let sink_hop = item.witness_path.last();
-                let sink_str = sink_hop
-                    .map(|h| {
-                        let short = h.file.rsplit('/').next().unwrap_or(&h.file);
-                        format!("{}() @ {}:{}", h.symbol, short, h.line)
-                    })
-                    .unwrap_or_else(|| "sink".into());
-
-                let cursor_str = if is_sel { "▌ " } else { "  " };
-                let cursor_color = if is_sel { SEM_BRAND_CYAN } else { BG_CANVAS };
-
-                Some(ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(
-                            cursor_str,
-                            Style::default()
-                                .fg(cursor_color)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{} {} ", verdict_icon, verdict_label),
-                            Style::default()
-                                .fg(verdict_color)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" {} ", item.id),
-                            Style::default()
-                                .fg(FG_PRIMARY)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" {}", cat_tag),
-                            Style::default()
-                                .fg(cat_color)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                " [{}]",
-                                if verdict_label == "PROVEN"
-                                    || item.confidence == Confidence::Proven
-                                {
-                                    Confidence::Proven.as_str()
-                                } else {
-                                    item.confidence.as_str()
-                                }
-                            ),
-                            Style::default()
-                                .fg(if verdict_label == "PROVEN" {
-                                    SEM_PROVEN_RED
-                                } else if item.confidence == Confidence::Confirmed {
-                                    SEM_BRAND_CYAN
-                                } else {
-                                    SEM_SUSPECT_AMBER
-                                })
-                                .bg(row_bg),
-                        ),
-                    ])
-                    .style(Style::default().bg(row_bg)),
-                    Line::from(vec![
-                        Span::styled(cursor_str, Style::default().fg(cursor_color).bg(row_bg)),
-                        Span::styled("  Route : ", Style::default().fg(FG_SECONDARY).bg(row_bg)),
-                        Span::styled(
-                            item.entry_route.clone(),
-                            Style::default().fg(FG_PRIMARY).bg(row_bg),
-                        ),
-                    ])
-                    .style(Style::default().bg(row_bg)),
-                    Line::from(vec![
-                        Span::styled(cursor_str, Style::default().fg(cursor_color).bg(row_bg)),
-                        Span::styled("  Sink  : ", Style::default().fg(FG_SECONDARY).bg(row_bg)),
-                        Span::styled(sink_str, Style::default().fg(SEM_BRAND_CYAN).bg(row_bg)),
-                        Span::styled(
-                            format!("  ({})", missing_desc),
-                            Style::default().fg(FG_SECONDARY).bg(row_bg),
-                        ),
-                    ])
-                    .style(Style::default().bg(row_bg)),
-                ]))
-            })
-            .collect()
-    };
-
-    let cat_part = if state.category_filter != CategoryFilter::All {
-        format!(" · {}", state.category_filter.label())
-    } else {
-        String::new()
-    };
-    let search_part = if !state.search_query.is_empty() {
-        format!(" · /{}", clip_right_chars(&state.search_query, 14))
-    } else {
-        String::new()
-    };
-    let chains_part = if state.cached_compound_chains_count > 0 {
-        format!(" · {} chains", state.cached_compound_chains_count)
-    } else {
-        String::new()
-    };
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(BORDER_ACTIVE))
-            .title(Span::styled(
-                format!(
-                    " ◆ SMG Queue ({}/{}) · {}{}{}{} [f/c/b] ",
-                    filtered_count,
-                    total_findings,
-                    filter_label,
-                    cat_part,
-                    search_part,
-                    chains_part,
-                ),
-                Style::default()
-                    .fg(SEM_BRAND_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
-    f.render_stateful_widget(list, area, &mut state.list_state);
-}
-
-pub(crate) fn render_pipeline_card(f: &mut Frame, area: Rect, state: &TuiState) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
-        .title(Span::styled(
-            " ◆ Cross-File Call & Guard Pipeline (←/→ or Tab to inspect hop) ",
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let lines = if let Some(cur) = state.current_finding() {
-        let total_hops = cur.witness_path.len();
-        let active_hop_idx = state.selected_hop.min(total_hops.saturating_sub(1));
-        let mut hop_spans = vec![Span::raw("  ")];
-
-        for (idx, hop) in cur.witness_path.iter().enumerate() {
-            if idx > 0 {
-                hop_spans.push(Span::styled(" ──▶ ", Style::default().fg(SEM_BRAND_CYAN)));
-            }
-            let role = if idx == 0 {
-                "ENTRY"
-            } else if idx + 1 == total_hops {
-                "SINK"
-            } else {
-                "CALL"
-            };
-            let short_file = hop.file.rsplit('/').next().unwrap_or(&hop.file);
-            let badge = format!(" [{}: {}] {}:{} ", idx + 1, role, short_file, hop.line);
-            if idx == active_hop_idx {
-                hop_spans.push(Span::styled(
-                    badge,
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(SEM_BRAND_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                hop_spans.push(Span::styled(
-                    badge,
-                    Style::default().fg(FG_PRIMARY).bg(BG_PILL_DARK),
-                ));
-            }
-        }
-
-        let hop_info = cur
-            .witness_path
-            .get(active_hop_idx)
-            .map(|h| format!("{}  ({}:{})", h.symbol, h.file, h.line))
-            .unwrap_or_default();
-
-        let (req_guard, sink_label) = match (cur.missing_guard, cur.sink_kind) {
-            (GuardKind::Auth, sk) => ("Auth Guard (requireAuth / verifyJwt)", format!("{:?}", sk)),
-            (GuardKind::TxLock, sk) => (
-                "Atomic Lock (withTransaction / SELECT ... FOR UPDATE)",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::SqlSanitizer, sk) => ("Parameterized SQL ($1 / ?)", format!("{:?}", sk)),
-            (GuardKind::CmdSanitizer, sk) => ("Safe Argv Spawn / Allowlist", format!("{:?}", sk)),
-            (GuardKind::PathSanitizer, sk) => {
-                ("Path Canonicalization + BaseDir Check", format!("{:?}", sk))
-            }
-            (GuardKind::SsrfSanitizer, sk) => ("Outbound URL Host Allowlist", format!("{:?}", sk)),
-            (GuardKind::XssSanitizer, sk) => (
-                "DOMPurify / Context-Aware HTML Escaping",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::CsrfProtection, sk) => (
-                "Anti-CSRF Token / SameSite Cookie / Bearer",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::OwnershipCheck, sk) => {
-                ("Actor / Tenant Ownership Filter", format!("{:?}", sk))
-            }
-            (GuardKind::SecretPolicy, sk) => {
-                ("Secret Vault & .gitignore Hygiene", format!("{:?}", sk))
-            }
-            (GuardKind::ConfigPolicy, sk) => {
-                ("Hardened Security Configuration", format!("{:?}", sk))
-            }
-            (GuardKind::DependencyPolicy, sk) => ("Pinned Patched Dependency", format!("{:?}", sk)),
-            (GuardKind::FrontendContract, sk) => (
-                "Matching Backend Route & Error Handling",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::LockOrdering, sk) => (
-                "Canonical Lock Hierarchy / Drop Before .await",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::ResourceCleanup, sk) => (
-                "RAII / defer / finally Resource Cleanup",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::MemoryBounds, sk) => (
-                "Bounds & Overflow Checks (checked_mul / sizeof)",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::MobilePolicy, sk) => (
-                "Keystore/Keychain, Export Permission & TLS Pinning",
-                format!("{:?}", sk),
-            ),
-            (GuardKind::InputValidation, sk) => (
-                "Strict Schema & Positive/UTF-8 Input Validation",
-                format!("{:?}", sk),
-            ),
-        };
-
-        let mut lines = vec![Line::from(hop_spans)];
-        if area.height >= 6 {
-            lines.push(Line::from(""));
-        }
-        lines.extend([
-            Line::from(vec![
-                Span::styled("  Inspecting Hop : ", Style::default().fg(FG_SECONDARY)),
-                Span::styled(
-                    hop_info,
-                    Style::default()
-                        .fg(SEM_AUTH_CORAL)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Missing Guard  : ", Style::default().fg(FG_SECONDARY)),
-                Span::styled(
-                    req_guard,
-                    Style::default()
-                        .fg(SEM_PROVEN_RED)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  │  Target Sink: {}", sink_label),
-                    Style::default().fg(FG_SECONDARY),
-                ),
-            ]),
-        ]);
-        lines
-    } else {
-        vec![Line::from(Span::styled(
-            "  Select a vulnerability from the queue to inspect its call pipeline.",
-            Style::default().fg(FG_SECONDARY),
-        ))]
-    };
-
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
-}
-
-fn highlight_code_line(line: &str, row_bg: Color) -> Vec<Span<'static>> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with('#') {
-        return vec![Span::styled(
-            line.to_string(),
-            Style::default().fg(FG_SECONDARY).bg(row_bg),
-        )];
-    }
-
-    let keywords = [
-        "import", "from", "export", "default", "async", "await", "function", "const", "let", "var",
-        "val", "fun", "return", "if", "else", "for", "while", "match", "pub", "fn", "struct",
-        "enum", "impl", "use", "def", "class", "package", "func", "public", "private", "try",
-        "catch", "throws", "unsafe", "select", "where",
-    ];
-    let security_tokens = [
-        "requireAuth",
-        "verifyJwt",
-        "withTransaction",
-        "processWithdrawal",
-        "debitBalance",
-        "creditBalanceWithTx",
-        "update_role_in_db",
-        "promote_user_role",
-        "execSync",
-        "query",
-        "queryRaw",
-        "prepare",
-        "dangerouslySetInnerHTML",
-        "Mutex",
-        "get_unchecked",
-    ];
-
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\'' || ch == '"' || ch == '`' {
-            if !current.is_empty() {
-                spans.push(Span::styled(
-                    std::mem::take(&mut current),
-                    Style::default().fg(FG_PRIMARY).bg(row_bg),
-                ));
-            }
-            let quote = ch;
-            let mut s_lit = String::from(quote);
-            i += 1;
-            while i < chars.len() {
-                let c = chars[i];
-                s_lit.push(c);
-                i += 1;
-                if c == quote {
-                    break;
-                }
-            }
-            spans.push(Span::styled(
-                s_lit,
-                Style::default().fg(SYN_STRING_BLUE).bg(row_bg),
-            ));
-            continue;
-        }
-
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            current.push(ch);
-            i += 1;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                current.push(chars[i]);
-                i += 1;
-            }
-            let word = std::mem::take(&mut current);
-            let style = if keywords.contains(&word.as_str()) {
-                Style::default()
-                    .fg(SEM_RACE_PURPLE)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else if security_tokens.contains(&word.as_str()) {
-                Style::default()
-                    .fg(SEM_AUTH_CORAL)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_PRIMARY).bg(row_bg)
-            };
-            spans.push(Span::styled(word, style));
-            continue;
-        }
-
-        current.push(ch);
-        i += 1;
-    }
-
-    if !current.is_empty() {
-        spans.push(Span::styled(
-            current,
-            Style::default().fg(FG_PRIMARY).bg(row_bg),
-        ));
-    }
-
-    spans
-}
-
-pub(crate) fn render_source_inspector(f: &mut Frame, area: Rect, state: &mut TuiState) {
-    let cur_opt = state.current_finding();
-    let hop_opt = cur_opt.as_ref().and_then(|c| {
-        let idx = state
-            .selected_hop
-            .min(c.witness_path.len().saturating_sub(1));
-        c.witness_path
-            .get(idx)
-            .cloned()
-            .map(|h| (idx, c.witness_path.len(), h))
-    });
-
-    let inner_width = area.width.saturating_sub(2) as usize;
-
-    let (title, rendered_lines) = if let Some((hop_idx, total_hops, hop)) = hop_opt {
-        let all_lines = state.read_lines_contained(&hop.file);
-        let role = if hop_idx == 0 {
-            "ENTRY ROUTE"
-        } else if hop_idx + 1 == total_hops {
-            "VULNERABLE SINK"
-        } else {
-            "CALL HOP"
-        };
-        let visible_rows = area.height.saturating_sub(2) as usize;
-        let target_idx = hop.line.saturating_sub(1);
-        let half = visible_rows / 2;
-        let base_start = target_idx.saturating_sub(half) as isize;
-        let max_start = all_lines.len().saturating_sub(visible_rows) as isize;
-        let clamped_start = (base_start + state.source_scroll).clamp(0, max_start.max(0)) as usize;
-        let scroll_badge = if state.source_scroll != 0 && !all_lines.is_empty() {
-            format!(" [L{}]", clamped_start + 1)
-        } else {
-            String::new()
-        };
-        let zoom_badge = if state.zoom_source { " [ZOOM]" } else { "" };
-        let title = format!(
-            " ◆ Source Inspector — {}:{} [Hop {}/{}: {}]{}{} ",
-            hop.file,
-            hop.line,
-            hop_idx + 1,
-            total_hops,
-            role,
-            scroll_badge,
-            zoom_badge,
-        );
-        if all_lines.is_empty() {
-            (
-                title,
-                vec![Line::from(Span::styled(
-                    "  <source unavailable>",
-                    Style::default().fg(FG_SECONDARY),
-                ))],
-            )
-        } else {
-            let start = clamped_start;
-            let end = (start + visible_rows).min(all_lines.len());
-
-            let lines: Vec<Line> = (start..end)
-                .map(|i| {
-                    let ln = i + 1;
-                    let raw_line = &all_lines[i];
-                    if ln == hop.line {
-                        let prefix = format!("▶ {:>4} │ ", ln);
-                        let suffix = format!("  ◄ [{}]", role);
-                        let avail_code = inner_width
-                            .saturating_sub(prefix.chars().count() + suffix.chars().count());
-                        let clipped_line = clip_right_chars(raw_line, avail_code);
-                        let used = prefix.chars().count()
-                            + clipped_line.chars().count()
-                            + suffix.chars().count();
-                        let pad = " ".repeat(inner_width.saturating_sub(used));
-                        let mut spans = vec![Span::styled(
-                            prefix,
-                            Style::default()
-                                .fg(SEM_PROVEN_RED)
-                                .bg(BG_VULN_LINE)
-                                .add_modifier(Modifier::BOLD),
-                        )];
-                        spans.extend(highlight_code_line(&clipped_line, BG_VULN_LINE));
-                        spans.push(Span::styled(
-                            format!("{}{}", suffix, pad),
-                            Style::default()
-                                .fg(SEM_PROVEN_RED)
-                                .bg(BG_VULN_LINE)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                        Line::from(spans).style(Style::default().bg(BG_VULN_LINE))
-                    } else {
-                        let prefix = format!("  {:>4} │ ", ln);
-                        let avail_code = inner_width.saturating_sub(prefix.chars().count());
-                        let clipped_line = clip_right_chars(raw_line, avail_code);
-                        let mut spans = vec![Span::styled(
-                            prefix,
-                            Style::default().fg(FG_DIM).bg(BG_CANVAS),
-                        )];
-                        spans.extend(highlight_code_line(&clipped_line, BG_CANVAS));
-                        Line::from(spans)
-                    }
-                })
-                .collect();
-            (title, lines)
-        }
-    } else {
-        (
-            " ◆ Source Inspector ".to_string(),
-            vec![Line::from(Span::styled(
-                "  No source hop selected.",
-                Style::default().fg(FG_SECONDARY),
-            ))],
-        )
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    f.render_widget(Paragraph::new(rendered_lines).block(block), area);
-}
-
-pub(crate) fn render_proof_and_remediation(
-    f: &mut Frame,
-    area: Rect,
-    state: &TuiState,
-    compact: bool,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
-        .title(Span::styled(
-            " ◆ SMG Sandbox Proof, Remediation & Replay ",
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let lines = if let Some(cur) = state.current_finding() {
-        let remediation = if !cur.remediation.is_empty() {
-            cur.remediation.clone()
-        } else {
-            match (cur.missing_guard, cur.sink_kind) {
-                (GuardKind::Auth, _) => format!(
-                    "Attach authentication middleware (`requireAuth` / `verifyJwt`) to `{}` before invoking downstream handlers.",
-                    cur.entry_route
-                ),
-                (GuardKind::TxLock, SinkKind::BalanceUpdate | SinkKind::PaymentMutation) => {
-                    "Wrap balance/payment mutation in an atomic DB transaction (`withTransaction` / `SELECT ... FOR UPDATE`) or enforce an idempotency key.".to_string()
-                }
-                (GuardKind::InputValidation, _) => {
-                    "Enforce strict schema types, positive numeric bounds, and valid UTF-8 / length limits on request parameters.".to_string()
-                }
-                _ => "Apply the recommended security control before deploying.".to_string(),
-            }
-        };
-
-        let mut out_lines = Vec::new();
-        if !compact {
-            out_lines.push(Line::from(vec![
-                Span::styled("  Finding : ", Style::default().fg(FG_SECONDARY)),
-                Span::styled(
-                    format!("[{} · {}] ", cur.severity, cur.rule_id),
-                    Style::default()
-                        .fg(SEM_AUTH_CORAL)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(cur.title.clone(), Style::default().fg(FG_PRIMARY)),
-            ]));
-        }
-
-        if let Some(v) = state.verified_map.get(&cur.id) {
-            let (badge_txt, badge_color) = match v.status {
-                VerificationStatus::Proven => ("● EXPLOIT PROVEN", SEM_PROVEN_RED),
-                VerificationStatus::Mitigated => ("✓ MITIGATED AT RUNTIME", SEM_SAFE_GREEN),
-                VerificationStatus::SuspectUnverified => {
-                    ("◆ SUSPECT / UNVERIFIED", SEM_SUSPECT_AMBER)
-                }
-                VerificationStatus::Unbootable => ("✖ SANDBOX UNBOOTABLE", SEM_SUSPECT_AMBER),
-            };
-            out_lines.extend([
-                Line::from(vec![
-                    Span::styled("  Proof   : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(
-                        format!("{} ", badge_txt),
-                        Style::default()
-                            .fg(badge_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("— {}", v.evidence), Style::default().fg(FG_PRIMARY)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  Fix     : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(remediation, Style::default().fg(SEM_SAFE_GREEN)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  Replay  : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(v.replay_cmd.clone(), Style::default().fg(SEM_BRAND_CYAN)),
-                ]),
-            ]);
-        } else {
-            out_lines.extend([
-                Line::from(vec![
-                    Span::styled("  Proof   : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(
-                        format!(
-                            "◆ {} STATIC LATTICE WITNESS (Press [Enter] with --boot-cmd to run isolated bwrap exploit)",
-                            cur.confidence.as_str()
-                        ),
-                        Style::default().fg(SEM_SUSPECT_AMBER),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("  Fix     : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(remediation, Style::default().fg(SEM_SAFE_GREEN)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  CLI     : ", Style::default().fg(FG_SECONDARY)),
-                    Span::styled(
-                        format!("smg replay {} {}", cur.id, state.project_root.display()),
-                        Style::default().fg(SEM_BRAND_CYAN),
-                    ),
-                ]),
-            ]);
-        }
-        out_lines
-    } else {
-        vec![Line::from("")]
-    };
-
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
-}
-
-fn key_hint(key: &'static str, label: &'static str) -> [Span<'static>; 2] {
-    [
-        Span::styled(
-            key,
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(label, Style::default().fg(FG_SECONDARY)),
-    ]
-}
-
-fn render_footer(f: &mut Frame, area: Rect, state: &TuiState, compact: bool) {
-    if state.show_logs {
-        let log_lines: Vec<Line> = state
-            .logs
-            .iter()
-            .rev()
-            .take(if compact { 3 } else { 5 })
-            .rev()
-            .map(|l| {
-                Line::from(Span::styled(
-                    format!("  • {}", l),
-                    Style::default().fg(FG_PRIMARY),
-                ))
-            })
-            .collect();
-        let log_box = Paragraph::new(log_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(SEM_BRAND_CYAN))
-                .title(" ◆ Event Log Ring-Buffer ([L] close) "),
-        );
-        f.render_widget(log_box, area);
-    } else {
-        let mut key_spans = vec![Span::raw("  ")];
-        for (k, lbl) in [
-            ("[1-4]", " View "),
-            ("[/]", " Cmd "),
-            ("[Ctrl+F]", " Search "),
-            ("[t]", " Tab "),
-            ("[z]", " Zoom "),
-            ("[j/k/g/G]", " Nav "),
-            ("[Enter]", " Replay "),
-            ("[p]", " Patch "),
-            ("[o/e]", " Edit "),
-            ("[y]", " Copy "),
-            ("[L]", " Log "),
-            ("[?]", " Help "),
-            ("[q]", " Quit"),
-        ] {
-            key_spans.extend(key_hint(k, lbl));
-        }
-        let keys_line = Line::from(key_spans);
-
-        let status_line = if state.palette_mode {
-            let mut spans = vec![
-                Span::styled(
-                    "  smg> ",
-                    Style::default()
-                        .fg(SEM_BRAND_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    state.palette_input.clone(),
-                    Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("▏", Style::default().fg(SEM_BRAND_CYAN)),
-            ];
-            if let Some(ghost) = ghost_hint_for_input(&state.palette_input) {
-                spans.push(Span::styled(ghost, Style::default().fg(FG_DIM)));
-            }
-            spans.push(Span::styled(
-                "   (Tab complete · ↑/↓ pick · Enter run · Esc cancel)",
-                Style::default().fg(FG_SECONDARY),
-            ));
-            Line::from(spans)
-        } else if state.search_mode {
-            Line::from(vec![
-                Span::styled(
-                    "  [Ctrl+F] Search : ",
-                    Style::default()
-                        .fg(SEM_BRAND_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{}▏", state.search_query),
-                    Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "   (Enter keep · Esc clear · Backspace)",
-                    Style::default().fg(FG_SECONDARY),
-                ),
-            ])
-        } else if let Some((ref task_label, tick)) = state.bg_running {
-            let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
-            Line::from(vec![
-                Span::styled(
-                    format!("  {} ", spinner),
-                    Style::default()
-                        .fg(SEM_BRAND_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(task_label.clone(), Style::default().fg(FG_PRIMARY)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled(
-                    "  smg> ",
-                    Style::default()
-                        .fg(SEM_BRAND_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(state.last_action.clone(), Style::default().fg(FG_PRIMARY)),
-            ])
-        };
-
-        let lines =
-            if compact && !state.palette_mode && !state.search_mode && state.bg_running.is_none() {
-                vec![keys_line]
-            } else {
-                vec![status_line, keys_line]
-            };
-        let active_prompt = state.palette_mode || state.search_mode;
-        let footer = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(if active_prompt {
-                    BORDER_ACTIVE
-                } else {
-                    BORDER_SUBTLE
-                })),
-        );
-        f.render_widget(footer, area);
-    }
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
-}
-
-fn render_help_modal(f: &mut Frame, area: Rect) {
-    let modal = centered_rect(78, 80, area);
-    f.render_widget(Clear, modal);
-    let lines = vec![
-        Line::from(Span::styled(
-            "SMG · SHELLMIND GUARD — Interactive Power-User Reference",
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "1. Strict Semantic Color System:",
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(vec![
-            Span::styled(
-                "   ● PROVEN (Red)     ",
-                Style::default().fg(SEM_PROVEN_RED),
-            ),
-            Span::raw("— Exploit verified inside isolated Bubblewrap (--unshare-all) sandbox."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "   ◆ SUSPECT (Amber)  ",
-                Style::default().fg(SEM_SUSPECT_AMBER),
-            ),
-            Span::raw("— Static Guard-Set Lattice witness found; runtime not yet verified."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "   ✓ MITIGATED (Green)",
-                Style::default().fg(SEM_SAFE_GREEN),
-            ),
-            Span::raw("— Blocked by runtime auth middleware or transaction lock."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "   [CRIT · RACE]      ",
-                Style::default().fg(SEM_RACE_PURPLE),
-            ),
-            Span::raw("— Missing transaction/idempotency lock before balance/payment sink."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "   [HIGH · AUTH]      ",
-                Style::default().fg(SEM_AUTH_CORAL),
-            ),
-            Span::raw("— Unauthenticated route reaching a protected DB/payment sink."),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "2. Keyboard & Mouse Shortcuts:",
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(
-            "   1 / 2 / 3 / 4                  : Switch Workspace (Overview / Findings / Sandbox / Rules)",
-        ),
-        Line::from(
-            "   /                              : Open bottom smg> Slash Command Palette + autocomplete",
-        ),
-        Line::from(
-            "   Ctrl+F                         : Instant fuzzy queue filter (ID, rule, file, route, symbol)",
-        ),
-        Line::from(
-            "   ↑/↓ / j/k / Ctrl+d/u / g/G     : Vim scroll & jump findings, wire feed, or rule catalog",
-        ),
-        Line::from("   ←/→ / h/l / Tab                : Step through Cross-File Witness Hops"),
-        Line::from(
-            "   t                              : Cycle Detail Pane (Trace+Source / Proof+Diff / Rule Docs)",
-        ),
-        Line::from("   [ / ] / \\  (or mouse wheel)    : Scroll Source Inspector / reset [\\]"),
-        Line::from("   z                              : Toggle Source Inspector full-pane zoom"),
-        Line::from(
-            "   c / f / b                      : Cycle Category [c], Status Filter [f], Net-New Baseline [b]",
-        ),
-        Line::from(
-            "   r                              : Background delta-cached live rescan (/rescan)",
-        ),
-        Line::from("   Enter                          : Background bwrap exploit replay (/replay)"),
-        Line::from(
-            "   p (then a / y / ↑↓)            : Patch Context/Diff · [a] Apply-Check · [y] Copy",
-        ),
-        Line::from(
-            "   o / e / y                      : Open in $VISUAL/$EDITOR [o/e] · Clipboard Copy [y]",
-        ),
-        Line::from("   s / /export sarif|html         : Export SARIF [s] or HTML graph report"),
-        Line::from("   L / ? / q                      : Event Log Drawer [L], Help [?], Quit [q]"),
-        Line::from(
-            "   Mouse Click / Scroll           : Click queue item or scroll queue/source panes",
-        ),
-    ];
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .style(Style::default().bg(BG_CANVAS))
-        .border_style(Style::default().fg(SEM_BRAND_CYAN))
-        .title(" ◆ Help & Semantic Color System (Press [?] or [Esc] to close) ");
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        modal,
-    );
-}
-
-pub(crate) fn style_diff_line(line: &str) -> Line<'static> {
-    if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        ))
-    } else if line.starts_with("@@") {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ))
-    } else if line.starts_with('+') {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(SEM_SAFE_GREEN),
-        ))
-    } else if line.starts_with('-') {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(SEM_PROVEN_RED),
-        ))
-    } else {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(FG_SECONDARY),
-        ))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SideBySideDiffRow {
-    left: Option<String>,
-    right: Option<String>,
-    tag: char,
-}
-
-fn build_side_by_side_diff_rows(diff: &str) -> Vec<SideBySideDiffRow> {
-    let mut rows = Vec::new();
-    let mut removed: Vec<String> = Vec::new();
-    let mut added: Vec<String> = Vec::new();
-
-    let flush_hunk =
-        |removed: &mut Vec<String>, added: &mut Vec<String>, out: &mut Vec<SideBySideDiffRow>| {
-            let pairs = removed.len().max(added.len());
-            for i in 0..pairs {
-                let l = removed.get(i).cloned();
-                let r = added.get(i).cloned();
-                let tag = match (&l, &r) {
-                    (Some(_), Some(_)) => '~',
-                    (Some(_), None) => '-',
-                    (None, Some(_)) => '+',
-                    (None, None) => ' ',
-                };
-                out.push(SideBySideDiffRow {
-                    left: l,
-                    right: r,
-                    tag,
-                });
-            }
-            removed.clear();
-            added.clear();
-        };
-
-    for raw in diff.lines() {
-        if raw.starts_with("--- ") || raw.starts_with("+++ ") {
-            flush_hunk(&mut removed, &mut added, &mut rows);
-            rows.push(SideBySideDiffRow {
-                left: Some(raw.to_string()),
-                right: Some(raw.to_string()),
-                tag: 'h',
-            });
-        } else if raw.starts_with("@@ ") {
-            flush_hunk(&mut removed, &mut added, &mut rows);
-            rows.push(SideBySideDiffRow {
-                left: Some(raw.to_string()),
-                right: Some(raw.to_string()),
-                tag: '@',
-            });
-        } else if let Some(rest) = raw.strip_prefix('-') {
-            removed.push(format!("-{}", rest));
-        } else if let Some(rest) = raw.strip_prefix('+') {
-            added.push(format!("+{}", rest));
-        } else {
-            flush_hunk(&mut removed, &mut added, &mut rows);
-            rows.push(SideBySideDiffRow {
-                left: Some(raw.to_string()),
-                right: Some(raw.to_string()),
-                tag: ' ',
-            });
-        }
-    }
-    flush_hunk(&mut removed, &mut added, &mut rows);
-    rows
-}
-
-fn render_patch_modal(
-    f: &mut Frame,
-    area: Rect,
-    fid: &str,
-    prompt_txt: &str,
-    diff_opt: Option<&str>,
-    scroll: u16,
-) {
-    let modal = centered_rect(82, 80, area);
-    f.render_widget(Clear, modal);
-
-    if let Some(diff) = diff_opt
-        && modal.width >= 110
-    {
-        let outer = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .style(Style::default().bg(BG_CANVAS))
-            .border_style(Style::default().fg(SEM_BRAND_CYAN))
-            .title(format!(
-                " ◆ SMG Patch — {} (Side-by-Side Diff · {} B, L{}, a Apply-Check) [↑/↓ scroll · y Copy · Esc/p close] ",
-                fid,
-                prompt_txt.len(),
-                scroll + 1,
-            ));
-        let inner = outer.inner(modal);
-        f.render_widget(outer, modal);
-
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(inner);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(split[0]);
-
-        let sbs_rows = build_side_by_side_diff_rows(diff);
-        let left_lines: Vec<Line> = sbs_rows
-            .iter()
-            .map(|r| match (&r.left, r.tag) {
-                (Some(t), '-' | '~') => style_diff_line(t),
-                (Some(t), '@') => style_diff_line(t),
-                (Some(t), _) => {
-                    Line::from(Span::styled(t.clone(), Style::default().fg(FG_SECONDARY)))
-                }
-                (None, _) => Line::from(Span::styled("·".to_string(), Style::default().fg(FG_DIM))),
-            })
-            .collect();
-        let right_lines: Vec<Line> = sbs_rows
-            .iter()
-            .map(|r| match (&r.right, r.tag) {
-                (Some(t), '+' | '~') => style_diff_line(t),
-                (Some(t), '@') => style_diff_line(t),
-                (Some(t), _) => {
-                    Line::from(Span::styled(t.clone(), Style::default().fg(FG_PRIMARY)))
-                }
-                (None, _) => Line::from(Span::styled("·".to_string(), Style::default().fg(FG_DIM))),
-            })
-            .collect();
-
-        f.render_widget(
-            Paragraph::new(left_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(SEM_PROVEN_RED))
-                        .title(" Original (-) "),
-                ),
-            cols[0],
-        );
-        f.render_widget(
-            Paragraph::new(right_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(SEM_SAFE_GREEN))
-                        .title(" Patched (+) "),
-                ),
-            cols[1],
-        );
-        let ctx_lines: Vec<Line> = prompt_txt
-            .lines()
-            .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(FG_PRIMARY))))
-            .collect();
-        f.render_widget(
-            Paragraph::new(ctx_lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(BORDER_SUBTLE))
-                    .title(" Witness Context (<= 2 KB) "),
-            ),
-            split[1],
-        );
-        return;
-    }
-
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(diff) = diff_opt {
-        lines.push(Line::from(Span::styled(
-            "──── AI Proposed Unified Diff (press [a] to run isolated --apply-check) ────",
-            Style::default()
-                .fg(SEM_SAFE_GREEN)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.extend(diff.lines().map(style_diff_line));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "──── Minimal Witness Context (<= 2 KB) ────",
-            Style::default()
-                .fg(SEM_BRAND_CYAN)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    lines.extend(
-        prompt_txt
-            .lines()
-            .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(FG_PRIMARY)))),
-    );
-    let mode_tag = if diff_opt.is_some() {
-        "diff + context · a Apply-Check"
-    } else {
-        "<= 2 KB context"
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .style(Style::default().bg(BG_CANVAS))
-        .border_style(Style::default().fg(SEM_BRAND_CYAN))
-        .title(format!(
-            " ◆ SMG Patch — {} ({} B, L{}, {}) [↑/↓ scroll · y Copy · Esc/p close] ",
-            fid,
-            prompt_txt.len(),
-            scroll + 1,
-            mode_tag,
-        ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(block),
-        modal,
-    );
-}
-
 fn build_probe_config(
     cfg: &ShellMindGuardConfig,
     launch_cfg: &TuiLaunchConfig,
@@ -2355,7 +1430,7 @@ fn format_finding_clipboard_summary(
         .map(|v| v.replay_cmd.clone())
         .unwrap_or_else(|| format!("smg replay {} {}", finding.id, root.display()));
     format!(
-        "[{}] {} · {}\nTitle  : {}\nSource : {}:{}\nRoute  : {}\nReplay : {}\nFix    : {}\n",
+        "[{}] {} ({})\nTitle  : {}\nSource : {}:{}\nRoute  : {}\nReplay : {}\nFix    : {}\n",
         finding.id,
         finding.severity,
         finding.rule_id,
@@ -2386,14 +1461,21 @@ fn export_report(state: &mut TuiState, fmt: &str) {
     let dir = state.project_root.join(".shellmind-guard");
     let is_symlink = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     if is_symlink(&dir) {
-        state.push_log(format!("Refused export: {} is a symlink", dir.display()));
+        state.push_log_entry(
+            "ERROR",
+            format!("Refused export: {} is a symlink", dir.display()),
+        );
         return;
     }
+    let sym = state.theme.symbols();
     match fmt {
         "html" => {
             let out = dir.join("report.html");
             if is_symlink(&out) {
-                state.push_log(format!("Refused export: {} is a symlink", out.display()));
+                state.push_log_entry(
+                    "ERROR",
+                    format!("Refused export: {} is a symlink", out.display()),
+                );
                 return;
             }
             let html = to_html_graph(
@@ -2403,144 +1485,189 @@ fn export_report(state: &mut TuiState, fmt: &str) {
             );
             match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, html)) {
                 Ok(_) => {
-                    if let Ok(mut child) = open_path_in_browser(&out) {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                    }
-                    state.push_log(format!("Opened HTML graph -> {}", out.display()));
+                    state.push_log_entry("INFO", format!("Exported HTML -> {}", out.display()));
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Export",
+                        "html",
+                        "0 ANSI bytes",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(format!("Wrote {}", out.display()), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
                 }
-                Err(e) => state.push_log(format!("HTML export error: {}", e)),
+                Err(e) => state.push_log_entry("ERROR", format!("HTML export error: {}", e)),
             }
         }
         "sarif" => {
             let out = dir.join("report.sarif");
             if is_symlink(&out) {
-                state.push_log(format!("Refused export: {} is a symlink", out.display()));
+                state.push_log_entry(
+                    "ERROR",
+                    format!("Refused export: {} is a symlink", out.display()),
+                );
                 return;
             }
             let sarif = to_sarif_json(&state.graph.findings, &verified_vec);
             match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, sarif)) {
-                Ok(_) => state.push_log(format!("Exported SARIF -> {}", out.display())),
-                Err(e) => state.push_log(format!("SARIF export error: {}", e)),
+                Ok(_) => {
+                    state.push_log_entry("INFO", format!("Exported SARIF -> {}", out.display()));
+                    state.triage_toast = format!("Exported {}", out.display());
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Export",
+                        "sarif",
+                        "SARIF 2.1.0",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(format!("Wrote {}", out.display()), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(e) => state.push_log_entry("ERROR", format!("SARIF export error: {}", e)),
             }
         }
-        other => state.push_log(format!(
-            "Unknown export format `{}` (use sarif|html).",
-            other
-        )),
+        "pr-markdown" | "pr" | "md" => {
+            let out = dir.join("pr.md");
+            if is_symlink(&out) {
+                state.push_log_entry(
+                    "ERROR",
+                    format!("Refused export: {} is a symlink", out.display()),
+                );
+                return;
+            }
+            let md = to_pr_markdown_summary(&state.graph.findings, &verified_vec);
+            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, md)) {
+                Ok(_) => {
+                    state.push_log_entry(
+                        "INFO",
+                        format!("Exported PR Markdown -> {}", out.display()),
+                    );
+                    state.triage_toast = format!("Exported {}", out.display());
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Export",
+                        "pr-markdown",
+                        "0 ANSI bytes",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(format!("Wrote {}", out.display()), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(e) => state.push_log_entry("ERROR", format!("PR Markdown export error: {}", e)),
+            }
+        }
+        "openvex" | "vex" | "cyclonedx" => {
+            let out = dir.join("vex.json");
+            if is_symlink(&out) {
+                state.push_log_entry(
+                    "ERROR",
+                    format!("Refused export: {} is a symlink", out.display()),
+                );
+                return;
+            }
+            let proj = state
+                .project_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace");
+            let vex = to_cyclonedx_vex_json(proj, &[], &state.graph.findings, &verified_vec);
+            match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, vex)) {
+                Ok(_) => {
+                    state.push_log_entry("INFO", format!("Exported VEX -> {}", out.display()));
+                    state.triage_toast = format!("Exported {}", out.display());
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Export",
+                        "openvex",
+                        "CycloneDX VEX",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(format!("Wrote {}", out.display()), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(e) => state.push_log_entry("ERROR", format!("VEX export error: {}", e)),
+            }
+        }
+        other => {
+            state.push_log_entry(
+                "WARN",
+                format!(
+                    "Unsupported export `{}` (use sarif, html, openvex, or pr-markdown).",
+                    other
+                ),
+            );
+            state.push_tool_block(
+                SessionIcon::Warn,
+                "Export",
+                other,
+                "",
+                vec![SemLine::single(
+                    "Use /export sarif | html | openvex | pr-markdown",
+                    TextRole::Muted,
+                )],
+                vec![],
+                "",
+                Vec::new(),
+            );
+        }
     }
 }
 
-fn handle_bg_events(state: &mut TuiState) {
-    let mut events = Vec::new();
-    let mut disconnected = false;
-    if let Some(rx) = &state.bg_rx {
-        loop {
-            match rx.try_recv() {
-                Ok(ev) => events.push(ev),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-    }
-    if disconnected {
-        state.bg_running = None;
-        state.bg_rx = None;
-    }
-
-    for ev in events {
-        state.bg_running = None;
-        state.bg_rx = None;
-        match ev {
-            BgEvent::Replay { fid, result } => match result {
-                Ok((_unbootable, Some(v))) => {
-                    let msg = format!("Replay {}: {:?} — {}", fid, v.status, v.evidence);
-                    state.verified_map.insert(fid.clone(), v);
-                    TuiState::sort_findings(&mut state.graph.findings, &state.verified_map);
-                    state.invalidate_filter_cache();
-                    select_finding_by_id(state, &fid);
-                    state.push_wire_event(msg.clone());
-                    state.push_log(msg);
-                }
-                Ok((_, None)) => {
-                    let msg = format!("Replay {} returned no verification result.", fid);
-                    state.push_wire_event(msg.clone());
-                    state.push_log(msg);
-                }
-                Err(e) => {
-                    let msg = format!("Replay {} FAILED: {}", fid, e);
-                    state.push_wire_event(msg.clone());
-                    state.push_log(msg);
-                }
-            },
-            BgEvent::Rescan { result } => {
-                state.file_cache.clear();
-                match result {
-                    Ok((mut graph, elapsed_ms)) => {
-                        let prev_id = state.current_finding().map(|f| f.id);
-                        TuiState::sort_findings(&mut graph.findings, &state.verified_map);
-                        state.graph = graph;
-                        state.elapsed_ms = elapsed_ms;
-                        state.invalidate_filter_cache();
-                        if let Some(id) = prev_id {
-                            select_finding_by_id(state, &id);
-                        } else {
-                            state.set_selected(0);
-                        }
-                        state.push_log(format!(
-                            "Rescan finished in {}ms — {} findings across {} files.",
-                            elapsed_ms,
-                            state.graph.findings.len(),
-                            state.graph.parsed_files
-                        ));
-                    }
-                    Err(e) => {
-                        state.push_log(format!("Rescan failed: {}", e));
-                    }
-                }
-            }
-            BgEvent::Patch {
-                fid,
-                content,
-                diff,
-                note,
-            } => {
-                state.patch_modal = Some((fid, content));
-                state.patch_diff = diff;
-                state.patch_scroll = 0;
-                state.push_log(note);
-            }
-            BgEvent::ApplyCheck {
-                fid,
-                mitigated,
-                summary,
-            } => {
-                let tag = if mitigated {
-                    "MITIGATED"
-                } else {
-                    "STILL EXPOSED"
-                };
-                let msg = format!("Apply-Check {} ({}): {}", fid, tag, summary);
-                state.push_wire_event(msg.clone());
-                state.push_log(msg);
-            }
-            BgEvent::WorkerPanic(reason) => {
-                state.push_log(format!("Background task panicked: {reason}"));
-            }
-        }
-    }
-}
-
-fn start_bg_job<F>(state: &mut TuiState, label: String, work: F)
+fn start_bg_job<F>(state: &mut TuiState, label: String, phases: Vec<(&str, bool)>, work: F)
 where
     F: FnOnce() -> BgEvent + Send + 'static,
 {
+    if let Some(ref active) = state.bg_running {
+        let running_lbl = active.label.clone();
+        let sym = state.theme.symbols();
+        state.push_tool_block(
+            SessionIcon::Warn,
+            "Busy",
+            "",
+            "",
+            vec![SemLine::new(vec![
+                SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                SemSpan::new(
+                    format!(
+                        "Task already running ({}) - press Esc to interrupt.",
+                        running_lbl
+                    ),
+                    TextRole::Text,
+                ),
+            ])],
+            vec![],
+            "",
+            Vec::new(),
+        );
+        return;
+    }
     let (tx, rx) = mpsc::channel();
-    state.bg_running = Some((label, 0));
+    state.bg_running = Some(BgProgress {
+        label,
+        tick: 0,
+        pct: 20,
+        started: Instant::now(),
+        phases: phases
+            .into_iter()
+            .map(|(s, d)| (s.to_string(), d))
+            .collect(),
+    });
     state.bg_rx = Some(rx);
     std::thread::spawn(move || {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
@@ -2561,21 +1688,45 @@ where
 
 fn spawn_bg_replay(state: &mut TuiState, launch_cfg: &TuiLaunchConfig, cur: LatticeFinding) {
     let Some(cmd) = launch_cfg.boot_cmd.clone() else {
-        state.push_log("Pass --boot-cmd <cmd> to run live sandbox replay.".into());
+        let sym = state.theme.symbols();
+        state.push_log_entry(
+            "WARN",
+            "Pass --boot-cmd <cmd> to run live sandbox replay.".into(),
+        );
+        state.push_tool_block(
+            SessionIcon::Warn,
+            "Replay",
+            cur.id.clone(),
+            "sandbox not configured",
+            vec![SemLine::new(vec![
+                SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                SemSpan::new(
+                    format!("Pass --boot-cmd \"<cmd>\" to prove {} in bwrap.", cur.id),
+                    TextRole::Text,
+                ),
+            ])],
+            vec![],
+            "",
+            Vec::new(),
+        );
         return;
     };
     let root = state.project_root.clone();
     let cfg_clone = launch_cfg.clone();
+    let trust_cfg = state.trust_repo_config || cfg_clone.trust_repo_config;
+    let unsafe_host = state.unsafe_host_fallback || cfg_clone.unsafe_host_fallback;
     let fid = cur.id.clone();
     start_bg_job(
         state,
-        format!("Running isolated bwrap replay for {}...", fid),
+        format!("Replaying {} in isolated bwrap sandbox", fid),
+        vec![
+            ("Mount bwrap", true),
+            ("Prime 12 sockets", false),
+            ("Corroborate oracles", false),
+        ],
         move || {
             let result = (|| -> Result<(bool, Option<VerifiedFinding>)> {
-                let cfg = ShellMindGuardConfig::load_trusted_from_dir(
-                    &root,
-                    cfg_clone.trust_repo_config,
-                )?;
+                let cfg = ShellMindGuardConfig::load_trusted_from_dir(&root, trust_cfg)?;
                 let eff_port = if cfg_clone.port != 39911 {
                     cfg_clone.port
                 } else {
@@ -2588,7 +1739,7 @@ fn spawn_bg_replay(state: &mut TuiState, launch_cfg: &TuiLaunchConfig, cur: Latt
                     eff_port,
                     std::slice::from_ref(&cur),
                     cfg_clone.sync_race,
-                    cfg_clone.unsafe_host_fallback,
+                    unsafe_host,
                     &probe_cfg,
                 )?;
                 Ok((unbootable, res.pop()))
@@ -2599,16 +1750,27 @@ fn spawn_bg_replay(state: &mut TuiState, launch_cfg: &TuiLaunchConfig, cur: Latt
     );
 }
 
-fn spawn_bg_rescan(state: &mut TuiState, launch_cfg: &TuiLaunchConfig) {
+fn spawn_bg_rescan(
+    state: &mut TuiState,
+    launch_cfg: &TuiLaunchConfig,
+    scope: Option<String>,
+    show_all: bool,
+) {
     let root = state.project_root.clone();
     let layers = launch_cfg.layers.clone();
     let deep = launch_cfg.deep;
     let min_conf = launch_cfg.min_confidence;
-    let trust_cfg = launch_cfg.trust_repo_config;
+    let trust_cfg = state.trust_repo_config || launch_cfg.trust_repo_config;
     let rescan_hook = launch_cfg.rescan_hook.clone();
+    let scope_clone = scope.clone();
     start_bg_job(
         state,
-        "Running background delta-cached rescan...".to_string(),
+        "Scanning workspace (BLAKE3 delta + O(V+E) lattice)".into(),
+        vec![
+            ("Read files", true),
+            ("Build graph", false),
+            ("541 rules + chains", false),
+        ],
         move || {
             let result = (|| -> Result<(GraphAnalysisResult, u128)> {
                 let t0 = Instant::now();
@@ -2633,10 +1795,26 @@ fn spawn_bg_rescan(state: &mut TuiState, launch_cfg: &TuiLaunchConfig) {
                 if let Some(mc) = min_conf {
                     graph_res.findings.retain(|f| f.confidence >= mc);
                 }
+                if let Some(ref sc) = scope_clone {
+                    let clean = sc.trim_start_matches('@').to_ascii_lowercase();
+                    if !clean.is_empty() && clean != "." {
+                        // Match sink file OR any witness hop file (entry routes, middleware, services)
+                        graph_res.findings.retain(|f| {
+                            f.file.to_ascii_lowercase().contains(&clean)
+                                || f.witness_path
+                                    .iter()
+                                    .any(|h| h.file.to_ascii_lowercase().contains(&clean))
+                        });
+                    }
+                }
                 Ok((graph_res, t0.elapsed().as_millis()))
             })()
             .map_err(|e| e.to_string());
-            BgEvent::Rescan { result }
+            BgEvent::Rescan {
+                scope,
+                show_all,
+                result,
+            }
         },
     );
 }
@@ -2648,96 +1826,96 @@ fn spawn_bg_patch(
     v_opt: Option<VerifiedFinding>,
 ) {
     let root = state.project_root.clone();
-    let trust_cfg = launch_cfg.trust_repo_config;
+    let cfg_clone = launch_cfg.clone();
+    let trust_cfg = state.trust_repo_config || launch_cfg.trust_repo_config;
+    let unsafe_host = state.unsafe_host_fallback || launch_cfg.unsafe_host_fallback;
     let fid = cur.id.clone();
+    let rule_id = cur.rule_id.clone();
+    let fallback_file = cur
+        .witness_path
+        .last()
+        .map(|h| h.file.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cur.file.clone());
     start_bg_job(
         state,
-        format!("Preparing <=2KB patch context for {}...", fid),
+        format!("Checking patch for {} on an isolated copy", fid),
+        vec![("Synthesize diff", true), ("Verify on temp copy", false)],
         move || {
-            let prompt = match build_minimal_patch_prompt(&root, &cur, v_opt.as_ref()) {
-                Ok(p) => p,
-                Err(e) => {
-                    return BgEvent::Patch {
-                        fid: fid.clone(),
-                        content: format!("Failed to build patch context: {}", e),
-                        diff: None,
-                        note: format!("Patch context error for {}: {}", fid, e),
-                    };
-                }
-            };
-            let smg_dir = root.join(".shellmind-guard");
-            let safe_fid: String = fid
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let safe_fid = if safe_fid.is_empty() {
-                "finding".to_string()
+            let prompt = build_minimal_patch_prompt(&root, &cur, v_opt.as_ref())
+                .unwrap_or_else(|e| format!("Failed to build patch context: {e}"));
+            let mut diff_out = synthesize_deterministic_codemod_diff(&root, &cur);
+            let mut note = if diff_out.is_some() {
+                format!("Deterministic patch ready for {}", fid)
             } else {
-                safe_fid
+                format!("Prepared witness context ({} B) for {}", prompt.len(), fid)
             };
-            let is_symlink =
-                |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-            let out_prompt = smg_dir.join(format!("patch_{}.prompt.txt", safe_fid));
-            if !is_symlink(&smg_dir) && !is_symlink(&out_prompt) {
-                let _ = fs::create_dir_all(&smg_dir);
-                let _ = fs::write(&out_prompt, &prompt);
+
+            if diff_out.is_none()
+                && trust_cfg
+                && let Ok(cfg) = ShellMindGuardConfig::load_trusted_from_dir(&root, trust_cfg)
+                && let Ok(provider) = provider_from_config(&cfg.ai)
+                && let Ok(Some(plan)) = generate_patch_plan(&provider, &root, &cur, v_opt.as_ref())
+            {
+                note = format!("Generated patch ({} B) for {}", plan.len(), fid);
+                diff_out = Some(plan);
             }
 
-            let mut diff_out: Option<String> = None;
-            let mut note = format!(
-                "Saved patch context ({} B) -> {}",
-                prompt.len(),
-                out_prompt.display()
-            );
-
-            if trust_cfg {
-                match ShellMindGuardConfig::load_trusted_from_dir(&root, trust_cfg)
-                    .and_then(|cfg| provider_from_config(&cfg.ai))
-                {
-                    Ok(provider) => {
-                        match generate_patch_plan(&provider, &root, &cur, v_opt.as_ref()) {
-                            Ok(Some(plan)) => {
-                                let out_diff = smg_dir.join(format!("patch_{}.diff", safe_fid));
-                                if !is_symlink(&smg_dir) && !is_symlink(&out_diff) {
-                                    let _ = fs::write(&out_diff, &plan);
-                                }
-                                note = format!(
-                                    "Generated AI diff ({} B) & context -> {} ([a] Apply-Check)",
-                                    plan.len(),
-                                    out_diff.display()
-                                );
-                                diff_out = Some(plan);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                note = format!(
-                                    "Saved context ({} B); AI diff skipped: {}",
-                                    prompt.len(),
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        note = format!(
-                            "Saved context ({} B); AI config skipped: {}",
-                            prompt.len(),
-                            e
-                        );
-                    }
+            // Automatically verify the synthesized diff against an isolated temporary copy
+            // (workspace files stay 100% untouched; temp directory is removed on drop).
+            let check_result = diff_out.as_ref().map(|raw_diff| {
+                let res = (|| -> Result<(bool, String, bool, usize)> {
+                    let cfg = ShellMindGuardConfig::load_trusted_from_dir(&root, trust_cfg)?;
+                    let eff_port = if cfg_clone.port != 39911 {
+                        cfg_clone.port
+                    } else {
+                        cfg.sandbox.loopback_port()?.unwrap_or(cfg_clone.port)
+                    };
+                    let probe_cfg = build_probe_config(&cfg, &cfg_clone);
+                    let boot_ref = if trust_cfg {
+                        cfg_clone
+                            .boot_cmd
+                            .clone()
+                            .or_else(|| cfg.sandbox.boot_cmd.clone())
+                    } else {
+                        cfg_clone.boot_cmd.clone()
+                    };
+                    let used_sandbox = boot_ref.is_some();
+                    let outcome = verify_patch_in_isolated_copy(&ApplyCheckParams {
+                        project_root: &root,
+                        cfg: &cfg,
+                        finding: &cur,
+                        raw_diff,
+                        boot_cmd: boot_ref.as_deref(),
+                        port: eff_port,
+                        sync_race: cfg_clone.sync_race,
+                        unsafe_host_fallback: unsafe_host,
+                        probe_cfg: &probe_cfg,
+                    })?;
+                    Ok((
+                        outcome.mitigated,
+                        outcome.summary,
+                        used_sandbox,
+                        cfg_clone.sync_race,
+                    ))
+                })();
+                match res {
+                    Ok(tuple) => tuple,
+                    Err(e) => (
+                        false,
+                        format!("Check error: {}", e),
+                        false,
+                        cfg_clone.sync_race,
+                    ),
                 }
-            }
+            });
 
             BgEvent::Patch {
                 fid,
-                content: prompt,
+                rule_id,
+                fallback_file,
                 diff: diff_out,
+                check_result,
                 note,
             }
         },
@@ -2752,23 +1930,27 @@ fn spawn_bg_apply_check(
 ) {
     let root = state.project_root.clone();
     let cfg_clone = launch_cfg.clone();
+    let trust_cfg = state.trust_repo_config || launch_cfg.trust_repo_config;
+    let unsafe_host = state.unsafe_host_fallback || launch_cfg.unsafe_host_fallback;
     let fid = cur.id.clone();
     start_bg_job(
         state,
-        format!("Running isolated --apply-check for {}...", fid),
+        format!("Running isolated --apply-check for {}", fid),
+        vec![
+            ("Copy workspace to temp", true),
+            ("Apply diff & re-graph", false),
+            ("Re-verify sandbox proof", false),
+        ],
         move || {
             let (mitigated, summary) = match (|| -> Result<(bool, String)> {
-                let cfg = ShellMindGuardConfig::load_trusted_from_dir(
-                    &root,
-                    cfg_clone.trust_repo_config,
-                )?;
+                let cfg = ShellMindGuardConfig::load_trusted_from_dir(&root, trust_cfg)?;
                 let eff_port = if cfg_clone.port != 39911 {
                     cfg_clone.port
                 } else {
                     cfg.sandbox.loopback_port()?.unwrap_or(cfg_clone.port)
                 };
                 let probe_cfg = build_probe_config(&cfg, &cfg_clone);
-                let boot_ref = if cfg_clone.trust_repo_config {
+                let boot_ref = if trust_cfg {
                     cfg_clone
                         .boot_cmd
                         .clone()
@@ -2784,7 +1966,7 @@ fn spawn_bg_apply_check(
                     boot_cmd: boot_ref.as_deref(),
                     port: eff_port,
                     sync_race: cfg_clone.sync_race,
-                    unsafe_host_fallback: cfg_clone.unsafe_host_fallback,
+                    unsafe_host_fallback: unsafe_host,
                     probe_cfg: &probe_cfg,
                 })?;
                 Ok((outcome.mitigated, outcome.summary))
@@ -2801,6 +1983,381 @@ fn spawn_bg_apply_check(
     );
 }
 
+fn handle_bg_events(state: &mut TuiState) {
+    let mut events = Vec::new();
+    let mut disconnected = false;
+    if let Some(rx) = &state.bg_rx {
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    if disconnected {
+        state.bg_running = None;
+        state.bg_rx = None;
+    }
+
+    let sym = state.theme.symbols();
+
+    for ev in events {
+        state.bg_running = None;
+        state.bg_rx = None;
+        match ev {
+            BgEvent::Replay { fid, result } => match result {
+                Ok((_unbootable, Some(v))) => {
+                    let is_proven = matches!(v.status, VerificationStatus::Proven);
+                    let is_mit = matches!(v.status, VerificationStatus::Mitigated);
+                    let msg = format!("Replay {}: {:?} - {}", fid, v.status, v.evidence);
+                    let evidence = v.evidence.clone();
+                    state.verified_map.insert(fid.clone(), v);
+                    TuiState::sort_findings(&mut state.graph.findings, &state.verified_map);
+                    state.invalidate_filter_cache();
+                    select_finding_by_id(state, &fid);
+                    state.push_wire_event(msg.clone());
+                    state.push_log_entry(if is_proven { "ERROR" } else { "INFO" }, msg);
+
+                    let (ico, sym_span, word) = if is_proven {
+                        (
+                            SessionIcon::Err,
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            "PROVEN",
+                        )
+                    } else if is_mit {
+                        (
+                            SessionIcon::Ok,
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            "MITIGATED",
+                        )
+                    } else {
+                        (
+                            SessionIcon::Warn,
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            "UNVERIFIED",
+                        )
+                    };
+                    state.push_tool_block(
+                        ico,
+                        "Replay",
+                        fid.clone(),
+                        "bwrap sandbox",
+                        vec![SemLine::new(vec![
+                            sym_span,
+                            SemSpan::new(word, TextRole::TextBold),
+                            SemSpan::new(format!("  {}", evidence), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                    state.push_note_block(SemLine::new(vec![
+                        SemSpan::new("Next: ", TextRole::Muted),
+                        SemSpan::new(format!("/patch {}", fid), TextRole::TextBold),
+                        SemSpan::new("  test fix on a copy", TextRole::Muted),
+                    ]));
+                }
+                Ok((_, None)) => {
+                    let msg = format!("Replay {} returned no verification result.", fid);
+                    state.push_log_entry("WARN", msg.clone());
+                    state.push_tool_block(
+                        SessionIcon::Warn,
+                        "Replay",
+                        fid,
+                        "no oracle match",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            SemSpan::new(msg, TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(e) => {
+                    state.push_log_entry("ERROR", format!("Replay {} failed: {}", fid, e));
+                    state.push_tool_block(
+                        SessionIcon::Err,
+                        "Replay",
+                        fid,
+                        "sandbox error",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            SemSpan::new(e, TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+            },
+            BgEvent::Rescan {
+                scope,
+                show_all,
+                result,
+            } => {
+                state.file_cache.clear();
+                match result {
+                    Ok((mut graph, elapsed_ms)) => {
+                        let prev_ids: HashSet<String> =
+                            state.graph.findings.iter().map(|f| f.id.clone()).collect();
+                        let new_ids: HashSet<String> =
+                            graph.findings.iter().map(|f| f.id.clone()).collect();
+                        let added = new_ids.difference(&prev_ids).count();
+                        let resolved = prev_ids.difference(&new_ids).count();
+
+                        let prev_sel = state.current_finding().map(|f| f.id);
+                        TuiState::sort_findings(&mut graph.findings, &state.verified_map);
+                        state.graph = graph;
+                        state.elapsed_ms = elapsed_ms;
+                        state.active_scan_scope = scope.clone().filter(|s| s != ".");
+                        state.cached_compound_chains =
+                            compound_chains_summary(&state.graph.findings);
+                        state.cached_compound_chains_count = state.cached_compound_chains.len();
+                        if state.chains_selected >= state.cached_compound_chains_count {
+                            state.chains_selected = 0;
+                        }
+                        state.repo_files =
+                            collect_repo_file_list(&state.graph, &state.project_root);
+                        state.invalidate_filter_cache();
+                        if let Some(id) = prev_sel {
+                            select_finding_by_id(state, &id);
+                        } else {
+                            state.set_selected(0);
+                        }
+                        state.push_log_entry(
+                            "INFO",
+                            format!(
+                                "Rescan finished in {}ms (+{} new, -{} resolved)",
+                                elapsed_ms, added, resolved
+                            ),
+                        );
+                        let sc = scope.unwrap_or_else(|| ".".to_string());
+                        state.push_scan_summary_block(&sc, show_all);
+                    }
+                    Err(e) => {
+                        state.push_log_entry("ERROR", format!("Rescan failed: {}", e));
+                        state.push_tool_block(
+                            SessionIcon::Err,
+                            "Scan",
+                            scope.unwrap_or_else(|| ".".to_string()),
+                            "error",
+                            vec![SemLine::new(vec![
+                                SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                                SemSpan::new(e, TextRole::Text),
+                            ])],
+                            vec![],
+                            "",
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            BgEvent::Patch {
+                fid,
+                rule_id,
+                fallback_file,
+                diff,
+                check_result,
+                note,
+            } => {
+                state.patch_diff = diff.clone().map(|d| (fid.clone(), d));
+                state.push_log_entry("INFO", note);
+                if let Some(ref d) = diff {
+                    let display_file = views::extract_diff_display_file(d, &fallback_file);
+                    let file_lines = state.read_lines_contained(&display_file);
+                    state.session_blocks.push(SessionBlock::PatchDiff {
+                        fallback_file: display_file,
+                        file_lines,
+                        raw_diff: d.clone(),
+                    });
+                    state.session_follow_bottom = true;
+
+                    if let Some((mitigated, summary, used_sandbox, sync_race)) = check_result {
+                        let tag = if mitigated {
+                            "MITIGATED"
+                        } else {
+                            "STILL EXPOSED"
+                        };
+                        let log_msg = format!("Check {} ({}): {}", fid, tag, summary);
+                        state.push_wire_event(log_msg.clone());
+                        state.push_log_entry(if mitigated { "INFO" } else { "WARN" }, log_msg);
+
+                        let check_arg = if used_sandbox {
+                            format!("same {} requests against the copy", sync_race)
+                        } else {
+                            "syntax + graph lattice against the copy".to_string()
+                        };
+                        let verdict_line = if mitigated {
+                            let detail = if used_sandbox {
+                                summary
+                            } else {
+                                "syntax valid, finding eliminated".to_string()
+                            };
+                            SemLine::new(vec![
+                                SemSpan::new(format!("{} MITIGATED", sym.ok), TextRole::Success),
+                                SemSpan::new(format!("  {}", detail), TextRole::Text),
+                            ])
+                        } else {
+                            SemLine::new(vec![
+                                SemSpan::new(
+                                    format!("{} STILL EXPOSED", sym.err),
+                                    TextRole::Danger,
+                                ),
+                                SemSpan::new(format!("  {}", summary), TextRole::Text),
+                            ])
+                        };
+                        let not_checked_txt = if used_sandbox {
+                            "Not checked: your tests, other callers"
+                        } else {
+                            "Not checked: your tests, other callers, runtime replay (--boot-cmd)"
+                        };
+                        let check_body = vec![SemLine::new(vec![
+                            SemSpan::new("      ", TextRole::Text),
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            SemSpan::new(not_checked_txt, TextRole::Text),
+                        ])];
+                        state.push_tool_block(
+                            if mitigated {
+                                SessionIcon::Ok
+                            } else {
+                                SessionIcon::Err
+                            },
+                            "Check",
+                            check_arg,
+                            "",
+                            vec![verdict_line],
+                            check_body,
+                            "",
+                            Vec::new(),
+                        );
+                    }
+
+                    state.push_note_block(SemLine::new(vec![
+                        SemSpan::new("Your files are unchanged. ", TextRole::Text),
+                        SemSpan::new("/patch save", TextRole::TextBold),
+                        SemSpan::new("  writes fix.diff", TextRole::Muted),
+                    ]));
+                } else {
+                    let mut body = Vec::new();
+                    if let Some(doc) = find_rule_doc(&rule_id) {
+                        for l in doc.vulnerable_example.lines().take(4) {
+                            let s = format!("- {}", l);
+                            let role = TuiTheme::diff_line_role(&s);
+                            body.push(SemLine::new(vec![
+                                SemSpan::new("      ", TextRole::Text),
+                                SemSpan::new(s, role),
+                            ]));
+                        }
+                        for l in doc.fixed_example.lines().take(4) {
+                            let s = format!("+ {}", l);
+                            let role = TuiTheme::diff_line_role(&s);
+                            body.push(SemLine::new(vec![
+                                SemSpan::new("      ", TextRole::Text),
+                                SemSpan::new(s, role),
+                            ]));
+                        }
+                    }
+                    body.push(SemLine::new(vec![
+                        SemSpan::new("      ", TextRole::Text),
+                        SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                        SemSpan::new(
+                            "Not checked: manual edit needed for this rule",
+                            TextRole::Text,
+                        ),
+                    ]));
+                    state.push_tool_block(
+                        SessionIcon::Warn,
+                        "Patch",
+                        fallback_file,
+                        "pattern preview",
+                        vec![SemLine::single(
+                            format!("No automatic codemod for {} (witness ready)", rule_id),
+                            TextRole::Text,
+                        )],
+                        body,
+                        "",
+                        Vec::new(),
+                    );
+                    state.push_note_block(SemLine::single(
+                        "Your files are unchanged.",
+                        TextRole::Text,
+                    ));
+                }
+            }
+            BgEvent::ApplyCheck {
+                fid,
+                mitigated,
+                summary,
+            } => {
+                let tag = if mitigated {
+                    "MITIGATED"
+                } else {
+                    "STILL EXPOSED"
+                };
+                let msg = format!("Check {} ({}): {}", fid, tag, summary);
+                state.push_wire_event(msg.clone());
+                state.push_log_entry(if mitigated { "INFO" } else { "WARN" }, msg);
+                let verdict_line = if mitigated {
+                    SemLine::new(vec![
+                        SemSpan::new(format!("{} MITIGATED", sym.ok), TextRole::Success),
+                        SemSpan::new(format!("  {}", summary), TextRole::Text),
+                    ])
+                } else {
+                    SemLine::new(vec![
+                        SemSpan::new(format!("{} STILL EXPOSED", sym.err), TextRole::Danger),
+                        SemSpan::new(format!("  {}", summary), TextRole::Text),
+                    ])
+                };
+                state.push_tool_block(
+                    if mitigated {
+                        SessionIcon::Ok
+                    } else {
+                        SessionIcon::Err
+                    },
+                    "Check",
+                    format!("{} against the copy", fid),
+                    "",
+                    vec![verdict_line],
+                    vec![SemLine::new(vec![
+                        SemSpan::new("      ", TextRole::Text),
+                        SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                        SemSpan::new("Not checked: your tests, other callers", TextRole::Text),
+                    ])],
+                    "",
+                    Vec::new(),
+                );
+                state.push_note_block(SemLine::new(vec![
+                    SemSpan::new("Your files are unchanged. ", TextRole::Text),
+                    SemSpan::new("/patch save", TextRole::TextBold),
+                    SemSpan::new("  writes fix.diff", TextRole::Muted),
+                ]));
+            }
+            BgEvent::WorkerPanic(reason) => {
+                let msg = format!("Background worker panicked: {reason}");
+                state.push_log_entry("ERROR", msg.clone());
+                state.push_tool_block(
+                    SessionIcon::Err,
+                    "Worker",
+                    "panic",
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                        SemSpan::new(msg, TextRole::Text),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+            }
+        }
+    }
+}
+
 fn launch_editor_for_hop(
     guard: &mut TerminalGuard,
     state: &mut TuiState,
@@ -2808,18 +2365,18 @@ fn launch_editor_for_hop(
     line: usize,
 ) {
     let Some(ref root) = state.canon_root else {
-        state.push_log("Cannot resolve workspace root for editor.".into());
+        state.push_log_entry("WARN", "Cannot resolve workspace root for editor.".into());
         return;
     };
     let Ok(abs_file) = fs::canonicalize(root.join(rel_file)) else {
-        state.push_log(format!("File not found on disk: {}", rel_file));
+        state.push_log_entry("WARN", format!("File not found on disk: {}", rel_file));
         return;
     };
     if !abs_file.starts_with(root) {
-        state.push_log(format!(
-            "Blocked opening path outside project: {}",
-            rel_file
-        ));
+        state.push_log_entry(
+            "ERROR",
+            format!("Blocked opening path outside project: {}", rel_file),
+        );
         return;
     }
 
@@ -2878,18 +2435,15 @@ fn launch_editor_for_hop(
     match run_res {
         Ok(st) if st.success() => {
             state.file_cache.remove(rel_file);
-            state.push_log(format!("Closed editor for {}:{}", rel_file, line));
+            state.push_log_entry("INFO", format!("Closed editor for {}:{}", rel_file, line));
         }
-        Ok(st) => state.push_log(format!("Editor exited with status {}", st)),
-        Err(e) => state.push_log(format!("Failed to launch '{}': {}", bin, e)),
+        Ok(st) => state.push_log_entry("WARN", format!("Editor exited with status {}", st)),
+        Err(e) => state.push_log_entry("ERROR", format!("Failed to launch '{}': {}", bin, e)),
     }
 }
 
-fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
-    col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
-}
-
 fn copy_current_finding(state: &mut TuiState) {
+    let sym = state.theme.symbols();
     if let Some(cur) = state.current_finding() {
         let summary = format_finding_clipboard_summary(
             &cur,
@@ -2897,15 +2451,70 @@ fn copy_current_finding(state: &mut TuiState) {
             &state.project_root,
         );
         match copy_clipboard(&summary) {
-            Ok(method) => state.push_log(format!("Copied {} details via {}.", cur.id, method)),
-            Err(e) => state.push_log(format!("Clipboard copy failed: {}", e)),
+            Ok(method) => {
+                state.push_log_entry("INFO", format!("Copied {} via {}.", cur.id, method));
+                state.triage_toast = format!("Copied {} via {}", cur.id, method);
+                if state.screen == UiScreen::Session {
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Copy",
+                        cur.id.clone(),
+                        method,
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(
+                                format!("Copied {} summary via {}", cur.id, method),
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+            }
+            Err(e) => {
+                state.push_log_entry("ERROR", format!("Clipboard copy failed: {}", e));
+                state.triage_toast = format!("Clipboard copy failed: {}", e);
+                if state.screen == UiScreen::Session {
+                    state.push_tool_block(
+                        SessionIcon::Err,
+                        "Copy",
+                        cur.id,
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            SemSpan::new(format!("Clipboard copy failed: {}", e), TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+            }
         }
     } else {
-        state.push_log("No finding selected to copy.".into());
+        state.push_log_entry("WARN", "No finding selected to copy.".into());
+        if state.screen == UiScreen::Session {
+            state.push_tool_block(
+                SessionIcon::Warn,
+                "Copy",
+                "",
+                "",
+                vec![SemLine::new(vec![
+                    SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                    SemSpan::new("No finding available to copy.", TextRole::Text),
+                ])],
+                vec![],
+                "",
+                Vec::new(),
+            );
+        }
     }
 }
 
 fn edit_current_finding(guard: &mut TerminalGuard, state: &mut TuiState) {
+    let sym = state.theme.symbols();
     if let Some(cur) = state.current_finding() {
         let (file, line) = cur
             .witness_path
@@ -2918,12 +2527,72 @@ fn edit_current_finding(guard: &mut TerminalGuard, state: &mut TuiState) {
             .unwrap_or_else(|| (cur.file.clone(), cur.line));
         launch_editor_for_hop(guard, state, &file, line);
     } else {
-        state.push_log("No finding selected to edit.".into());
+        state.push_log_entry("WARN", "No finding selected to edit.".into());
+        if state.screen == UiScreen::Session {
+            state.push_tool_block(
+                SessionIcon::Warn,
+                "Edit",
+                "",
+                "",
+                vec![SemLine::new(vec![
+                    SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                    SemSpan::new("No finding selected to open in $EDITOR.", TextRole::Text),
+                ])],
+                vec![],
+                "",
+                Vec::new(),
+            );
+        }
+    }
+}
+
+fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
+    col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+fn sync_finding_to_selected_chain(state: &mut TuiState) {
+    let Some(ch) = state
+        .cached_compound_chains
+        .get(state.chains_selected)
+        .cloned()
+    else {
+        return;
+    };
+    state.refresh_filter_cache();
+    if let Some(pos) = state.cached_filtered_indices.iter().position(|&idx| {
+        state
+            .graph
+            .findings
+            .get(idx)
+            .is_some_and(|f| f.rule_id == ch.rule_a || f.rule_id == ch.rule_b)
+    }) {
+        state.set_selected(pos);
     }
 }
 
 fn step_workspace_selection(state: &mut TuiState, delta: isize, jump: Option<bool>) {
     match state.workspace {
+        WorkspaceTab::Findings if state.show_chains => {
+            let len = state.cached_compound_chains.len();
+            if len == 0 {
+                return;
+            }
+            state.chains_selected = match jump {
+                Some(false) => 0,
+                Some(true) => len - 1,
+                None if delta == 1 => (state.chains_selected + 1) % len,
+                None if delta == -1 => {
+                    if state.chains_selected == 0 {
+                        len - 1
+                    } else {
+                        state.chains_selected - 1
+                    }
+                }
+                None if delta > 0 => (state.chains_selected + delta as usize).min(len - 1),
+                None => state.chains_selected.saturating_sub((-delta) as usize),
+            };
+            sync_finding_to_selected_chain(state);
+        }
         WorkspaceTab::Findings => {
             let len = state.filtered_len_mut();
             if len == 0 {
@@ -2956,6 +2625,7 @@ fn step_workspace_selection(state: &mut TuiState, delta: isize, jump: Option<boo
                 None if delta >= 0 => (state.rules_selected + delta as usize).min(len - 1),
                 None => state.rules_selected.saturating_sub((-delta) as usize),
             };
+            state.rules_doc_scroll = 0;
         }
         WorkspaceTab::Sandbox => {
             let len = state.wire_feed.len().max(1);
@@ -2970,143 +2640,1107 @@ fn step_workspace_selection(state: &mut TuiState, delta: isize, jump: Option<boo
     }
 }
 
+fn validate_safe_patch_save_rel(raw: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err("Invalid output path.".into());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.chars().nth(1) == Some(':')
+    {
+        return Err("Output path must be relative to the workspace root.".into());
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let low = seg.to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    ".git" | ".env" | ".shellmind-guard" | ".shellmind-guard.toml"
+                ) || low.starts_with(".env.")
+                {
+                    return Err(format!(
+                        "Refusing to write patch inside protected path '{}'.",
+                        trimmed
+                    ));
+                }
+                out.push(seg);
+            }
+            Component::CurDir => {}
+            _ => return Err("Refusing path traversal outside workspace.".into()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err("Empty output filename.".into());
+    }
+    Ok(out)
+}
+
+fn write_patch_diff_confined(root: &Path, rel_path: &Path, diff: &str) -> Result<usize, String> {
+    let canon_root = fs::canonicalize(root).map_err(|e| format!("Workspace root error: {e}"))?;
+    let mut cur = canon_root.clone();
+    for comp in rel_path.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write through symlink '{}'.",
+                    rel_path.display()
+                ));
+            }
+            if let Ok(c) = fs::canonicalize(&cur)
+                && !c.starts_with(&canon_root)
+            {
+                return Err("Target path escapes workspace root.".into());
+            }
+        }
+    }
+    if let Some(parent) = cur.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent directory: {e}"))?;
+    }
+    fs::write(&cur, diff).map_err(|e| format!("Failed writing {}: {e}", rel_path.display()))?;
+    Ok(diff.len())
+}
+
+fn open_finding_picker(state: &mut TuiState, title: &str, kind: PickerKind) {
+    let items: Vec<PickerItem> = state
+        .graph
+        .findings
+        .iter()
+        .take(24)
+        .map(|f| PickerItem {
+            prefix: f.severity.chars().take(4).collect(),
+            prefix_role: TuiTheme::severity_role(&f.severity),
+            label: clip_right_chars(
+                &smg_report::redact_secrets_in_text(&f.title),
+                46,
+                state.theme.symbols().ellipsis,
+            ),
+            meta: f.id.clone(),
+            value: f.id.clone(),
+        })
+        .collect();
+    if items.is_empty() {
+        state.push_tool_block(
+            SessionIcon::Ok,
+            "Picker",
+            "",
+            "",
+            vec![SemLine::single(
+                "No active findings to pick.",
+                TextRole::Muted,
+            )],
+            vec![],
+            "",
+            Vec::new(),
+        );
+        return;
+    }
+    state.picker_modal = Some(PickerModal {
+        title: title.to_string(),
+        items,
+        selected: 0,
+        kind,
+    });
+}
+
 fn execute_slash_action(
     action: SlashAction,
     guard: &mut TerminalGuard,
     state: &mut TuiState,
     launch_cfg: &TuiLaunchConfig,
 ) -> bool {
+    let sym = state.theme.symbols();
+
     match action {
-        SlashAction::Workspace(tab) => {
-            state.workspace = tab;
-            state.persist_prefs();
-            state.push_log(format!("Switched to Workspace [{}].", tab.label()));
-        }
-        SlashAction::FilterQuery(q) => {
-            state.workspace = WorkspaceTab::Findings;
-            state.search_query = q;
-            state.invalidate_filter_cache();
-            state.set_selected(0);
-            let cnt = state.filtered_len_mut();
-            state.push_log(format!("Filter applied ({} matching findings).", cnt));
-        }
-        SlashAction::CategoryLayer(arg) => {
-            if let Some(cat) = CategoryFilter::from_slug_strict(&arg) {
-                state.workspace = WorkspaceTab::Findings;
-                state.category_filter = cat;
-                state.invalidate_filter_cache();
-                state.set_selected(0);
-                state.persist_prefs();
-                state.push_log(format!("Category layer: {}", cat.label()));
+        SlashAction::Scan(arg) => {
+            let show_all = arg.contains("--all");
+            let scope = arg
+                .split_whitespace()
+                .find(|w| w.starts_with('@'))
+                .map(|s| s.to_string());
+            if arg.contains("--unsafe-host-fallback") {
+                state.confirm_modal = Some(ConfirmModal {
+                    danger_verb: None,
+                    warn_prefix: true,
+                    title: "UNSANDBOXED - run repository code directly on host?".into(),
+                    lines: vec![
+                        "Flag: --unsafe-host-fallback executes repository code without bwrap isolation.".into(),
+                        "Affects: 1 host process on 127.0.0.1. Non-interactive CI requires --yes.".into(),
+                    ],
+                    options: vec![
+                        "No, abort (keep sandbox)".into(),
+                        "Yes, run unsandboxed".into(),
+                    ],
+                    selected: 0,
+                    kind: ConfirmKind::UnsafeHostFallback { scope, show_all },
+                });
+            } else if show_all && scope.is_none() && state.active_scan_scope.is_none() {
+                state.push_scan_summary_block(". --all", true);
             } else {
-                state.push_log(format!(
-                    "Unknown layer `{}` (expected all|auth|race|inj|sec|deps|eng|mob|fe).",
-                    arg
-                ));
-            }
-        }
-        SlashAction::FilterStatus(status) => {
-            state.workspace = WorkspaceTab::Findings;
-            state.filter_mode = match status {
-                "proven" => FilterMode::ProvenOnly,
-                "confirmed" => FilterMode::ConfirmedOrProven,
-                "critical" => FilterMode::CriticalOnly,
-                _ => FilterMode::All,
-            };
-            state.invalidate_filter_cache();
-            state.set_selected(0);
-            state.persist_prefs();
-            state.push_log(format!("Status filter: {}", state.filter_mode.label()));
-        }
-        SlashAction::ReplaySelected => {
-            if state.bg_running.is_some() {
-                state.push_log("Background job already running...".into());
-            } else if let Some(cur) = state.current_finding() {
-                state.push_wire_event(format!("[QUEUE] Starting bwrap replay for {}...", cur.id));
-                spawn_bg_replay(state, launch_cfg, cur);
+                spawn_bg_rescan(state, launch_cfg, scope, show_all);
             }
         }
         SlashAction::Rescan => {
-            if state.bg_running.is_some() {
-                state.push_log("Background job already running...".into());
+            spawn_bg_rescan(state, launch_cfg, None, false);
+        }
+        SlashAction::OpenTriage(tab) | SlashAction::Workspace(tab) => {
+            state.workspace = tab;
+            state.screen = UiScreen::Triage;
+            state.persist_prefs();
+        }
+        SlashAction::OpenTrust => {
+            state.trust_step = 0;
+            state.trust_cursor = 0;
+            state.trust_prev_theme = Some(state.theme.inner.name);
+            state.screen = UiScreen::Trust;
+        }
+        SlashAction::Explain(q) => {
+            if q.is_empty() {
+                open_finding_picker(state, "Select finding to explain", PickerKind::Explain);
             } else {
-                spawn_bg_rescan(state, launch_cfg);
+                state.push_explain_block(&q);
             }
         }
-        SlashAction::PatchSelected => {
-            if state.bg_running.is_some() {
-                state.push_log("Background job already running...".into());
-            } else if let Some(cur) = state.current_finding() {
-                let v_opt = state.verified_map.get(&cur.id).cloned();
-                spawn_bg_patch(state, launch_cfg, cur, v_opt);
+        SlashAction::Replay(q) => {
+            let found = state
+                .graph
+                .findings
+                .iter()
+                .find(|f| f.id.eq_ignore_ascii_case(&q) || f.rule_id.eq_ignore_ascii_case(&q))
+                .cloned();
+            if let Some(cur) = found {
+                spawn_bg_replay(state, launch_cfg, cur);
+            } else {
+                open_finding_picker(
+                    state,
+                    "Select finding to replay in bwrap",
+                    PickerKind::Replay,
+                );
+            }
+        }
+        SlashAction::ReplaySelected => {
+            if state.screen == UiScreen::Triage {
+                if let Some(cur) = state.current_finding() {
+                    spawn_bg_replay(state, launch_cfg, cur);
+                }
+            } else {
+                open_finding_picker(
+                    state,
+                    "Select finding to replay in bwrap",
+                    PickerKind::Replay,
+                );
+            }
+        }
+        SlashAction::Fix(q) => {
+            let target = if q.is_empty() {
+                None
+            } else {
+                state
+                    .graph
+                    .findings
+                    .iter()
+                    .find(|f| f.id.eq_ignore_ascii_case(&q) || f.rule_id.eq_ignore_ascii_case(&q))
+                    .cloned()
+            };
+            if let Some(cur) = target {
+                let v = state.verified_map.get(&cur.id).cloned();
+                spawn_bg_patch(state, launch_cfg, cur, v);
+            } else if q.is_empty() {
+                open_finding_picker(state, "Select finding to patch on a copy", PickerKind::Fix);
+            } else {
+                state.push_tool_block(
+                    SessionIcon::Err,
+                    "Patch",
+                    q,
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                        SemSpan::new(
+                            "Finding not found. Run /findings to pick one.",
+                            TextRole::Text,
+                        ),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+            }
+        }
+        SlashAction::PatchSave(raw_target) => {
+            let Some((_, diff)) = state.patch_diff.clone() else {
+                state.push_tool_block(
+                    SessionIcon::Warn,
+                    "Save",
+                    raw_target,
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                        SemSpan::new(
+                            "No active patch yet. Run /patch <ID> first.",
+                            TextRole::Text,
+                        ),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                return false;
+            };
+            let rel_path = match validate_safe_patch_save_rel(&raw_target) {
+                Ok(p) => p,
+                Err(msg) => {
+                    state.push_tool_block(
+                        SessionIcon::Err,
+                        "Save",
+                        raw_target,
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            SemSpan::new(msg, TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                    return false;
+                }
+            };
+            let target_abs = state.project_root.join(&rel_path);
+            let rel_disp = rel_path.display().to_string();
+            if fs::symlink_metadata(&target_abs).is_ok() {
+                state.confirm_modal = Some(ConfirmModal {
+                    danger_verb: Some("Overwrite".into()),
+                    warn_prefix: false,
+                    title: format!("{}?", rel_disp),
+                    lines: vec![
+                        format!(
+                            "Affects: 1 file ({}) already exists in workspace.",
+                            rel_disp
+                        ),
+                        "Writes the active unified diff (0 ANSI bytes).".into(),
+                    ],
+                    options: vec![
+                        "No, keep existing file".into(),
+                        format!("Yes, overwrite {}", rel_disp),
+                    ],
+                    selected: 0,
+                    kind: ConfirmKind::OverwritePatchFile {
+                        rel_path: rel_disp,
+                        diff,
+                    },
+                });
+            } else {
+                match write_patch_diff_confined(&state.project_root, &rel_path, &diff) {
+                    Ok(bytes) => {
+                        state.push_log_entry(
+                            "INFO",
+                            format!("Saved patch to {} ({} B)", rel_disp, bytes),
+                        );
+                        state.push_tool_block(
+                            SessionIcon::Ok,
+                            "Save",
+                            rel_disp.clone(),
+                            "0 ANSI bytes",
+                            vec![SemLine::new(vec![
+                                SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                                SemSpan::new(
+                                    format!("Wrote {} ({} bytes)", rel_disp, bytes),
+                                    TextRole::Text,
+                                ),
+                            ])],
+                            vec![SemLine::single(
+                                format!("      apply with: git apply {}", rel_disp),
+                                TextRole::Muted,
+                            )],
+                            "",
+                            Vec::new(),
+                        );
+                    }
+                    Err(msg) => {
+                        state.push_log_entry("ERROR", msg.clone());
+                        state.push_tool_block(
+                            SessionIcon::Err,
+                            "Save",
+                            rel_disp,
+                            "",
+                            vec![SemLine::new(vec![
+                                SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                                SemSpan::new(msg, TextRole::Text),
+                            ])],
+                            vec![],
+                            "",
+                            Vec::new(),
+                        );
+                    }
+                }
             }
         }
         SlashAction::ApplyCheck => {
-            if state.bg_running.is_some() {
-                state.push_log("Background job already running...".into());
-            } else if let (Some(diff), Some(cur)) =
-                (state.patch_diff.clone(), state.current_finding())
-            {
-                spawn_bg_apply_check(state, launch_cfg, cur, diff);
+            if let Some((owner_id, diff)) = state.patch_diff.clone() {
+                let target = state
+                    .graph
+                    .findings
+                    .iter()
+                    .find(|f| f.id == owner_id)
+                    .cloned()
+                    .or_else(|| state.current_finding());
+                if let Some(cur) = target {
+                    spawn_bg_apply_check(state, launch_cfg, cur, diff);
+                } else {
+                    state.push_tool_block(
+                        SessionIcon::Warn,
+                        "Check",
+                        owner_id,
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            SemSpan::new(
+                                "Patched finding is no longer in the current scan.",
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
             } else {
-                state.push_log("No AI diff active; run `/patch` or press [p] first.".into());
+                state.push_log_entry("WARN", "No diff active; run /patch <ID> first.".into());
+                state.push_tool_block(
+                    SessionIcon::Warn,
+                    "Check",
+                    "",
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                        SemSpan::new(
+                            "No active patch yet. Run /patch <ID> first.",
+                            TextRole::Text,
+                        ),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
             }
+        }
+        SlashAction::ToggleWatch => {
+            state.watch_active = !state.watch_active;
+            if state.watch_active {
+                let cfg = ShellMindGuardConfig::load_trusted_from_dir(
+                    &state.project_root,
+                    state.trust_repo_config,
+                )
+                .unwrap_or_default();
+                state.watch_signature =
+                    scan_repository_metadata_signature(&state.project_root, &cfg).ok();
+                state.last_watch_poll = Instant::now();
+                state.push_tool_block(
+                    SessionIcon::Ok,
+                    "Watch",
+                    ".",
+                    "incremental",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                        SemSpan::new(
+                            format!(
+                                "Watching {} ({} active findings)",
+                                state.project_root.display(),
+                                state.graph.findings.len()
+                            ),
+                            TextRole::Text,
+                        ),
+                    ])],
+                    vec![SemLine::single(
+                        "      Esc or /watch stops",
+                        TextRole::Muted,
+                    )],
+                    "",
+                    Vec::new(),
+                );
+            } else {
+                state.push_tool_block(
+                    SessionIcon::Ok,
+                    "Watch",
+                    "stopped",
+                    "",
+                    vec![SemLine::single("File watch stopped", TextRole::Muted)],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+            }
+        }
+        SlashAction::ShowProxyHelp => {
+            state.push_tool_block(
+                SessionIcon::Info,
+                "Proxy",
+                "smg proxy",
+                "localhost MITM",
+                vec![SemLine::new(vec![
+                    SemSpan::new("Launch  ", TextRole::TextBold),
+                    SemSpan::new(
+                        "smg proxy --listen 127.0.0.1:8099 --mitm-ca",
+                        TextRole::Accent,
+                    ),
+                ])],
+                vec![SemLine::single(
+                    format!(
+                        "      j/k select {} Tab focus {} r replay {} d decode {} i intruder {} x compare {} e export",
+                        sym.dot, sym.dot, sym.dot, sym.dot, sym.dot, sym.dot
+                    ),
+                    TextRole::Muted,
+                )],
+                "",
+                Vec::new(),
+            );
+        }
+        SlashAction::ShowLabConfirm => {
+            state.confirm_modal = Some(ConfirmModal {
+                danger_verb: None,
+                warn_prefix: true,
+                title: "LAB TRAFFIC - active probes send live HTTP/TLS packets".into(),
+                lines: vec![
+                    "Tools: dast  sqli  idor  templates  tls  http-audit  proxy  oob".into(),
+                    "Loopback-default (IMDS/link-local blocked). Only test systems you own.".into(),
+                ],
+                options: vec![
+                    "No, stay offline".into(),
+                    "Yes, show loopback lab commands".into(),
+                ],
+                selected: 0,
+                kind: ConfirmKind::LabTraffic,
+            });
+        }
+        SlashAction::Rules(layer) => {
+            let norm = layer.trim().to_ascii_lowercase();
+            let d = sym.dot;
+            if norm.is_empty() {
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Rules",
+                    "catalog",
+                    format!("{} rules {} 32 layers", RULE_CATALOG.len(), d),
+                    vec![SemLine::single(
+                        format!(
+                            "Core     secrets {d} config {d} deps {d} sqli {d} xss {d} cmdi {d} path {d} ssrf {d} auth {d} idor {d} race {d} memory"
+                        ),
+                        TextRole::Text,
+                    )],
+                    vec![
+                        SemLine::single(
+                            format!(
+                                "    Cloud/AI cicd {d} k8s {d} dos {d} zip {d} crypto {d} queue {d} api {d} frontend {d} mobile {d} ai/mcp"
+                            ),
+                            TextRole::Text,
+                        ),
+                        SemLine::single(
+                            format!(
+                                "    Frontier hw (Tnum/SVD) {d} web3 (revm) {d} pqc (CBOM) {d} enterprise (TEE)"
+                            ),
+                            TextRole::Text,
+                        ),
+                    ],
+                    "",
+                    Vec::new(),
+                );
+            } else {
+                let matching: Vec<_> = RULE_CATALOG
+                    .iter()
+                    .filter(|r| {
+                        r.layer.eq_ignore_ascii_case(&norm)
+                            || r.layer.to_ascii_lowercase().contains(&norm)
+                            || r.rule_id.to_ascii_lowercase().contains(&norm)
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    state.push_tool_block(
+                        SessionIcon::Warn,
+                        "Rules",
+                        norm,
+                        "0 matches",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            SemSpan::new(
+                                "No rules match that layer/query. Run /rules to view layers.",
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                } else {
+                    let shown = matching.len().min(10);
+                    let mut body: Vec<SemLine> = matching
+                        .iter()
+                        .take(shown)
+                        .map(|r| {
+                            SemLine::new(vec![
+                                SemSpan::new("      ", TextRole::Text),
+                                SemSpan::new(format!("{:<18} ", r.rule_id), TextRole::TextBold),
+                                SemSpan::new(
+                                    format!("{:<8} ", r.severity),
+                                    TuiTheme::severity_role(r.severity),
+                                ),
+                                SemSpan::new(
+                                    clip_right_chars(r.title, 44, sym.ellipsis),
+                                    TextRole::Text,
+                                ),
+                            ])
+                        })
+                        .collect();
+                    if matching.len() > shown {
+                        body.push(SemLine::single(
+                            format!(
+                                "      + {} more {} open /findings (tab 3 Rules)",
+                                matching.len() - shown,
+                                d
+                            ),
+                            TextRole::Muted,
+                        ));
+                    }
+                    state.push_tool_block(
+                        SessionIcon::Info,
+                        "Rules",
+                        norm,
+                        format!("{} matching rules", matching.len()),
+                        vec![SemLine::single(
+                            format!("Showing {} of {} matching rules", shown, matching.len()),
+                            TextRole::Text,
+                        )],
+                        body,
+                        "",
+                        Vec::new(),
+                    );
+                }
+            }
+            state.push_note_block(SemLine::new(vec![
+                SemSpan::new("Next: ", TextRole::Muted),
+                SemSpan::new("/findings", TextRole::TextBold),
+                SemSpan::new(" (tab 3 Rules)  or  ", TextRole::Muted),
+                SemSpan::new("<RULE_ID>", TextRole::TextBold),
+            ]));
         }
         SlashAction::BaselineOp(op) => match op.as_str() {
             "write" | "save" => {
-                match write_baseline_file(&state.project_root, &state.graph.findings) {
-                    Ok(n) => {
-                        state.baseline_keys = load_baseline_keys(&state.project_root);
-                        state.invalidate_filter_cache();
-                        state.set_selected(0);
-                        state.push_log(format!(
-                            "Wrote {} entries -> .shellmind-guard/baseline.json",
-                            n
-                        ));
-                    }
-                    Err(e) => state.push_log(format!("Baseline write failed: {}", e)),
-                }
+                // CLI Color System v1.0 §4 Risky Action: `Overwrite` in danger + bold,
+                // exact count first, cursor ALWAYS defaults to 0 ("No")!
+                state.confirm_modal = Some(ConfirmModal {
+                    danger_verb: Some("Overwrite".into()),
+                    warn_prefix: false,
+                    title: ".shellmind-guard/baseline.json?".into(),
+                    lines: vec![
+                        format!(
+                            "Affects: 1 file - replaces {} saved entries with {} current findings.",
+                            state.baseline_keys.len(),
+                            state.graph.findings.len()
+                        ),
+                        "Baselined findings will not fail CI gates until removed.".into(),
+                    ],
+                    options: vec![
+                        "No, keep existing baseline".into(),
+                        format!("Yes, overwrite ({} entries)", state.graph.findings.len()),
+                    ],
+                    selected: 0,
+                    kind: ConfirmKind::OverwriteBaseline,
+                });
+            }
+            "toggle" => {
+                state.hide_baselined = !state.hide_baselined;
+                state.invalidate_filter_cache();
+                state.set_selected(0);
+                state.persist_prefs();
+                let visible = state.filtered_len_mut();
+                let msg = if state.hide_baselined {
+                    format!(
+                        "Baseline filter ON (Net-New only: {} of {} findings)",
+                        visible,
+                        state.graph.findings.len()
+                    )
+                } else {
+                    format!(
+                        "Baseline filter OFF (showing all {} findings)",
+                        state.graph.findings.len()
+                    )
+                };
+                state.push_log_entry("INFO", msg.clone());
+                state.push_tool_block(
+                    SessionIcon::Ok,
+                    "Baseline",
+                    "toggle",
+                    format!("{} entries", state.baseline_keys.len()),
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                        SemSpan::new(msg, TextRole::Text),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
             }
             "load" | "reload" => {
                 state.baseline_keys = load_baseline_keys(&state.project_root);
                 state.invalidate_filter_cache();
                 state.set_selected(0);
-                state.push_log(format!(
-                    "Loaded {} baseline entries from `.shellmind-guard/baseline.json`.",
-                    state.baseline_keys.len()
-                ));
-            }
-            "on" => {
-                state.hide_baselined = true;
-                state.invalidate_filter_cache();
-                state.set_selected(0);
-                state.persist_prefs();
-                state.push_log("Baseline mode: ON (showing Net-New findings only).".into());
-            }
-            "off" => {
-                state.hide_baselined = false;
-                state.invalidate_filter_cache();
-                state.set_selected(0);
-                state.persist_prefs();
-                state.push_log("Baseline mode: OFF (showing all findings).".into());
+                let msg = format!("Loaded {} baseline entries.", state.baseline_keys.len());
+                state.push_log_entry("INFO", msg.clone());
+                state.push_tool_block(
+                    SessionIcon::Ok,
+                    "Baseline",
+                    "load",
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                        SemSpan::new(msg, TextRole::Text),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
             }
             _ => {
-                state.hide_baselined = !state.hide_baselined;
-                state.invalidate_filter_cache();
-                state.set_selected(0);
-                state.persist_prefs();
-                state.push_log(if state.hide_baselined {
-                    "Baseline mode: ON (showing Net-New findings only).".into()
-                } else {
-                    "Baseline mode: OFF (showing all findings).".into()
-                });
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Baseline",
+                    "status",
+                    format!("{} entries", state.baseline_keys.len()),
+                    vec![SemLine::single(
+                        format!(
+                            ".shellmind-guard/baseline.json (hide_baselined={})",
+                            state.hide_baselined
+                        ),
+                        TextRole::Text,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                state.push_note_block(SemLine::new(vec![
+                    SemSpan::new("/baseline write", TextRole::TextBold),
+                    SemSpan::new("  save baseline  ", TextRole::Muted),
+                    SemSpan::new("/baseline toggle", TextRole::TextBold),
+                    SemSpan::new("  filter net-new", TextRole::Muted),
+                ]));
             }
         },
         SlashAction::ExportFormat(fmt) => export_report(state, &fmt),
+        SlashAction::Doctor => {
+            let backend = detect_sandbox_backend();
+            let bwrap_ok = smg_sandbox::has_bwrap();
+            let cfg_ok = state.project_root.join(".shellmind-guard.toml").exists();
+            let osv_db = smg_core::default_advisories_db_path();
+            let osv_ok = osv_db.exists();
+            let body = vec![
+                SemLine::new(vec![
+                    SemSpan::new("      Config     ", TextRole::Muted),
+                    if cfg_ok {
+                        SemSpan::new(format!("{} ", sym.ok), TextRole::Success)
+                    } else {
+                        SemSpan::new(format!("{} ", sym.info), TextRole::Accent)
+                    },
+                    SemSpan::new(
+                        if cfg_ok {
+                            ".shellmind-guard.toml present"
+                        } else {
+                            "built-in defaults (smg init)"
+                        },
+                        TextRole::Text,
+                    ),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      Offline OSV", TextRole::Muted),
+                    SemSpan::new(" ", TextRole::Text),
+                    if osv_ok {
+                        SemSpan::new(format!("{} ", sym.ok), TextRole::Success)
+                    } else {
+                        SemSpan::new(format!("{} ", sym.warn), TextRole::Warning)
+                    },
+                    SemSpan::new(
+                        if osv_ok {
+                            osv_db.display().to_string()
+                        } else {
+                            "not initialized (smg deps sync)".to_string()
+                        },
+                        TextRole::Text,
+                    ),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      MCP Stdio  ", TextRole::Muted),
+                    SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                    SemSpan::new(
+                        "smg mcp --print-config (read-only JSON-RPC 2.0)",
+                        TextRole::Text,
+                    ),
+                ]),
+            ];
+            let sb_preview = SemLine::new(vec![
+                if bwrap_ok {
+                    SemSpan::new(format!("{} ", sym.ok), TextRole::Success)
+                } else {
+                    SemSpan::new(format!("{} ", sym.warn), TextRole::Warning)
+                },
+                SemSpan::new(
+                    if bwrap_ok {
+                        format!("Sandbox {} active", backend.label())
+                    } else {
+                        format!(
+                            "Sandbox {} unavailable (static scan works)",
+                            backend.label()
+                        )
+                    },
+                    TextRole::Text,
+                ),
+            ]);
+            state.push_tool_block(
+                if bwrap_ok {
+                    SessionIcon::Ok
+                } else {
+                    SessionIcon::Warn
+                },
+                "Doctor",
+                ".",
+                format!(
+                    "v{} ({}/{})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                vec![sb_preview],
+                body,
+                "",
+                Vec::new(),
+            );
+        }
+        SlashAction::ShowLogs => {
+            let body: Vec<SemLine> = state
+                .logs
+                .iter()
+                .rev()
+                .take(12)
+                .rev()
+                .map(|entry| {
+                    let lvl_role = match entry.level {
+                        "DEBUG" => TextRole::Muted,
+                        "WARN" => TextRole::Warning,
+                        "ERROR" => TextRole::Danger,
+                        _ => TextRole::Text,
+                    };
+                    let msg_role = if entry.level == "DEBUG" {
+                        TextRole::Muted
+                    } else {
+                        TextRole::Text
+                    };
+                    SemLine::new(vec![
+                        SemSpan::new("      ", TextRole::Text),
+                        SemSpan::new(format!("{:<6} ", entry.level), lvl_role),
+                        SemSpan::new(smg_report::redact_secrets_in_text(&entry.message), msg_role),
+                    ])
+                })
+                .collect();
+            state.push_tool_block(
+                SessionIcon::Info,
+                "Logs",
+                "stderr ring-buffer",
+                "",
+                vec![SemLine::single(
+                    "stdout stays clean for pipes / --json / SARIF",
+                    TextRole::Muted,
+                )],
+                body,
+                "",
+                Vec::new(),
+            );
+        }
+        SlashAction::ShowCommands => {
+            let body = vec![
+                SemLine::new(vec![
+                    SemSpan::new("      CHECK   ", TextRole::TextBold),
+                    SemSpan::new("scan  ui  explain  replay", TextRole::Text),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      GUARD   ", TextRole::TextBold),
+                    SemSpan::new("init  hook  deps  rules  doctor", TextRole::Text),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      LAB     ", TextRole::TextBold),
+                    SemSpan::new(
+                        "dast  sqli  idor  templates  tls  http-audit  proxy  oob",
+                        TextRole::Text,
+                    ),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("              ", TextRole::Text),
+                    SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                    SemSpan::new(
+                        "sends traffic: only systems you own or may test",
+                        TextRole::Text,
+                    ),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      MORE    ", TextRole::TextBold),
+                    SemSpan::new(
+                        "image  mcp  index  completions  verify-attestation  enterprise",
+                        TextRole::Text,
+                    ),
+                ]),
+            ];
+            state.push_tool_block(
+                SessionIcon::Info,
+                "Commands",
+                "smg --help",
+                "23 subcommands",
+                vec![SemLine::single(
+                    "Four command groups, safe defaults",
+                    TextRole::Text,
+                )],
+                body,
+                "",
+                Vec::new(),
+            );
+        }
+        SlashAction::ColorAudit => {
+            let inner = state.theme.inner;
+            let d = sym.dot;
+            let body = vec![
+                SemLine::new(vec![
+                    SemSpan::new("      Precedence ", TextRole::Muted),
+                    SemSpan::new(
+                        "--color -> config -> NO_COLOR -> FORCE_COLOR=0 -> FORCE_COLOR -> TTY & TERM!=dumb",
+                        TextRole::Text,
+                    ),
+                ]),
+                SemLine::new(vec![
+                    SemSpan::new("      Invariants ", TextRole::Muted),
+                    SemSpan::new(
+                        format!(
+                            "6 roles {d} 0 bg fills {d} reverse selection {d} never bold+success/warning {d} ESC[0m reset"
+                        ),
+                        TextRole::Text,
+                    ),
+                ]),
+            ];
+            state.push_tool_block(
+                SessionIcon::Info,
+                "ColorAudit",
+                "CLI Color System v1.0",
+                "switch with /theme",
+                vec![SemLine::single(
+                    format!(
+                        "theme={} {d} depth={:?} ({}-bit) {d} styles={} {d} unicode={} {d} anim={}",
+                        inner.name.as_str(),
+                        inner.depth,
+                        inner.depth.bits(),
+                        inner.styles,
+                        inner.unicode,
+                        inner.animate
+                    ),
+                    TextRole::Text,
+                )],
+                body,
+                "",
+                Vec::new(),
+            );
+        }
+        SlashAction::SetTheme(name) => {
+            if let Some(tn) = ThemeName::parse(&name) {
+                state.theme = state.theme.with_theme_name(tn);
+                state.persisted_theme = tn;
+                state.persist_prefs();
+                state.push_tool_block(
+                    SessionIcon::Ok,
+                    "Theme",
+                    tn.as_str(),
+                    "",
+                    vec![SemLine::single(
+                        format!("Switched theme to {}", tn.as_str()),
+                        TextRole::Text,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+            } else {
+                if !name.is_empty() {
+                    state.push_tool_block(
+                        SessionIcon::Warn,
+                        "Theme",
+                        name,
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                            SemSpan::new(
+                                "Unknown theme - pick ansi, dark, or light below.",
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                state.picker_modal = Some(PickerModal {
+                    title: "Select smg --theme (default: ansi)".into(),
+                    items: vec![
+                        PickerItem {
+                            prefix: String::new(),
+                            prefix_role: TextRole::Muted,
+                            label: "ansi".into(),
+                            meta: "default - uses your terminal palette (SGR 2, 31-34)".into(),
+                            value: "ansi".into(),
+                        },
+                        PickerItem {
+                            prefix: String::new(),
+                            prefix_role: TextRole::Muted,
+                            label: "dark".into(),
+                            meta: "exact xterm-256 hex on #1E1E1E".into(),
+                            value: "dark".into(),
+                        },
+                        PickerItem {
+                            prefix: String::new(),
+                            prefix_role: TextRole::Muted,
+                            label: "light".into(),
+                            meta: "exact xterm-256 hex on #FFFFFF".into(),
+                            value: "light".into(),
+                        },
+                    ],
+                    selected: match state.theme.inner.name {
+                        ThemeName::Ansi => 0,
+                        ThemeName::Dark => 1,
+                        ThemeName::Light => 2,
+                    },
+                    kind: PickerKind::Theme,
+                });
+            }
+        }
+        SlashAction::FilterQuery(q) => {
+            state.search_query = q;
+            state.invalidate_filter_cache();
+            state.set_selected(0);
+            state.workspace = WorkspaceTab::Findings;
+            state.screen = UiScreen::Triage;
+        }
+        SlashAction::CategoryLayer(arg) => {
+            if let Some(cat) = CategoryFilter::from_slug_strict(&arg) {
+                state.category_filter = cat;
+                state.invalidate_filter_cache();
+                state.set_selected(0);
+                state.persist_prefs();
+                state.workspace = WorkspaceTab::Findings;
+                state.screen = UiScreen::Triage;
+            } else {
+                state.push_tool_block(
+                    SessionIcon::Err,
+                    "Layer",
+                    arg,
+                    "",
+                    vec![SemLine::new(vec![
+                        SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                        SemSpan::new(
+                            "Unknown layer. Use: all | auth | race | inj | sec | deps | eng | mob | fe",
+                            TextRole::Text,
+                        ),
+                    ])],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+            }
+        }
+        SlashAction::FilterStatus(st) => {
+            state.filter_mode = match st {
+                "proven" => FilterMode::ProvenOnly,
+                "confirmed" => FilterMode::ConfirmedOrProven,
+                "critical" => FilterMode::CriticalOnly,
+                _ => FilterMode::All,
+            };
+            if st == "all" {
+                state.show_heuristics = true;
+                state.hide_baselined = false;
+                state.category_filter = CategoryFilter::All;
+                state.search_query.clear();
+            }
+            state.invalidate_filter_cache();
+            state.set_selected(0);
+            state.persist_prefs();
+            let matched = state.filtered_len_mut();
+            let total = state.graph.findings.len();
+            state.push_tool_block(
+                SessionIcon::Ok,
+                "Filter",
+                state.filter_mode.label(),
+                format!("{} of {}", matched, total),
+                vec![SemLine::new(vec![
+                    SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                    SemSpan::new(
+                        format!(
+                            "Active filter: {} ({} of {} findings) {} run /findings to triage",
+                            state.filter_mode.label(),
+                            matched,
+                            total,
+                            sym.dot
+                        ),
+                        TextRole::Text,
+                    ),
+                ])],
+                vec![],
+                "",
+                Vec::new(),
+            );
+        }
         SlashAction::CopySelected => copy_current_finding(state),
         SlashAction::OpenEditor => edit_current_finding(guard, state),
-        SlashAction::ToggleLogs => state.show_logs = !state.show_logs,
-        SlashAction::ToggleHelp => state.show_help = !state.show_help,
+        SlashAction::ClearSession => {
+            state.session_blocks.clear();
+            state.session_scroll = 0;
+            state.session_follow_bottom = true;
+        }
+        SlashAction::ToggleHelp => {
+            if state.screen == UiScreen::Triage {
+                state.show_help = !state.show_help;
+            } else {
+                let all_cmds = palette::SLASH_COMMANDS;
+                let primary: Vec<SemLine> = all_cmds
+                    .iter()
+                    .take(14)
+                    .map(|s| {
+                        SemLine::new(vec![
+                            SemSpan::new(format!("      {:<16} ", s.cmd), TextRole::TextBold),
+                            SemSpan::new(s.summary, TextRole::Muted),
+                        ])
+                    })
+                    .collect();
+                let extra: Vec<SemLine> = all_cmds
+                    .iter()
+                    .skip(14)
+                    .map(|s| {
+                        SemLine::new(vec![
+                            SemSpan::new(format!("{:<16} ", s.cmd), TextRole::TextBold),
+                            SemSpan::new(s.summary, TextRole::Muted),
+                        ])
+                    })
+                    .collect();
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Help",
+                    "session commands",
+                    format!("{} commands", all_cmds.len()),
+                    vec![SemLine::single(
+                        "Type a slash command or any finding ID directly",
+                        TextRole::Text,
+                    )],
+                    primary,
+                    "More commands",
+                    extra,
+                );
+            }
+        }
         SlashAction::Quit => return true,
     }
     false
@@ -3126,479 +3760,1139 @@ pub fn run_tui(
 
     loop {
         handle_bg_events(&mut state);
-        if let Some((_, ref mut tick)) = state.bg_running
+        if let Some(ref mut bg) = state.bg_running
             && last_tick.elapsed() >= Duration::from_millis(90)
         {
-            *tick = tick.wrapping_add(1);
+            bg.tick = bg.tick.wrapping_add(1);
+            if bg.pct < 90 && bg.tick.is_multiple_of(4) {
+                bg.pct = (bg.pct + 8).min(90);
+                if bg.pct >= 55 && bg.phases.len() > 1 {
+                    bg.phases[1].1 = true;
+                }
+            }
             last_tick = Instant::now();
         }
 
-        guard.terminal.draw(|f| render_ui(f, &mut state))?;
+        // Incremental `/watch` file-change polling
+        if state.watch_active
+            && state.bg_running.is_none()
+            && state.last_watch_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            state.last_watch_poll = Instant::now();
+            if let Ok(cfg) = ShellMindGuardConfig::load_trusted_from_dir(
+                &state.project_root,
+                state.trust_repo_config,
+            ) && let Ok(sig) = scan_repository_metadata_signature(&state.project_root, &cfg)
+                && state.watch_signature.as_ref() != Some(&sig)
+            {
+                state.watch_signature = Some(sig);
+                spawn_bg_rescan(&mut state, &launch_cfg, None, false);
+            }
+        }
+
+        guard.terminal.draw(|f| views::render_app(f, &mut state))?;
 
         if !event::poll(Duration::from_millis(80))? {
             continue;
         }
-        match event::read()? {
-            Event::Mouse(mouse) => {
-                if state.show_help {
-                    continue;
-                }
-                if state.patch_modal.is_some() {
-                    match mouse.kind {
-                        MouseEventKind::ScrollDown => {
-                            state.patch_scroll = state.patch_scroll.saturating_add(3);
-                        }
+
+        // Drain already-queued input events (e.g. fast typing / terminal paste) up to 64 events
+        // per frame so pasting long paths or commands renders instantaneously without frame lag.
+        let mut quit_now = false;
+        let mut processed = 0usize;
+        while processed == 0 || (processed < 64 && event::poll(Duration::ZERO)?) {
+            processed += 1;
+            match event::read()? {
+                Event::Mouse(mouse) => match state.screen {
+                    UiScreen::Session => match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            state.patch_scroll = state.patch_scroll.saturating_sub(3);
+                            state.session_follow_bottom = false;
+                            state.session_scroll = state.session_scroll.saturating_sub(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.session_scroll = state
+                                .session_scroll
+                                .saturating_add(3)
+                                .min(state.last_max_scroll);
+                            if state.session_scroll >= state.last_max_scroll {
+                                state.session_follow_bottom = true;
+                            }
                         }
                         _ => {}
-                    }
-                    continue;
-                }
-                let in_queue = point_in_rect(mouse.column, mouse.row, state.queue_area);
-                let filtered_len = state.filtered_len_mut();
-                match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) if in_queue && filtered_len > 0 => {
-                        let inner_top = state.queue_area.y.saturating_add(1);
-                        let inner_bottom = state
-                            .queue_area
-                            .y
-                            .saturating_add(state.queue_area.height.saturating_sub(1));
-                        if mouse.row >= inner_top && mouse.row < inner_bottom {
-                            let rel_row = (mouse.row - inner_top) as usize;
-                            let clicked = state.virtual_window_start
-                                + state.list_state.offset()
-                                + (rel_row / 3);
-                            if clicked < filtered_len {
-                                state.set_selected(clicked);
+                    },
+                    UiScreen::Triage => {
+                        let in_queue = point_in_rect(mouse.column, mouse.row, state.queue_area);
+                        let filtered_len = state.filtered_len_mut();
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) if in_queue => {
+                                let rel_row =
+                                    mouse.row.saturating_sub(state.queue_area.y + 1) as usize;
+                                if state.show_chains {
+                                    let clicked = state.virtual_window_start + (rel_row / 2);
+                                    if clicked < state.cached_compound_chains.len() {
+                                        state.chains_selected = clicked;
+                                        sync_finding_to_selected_chain(&mut state);
+                                    }
+                                } else if filtered_len > 0 {
+                                    let clicked = state.virtual_window_start + rel_row;
+                                    if clicked < filtered_len {
+                                        state.set_selected(clicked);
+                                    }
+                                }
                             }
-                        }
-                    }
-                    MouseEventKind::ScrollDown => {
-                        if in_queue && filtered_len > 0 {
-                            let next = (state.selected_idx + 1).min(filtered_len - 1);
-                            state.set_selected(next);
-                        } else {
-                            state.source_scroll = state.source_scroll.saturating_add(3);
-                        }
-                    }
-                    MouseEventKind::ScrollUp => {
-                        if in_queue && filtered_len > 0 {
-                            let prev = state.selected_idx.saturating_sub(1);
-                            state.set_selected(prev);
-                        } else {
-                            state.source_scroll = state.source_scroll.saturating_sub(3);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::Key(key) => {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-                {
-                    break;
-                }
-                if state.show_help {
-                    if matches!(
-                        key.code,
-                        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-                    ) {
-                        state.show_help = false;
-                    }
-                    continue;
-                }
-                if state.patch_modal.is_some() {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('p') | KeyCode::Char('q') => {
-                            state.patch_modal = None;
-                            state.patch_diff = None;
-                            state.patch_scroll = 0;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            state.patch_scroll = state.patch_scroll.saturating_add(1);
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            state.patch_scroll = state.patch_scroll.saturating_sub(1);
-                        }
-                        KeyCode::PageDown => {
-                            state.patch_scroll = state.patch_scroll.saturating_add(8);
-                        }
-                        KeyCode::PageUp => {
-                            state.patch_scroll = state.patch_scroll.saturating_sub(8);
-                        }
-                        KeyCode::Home => state.patch_scroll = 0,
-                        KeyCode::Char('y') => {
-                            let clip_text = state
-                                .patch_diff
-                                .clone()
-                                .or_else(|| state.patch_modal.as_ref().map(|(_, p)| p.clone()))
-                                .unwrap_or_default();
-                            match copy_clipboard(&clip_text) {
-                                Ok(method) => state.push_log(format!(
-                                    "Copied patch modal content via {}.",
-                                    method
-                                )),
-                                Err(e) => state.push_log(format!("Clipboard copy failed: {}", e)),
+                            MouseEventKind::ScrollDown => {
+                                if state.workspace == WorkspaceTab::Rules {
+                                    state.rules_doc_scroll =
+                                        state.rules_doc_scroll.saturating_add(3);
+                                } else if in_queue {
+                                    step_workspace_selection(&mut state, 1, None);
+                                } else {
+                                    state.source_scroll = state.source_scroll.saturating_add(3);
+                                }
                             }
+                            MouseEventKind::ScrollUp => {
+                                if state.workspace == WorkspaceTab::Rules {
+                                    state.rules_doc_scroll =
+                                        state.rules_doc_scroll.saturating_sub(3);
+                                } else if in_queue {
+                                    step_workspace_selection(&mut state, -1, None);
+                                } else {
+                                    state.source_scroll = state.source_scroll.saturating_sub(3);
+                                }
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char('a') => {
-                            if state.bg_running.is_some() {
-                                state.push_log("Background job already running...".into());
-                            } else if let (Some(diff), Some(cur)) =
-                                (state.patch_diff.clone(), state.current_finding())
-                            {
-                                spawn_bg_apply_check(&mut state, &launch_cfg, cur, diff);
-                            } else {
-                                state.push_log(
-                                    "No AI diff available; configure [ai] + --trust-repo-config or run CLI --patch --apply-check.".into(),
+                    }
+                    UiScreen::Trust => {}
+                },
+                Event::Key(key) => {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                    {
+                        quit_now = true;
+                        break;
+                    }
+
+                    // Dispatch by active screen
+                    match state.screen {
+                        UiScreen::Trust => {
+                            let max = if state.trust_step == 0 { 2 } else { 3 };
+                            match key.code {
+                                KeyCode::Esc => {
+                                    // Restore pre-preview theme on cancel!
+                                    if let Some(prev) = state.trust_prev_theme.take() {
+                                        state.theme = state.theme.with_theme_name(prev);
+                                    }
+                                    state.screen = UiScreen::Session;
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    state.trust_cursor = (state.trust_cursor + 1) % max;
+                                    if state.trust_step == 1 {
+                                        let tn =
+                                            [ThemeName::Ansi, ThemeName::Dark, ThemeName::Light]
+                                                [state.trust_cursor];
+                                        state.theme = state.theme.with_theme_name(tn);
+                                    }
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    state.trust_cursor = (state.trust_cursor + max - 1) % max;
+                                    if state.trust_step == 1 {
+                                        let tn =
+                                            [ThemeName::Ansi, ThemeName::Dark, ThemeName::Light]
+                                                [state.trust_cursor];
+                                        state.theme = state.theme.with_theme_name(tn);
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    if state.trust_step == 0 {
+                                        state.trust_repo_config = state.trust_cursor == 1;
+                                        state.trust_step = 1;
+                                        state.trust_cursor = match state.theme.inner.name {
+                                            ThemeName::Ansi => 0,
+                                            ThemeName::Dark => 1,
+                                            ThemeName::Light => 2,
+                                        };
+                                    } else {
+                                        let tn =
+                                            [ThemeName::Ansi, ThemeName::Dark, ThemeName::Light]
+                                                [state.trust_cursor];
+                                        state.theme = state.theme.with_theme_name(tn);
+                                        state.persisted_theme = tn;
+                                        state.trust_prev_theme = None;
+                                        state.persist_prefs();
+                                        state.screen = UiScreen::Session;
+                                        let dot = state.theme.symbols().dot;
+                                        state.push_tool_block(
+                                            SessionIcon::Ok,
+                                            "Setup",
+                                            tn.as_str(),
+                                            "",
+                                            vec![SemLine::single(
+                                                format!(
+                                                    "trust_repo_config={} {} theme={}",
+                                                    state.trust_repo_config,
+                                                    dot,
+                                                    tn.as_str()
+                                                ),
+                                                TextRole::Text,
+                                            )],
+                                            vec![],
+                                            "",
+                                            Vec::new(),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        UiScreen::Triage => {
+                            if state.show_help {
+                                if matches!(
+                                    key.code,
+                                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+                                ) {
+                                    state.show_help = false;
+                                }
+                                continue;
+                            }
+                            if state.search_mode {
+                                match key.code {
+                                    KeyCode::Esc => {
+                                        state.search_query.clear();
+                                        state.search_mode = false;
+                                        state.invalidate_filter_cache();
+                                        state.set_selected(0);
+                                    }
+                                    KeyCode::Enter => state.search_mode = false,
+                                    KeyCode::Backspace => {
+                                        state.search_query.pop();
+                                        state.invalidate_filter_cache();
+                                        state.set_selected(0);
+                                    }
+                                    KeyCode::Char(c) => {
+                                        state.search_query.push(c);
+                                        state.invalidate_filter_cache();
+                                        state.set_selected(0);
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') => {
+                                    if state.workspace == WorkspaceTab::Findings
+                                        && state.zoom_source
+                                    {
+                                        state.zoom_source = false;
+                                    } else {
+                                        state.screen = UiScreen::Session;
+                                    }
+                                }
+                                KeyCode::Char('1') => {
+                                    state.workspace = WorkspaceTab::Findings;
+                                    state.zoom_source = false;
+                                }
+                                KeyCode::Char('2') => {
+                                    state.workspace = WorkspaceTab::Sandbox;
+                                    state.zoom_source = false;
+                                }
+                                KeyCode::Char('3') => {
+                                    state.workspace = WorkspaceTab::Rules;
+                                    state.zoom_source = false;
+                                }
+                                KeyCode::Char('4') => {
+                                    state.workspace = WorkspaceTab::Overview;
+                                    state.zoom_source = false;
+                                }
+                                KeyCode::Char('t') if state.workspace == WorkspaceTab::Findings => {
+                                    state.detail_tab = state.detail_tab.next();
+                                }
+                                KeyCode::Char('z') if state.workspace == WorkspaceTab::Findings => {
+                                    state.zoom_source = !state.zoom_source;
+                                }
+                                KeyCode::Char('C') if state.workspace == WorkspaceTab::Findings => {
+                                    state.show_chains = !state.show_chains;
+                                    if state.show_chains {
+                                        sync_finding_to_selected_chain(&mut state);
+                                        state.triage_toast =
+                                            "Showing Compound Chains (j/k move · C return)".into();
+                                    } else {
+                                        state.triage_toast.clear();
+                                    }
+                                }
+                                KeyCode::Char('h') if state.workspace == WorkspaceTab::Findings => {
+                                    state.show_heuristics = !state.show_heuristics;
+                                    state.invalidate_filter_cache();
+                                    state.set_selected(0);
+                                    state.triage_toast = if state.show_heuristics {
+                                        "Heuristics: ON".into()
+                                    } else {
+                                        "Heuristics: hidden".into()
+                                    };
+                                }
+                                KeyCode::Char('b') if state.workspace == WorkspaceTab::Findings => {
+                                    state.hide_baselined = !state.hide_baselined;
+                                    state.invalidate_filter_cache();
+                                    state.set_selected(0);
+                                    state.triage_toast = if state.hide_baselined {
+                                        "Baseline: Net-New only".into()
+                                    } else {
+                                        "Baseline: showing all+baselined".into()
+                                    };
+                                }
+                                KeyCode::Char('f') if state.workspace == WorkspaceTab::Findings => {
+                                    state.filter_mode = state.filter_mode.next();
+                                    state.invalidate_filter_cache();
+                                    state.set_selected(0);
+                                    state.triage_toast =
+                                        format!("Filter: {}", state.filter_mode.label());
+                                }
+                                KeyCode::Char('c') if state.workspace == WorkspaceTab::Findings => {
+                                    state.category_filter = state.category_filter.next();
+                                    state.invalidate_filter_cache();
+                                    state.set_selected(0);
+                                    state.triage_toast =
+                                        format!("Category: {}", state.category_filter.label());
+                                }
+                                KeyCode::Char('/') => {
+                                    state.workspace = WorkspaceTab::Findings;
+                                    state.zoom_source = false;
+                                    state.search_mode = true;
+                                }
+                                KeyCode::Char('?') => state.show_help = true,
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    step_workspace_selection(&mut state, 1, None);
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    step_workspace_selection(&mut state, -1, None);
+                                }
+                                KeyCode::Home | KeyCode::Char('g') => {
+                                    step_workspace_selection(&mut state, 0, Some(false));
+                                }
+                                KeyCode::End | KeyCode::Char('G') => {
+                                    step_workspace_selection(&mut state, 0, Some(true));
+                                }
+                                KeyCode::Right | KeyCode::Tab
+                                    if state.workspace == WorkspaceTab::Findings =>
+                                {
+                                    if let Some(cur) = state.current_finding()
+                                        && !cur.witness_path.is_empty()
+                                    {
+                                        state.selected_hop =
+                                            (state.selected_hop + 1) % cur.witness_path.len();
+                                        state.source_scroll = 0;
+                                    }
+                                }
+                                KeyCode::Left if state.workspace == WorkspaceTab::Findings => {
+                                    if let Some(cur) = state.current_finding()
+                                        && !cur.witness_path.is_empty()
+                                    {
+                                        state.selected_hop = if state.selected_hop == 0 {
+                                            cur.witness_path.len() - 1
+                                        } else {
+                                            state.selected_hop - 1
+                                        };
+                                        state.source_scroll = 0;
+                                    }
+                                }
+                                KeyCode::Char('[') => {
+                                    if state.workspace == WorkspaceTab::Rules {
+                                        state.rules_doc_scroll =
+                                            state.rules_doc_scroll.saturating_sub(3);
+                                    } else {
+                                        state.source_scroll = state.source_scroll.saturating_sub(3);
+                                    }
+                                }
+                                KeyCode::Char(']') => {
+                                    if state.workspace == WorkspaceTab::Rules {
+                                        state.rules_doc_scroll =
+                                            state.rules_doc_scroll.saturating_add(3);
+                                    } else {
+                                        state.source_scroll = state.source_scroll.saturating_add(3);
+                                    }
+                                }
+                                KeyCode::Char('\\') => {
+                                    state.source_scroll = 0;
+                                    state.rules_doc_scroll = 0;
+                                }
+                                KeyCode::Char('p') | KeyCode::Enter
+                                    if matches!(
+                                        state.workspace,
+                                        WorkspaceTab::Findings | WorkspaceTab::Sandbox
+                                    ) =>
+                                {
+                                    if let Some(cur) = state.current_finding() {
+                                        state.screen = UiScreen::Session;
+                                        spawn_bg_replay(&mut state, &launch_cfg, cur);
+                                    }
+                                }
+                                KeyCode::Char('a')
+                                    if matches!(
+                                        state.workspace,
+                                        WorkspaceTab::Findings | WorkspaceTab::Sandbox
+                                    ) =>
+                                {
+                                    if let Some(cur) = state.current_finding() {
+                                        let v = state.verified_map.get(&cur.id).cloned();
+                                        state.screen = UiScreen::Session;
+                                        spawn_bg_patch(&mut state, &launch_cfg, cur, v);
+                                    }
+                                }
+                                KeyCode::Char('e') | KeyCode::Char('o')
+                                    if matches!(
+                                        state.workspace,
+                                        WorkspaceTab::Findings | WorkspaceTab::Sandbox
+                                    ) =>
+                                {
+                                    edit_current_finding(&mut guard, &mut state);
+                                }
+                                KeyCode::Char('y') => {
+                                    if state.workspace == WorkspaceTab::Rules {
+                                        if let Some(doc) = RULE_CATALOG.get(state.rules_selected) {
+                                            let txt = format!(
+                                                "{} ({}) - {}\nhttps://shellmind.dev/rules/{}\n",
+                                                doc.rule_id, doc.severity, doc.title, doc.rule_id
+                                            );
+                                            let _ = copy_clipboard(&txt);
+                                            state.triage_toast = format!("Copied {}", doc.rule_id);
+                                        }
+                                    } else if matches!(
+                                        state.workspace,
+                                        WorkspaceTab::Findings | WorkspaceTab::Sandbox
+                                    ) {
+                                        copy_current_finding(&mut state);
+                                    }
+                                }
+                                KeyCode::Char('r') => {
+                                    state.screen = UiScreen::Session;
+                                    spawn_bg_rescan(&mut state, &launch_cfg, None, false);
+                                }
+                                KeyCode::Char('s') => export_report(&mut state, "sarif"),
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        UiScreen::Session => {}
+                    }
+
+                    // === SESSION SCREEN KEYBOARD HANDLING ===
+
+                    // 1. Active Confirmation Dialog (Risky action ALWAYS defaults to 0 = No)
+                    if let Some(ref mut cm) = state.confirm_modal {
+                        let n = cm.options.len();
+                        match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                cm.selected = (cm.selected + 1) % n;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                cm.selected = (cm.selected + n - 1) % n;
+                            }
+                            KeyCode::Esc => {
+                                state.confirm_modal = None;
+                                state.push_tool_block(
+                                    SessionIcon::Info,
+                                    "Cancelled",
+                                    "",
+                                    "",
+                                    vec![SemLine::single("No changes made", TextRole::Muted)],
+                                    vec![],
+                                    "",
+                                    Vec::new(),
                                 );
                             }
+                            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                                let idx = usize::from(c as u8 - b'1');
+                                if idx < n {
+                                    let chosen = state.confirm_modal.take().unwrap();
+                                    apply_confirm_choice(idx, chosen, &mut state, &launch_cfg);
+                                }
+                            }
+                            KeyCode::Enter => {
+                                let chosen = state.confirm_modal.take().unwrap();
+                                apply_confirm_choice(
+                                    chosen.selected,
+                                    chosen,
+                                    &mut state,
+                                    &launch_cfg,
+                                );
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                        continue;
                     }
-                    continue;
-                }
-                if state.palette_mode {
+
+                    // 2. Active Picker Modal (/explain, /replay, /fix, /theme, Esc Esc Rewind)
+                    if let Some(ref mut pm) = state.picker_modal {
+                        let n = pm.items.len();
+                        match key.code {
+                            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                                pm.selected = (pm.selected + 1) % n;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') if n > 0 => {
+                                pm.selected = (pm.selected + n - 1) % n;
+                            }
+                            KeyCode::Esc => {
+                                state.picker_modal = None;
+                            }
+                            KeyCode::Enter => {
+                                let picked = state.picker_modal.take().unwrap();
+                                if let Some(item) = picked.items.get(picked.selected) {
+                                    let val = item.value.clone();
+                                    match picked.kind {
+                                        PickerKind::Explain => state.push_explain_block(&val),
+                                        PickerKind::Replay => {
+                                            let _ = execute_slash_action(
+                                                SlashAction::Replay(val),
+                                                &mut guard,
+                                                &mut state,
+                                                &launch_cfg,
+                                            );
+                                        }
+                                        PickerKind::Fix => {
+                                            let _ = execute_slash_action(
+                                                SlashAction::Fix(val),
+                                                &mut guard,
+                                                &mut state,
+                                                &launch_cfg,
+                                            );
+                                        }
+                                        PickerKind::Theme => {
+                                            let _ = execute_slash_action(
+                                                SlashAction::SetTheme(val),
+                                                &mut guard,
+                                                &mut state,
+                                                &launch_cfg,
+                                            );
+                                        }
+                                        PickerKind::Rewind => {
+                                            if val == "scan" {
+                                                state.session_blocks.clear();
+                                                state.push_initial_scan_block();
+                                            } else {
+                                                state.session_blocks.clear();
+                                                state.session_scroll = 0;
+                                                state.session_follow_bottom = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 3. Ctrl+R Reverse History Search
+                    if let Some(ref mut rq) = state.rev_search {
+                        match key.code {
+                            KeyCode::Esc => state.rev_search = None,
+                            KeyCode::Backspace => {
+                                rq.pop();
+                            }
+                            KeyCode::Enter => {
+                                let q = rq.to_ascii_lowercase();
+                                let found = state
+                                    .prompt_history
+                                    .iter()
+                                    .find(|h| h.to_ascii_lowercase().contains(&q))
+                                    .cloned();
+                                state.rev_search = None;
+                                if let Some(cmd) = found {
+                                    state.set_prompt_input(cmd);
+                                }
+                            }
+                            KeyCode::Char(c) => rq.push(c),
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 4. Esc interrupts active background job cleanly (`└ ✗ Interrupted by user`)
+                    if key.code == KeyCode::Esc && state.bg_running.is_some() {
+                        state.bg_running = None;
+                        state.bg_rx = None;
+                        let sym = state.theme.symbols();
+                        state.push_tool_block(
+                            SessionIcon::Err,
+                            "Interrupted",
+                            "",
+                            "",
+                            vec![SemLine::new(vec![
+                                SemSpan::new(format!("{} Interrupted", sym.err), TextRole::Danger),
+                                SemSpan::new(" by user", TextRole::Text),
+                            ])],
+                            vec![],
+                            "",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
+
+                    // 5. Global Claude-Code Session Shortcuts
+                    if key.code == KeyCode::BackTab {
+                        state.verify_mode = state.verify_mode.next();
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        match key.code {
+                            KeyCode::Char('r') | KeyCode::Char('R') => {
+                                state.rev_search = Some(String::new());
+                                continue;
+                            }
+                            KeyCode::Char('o') | KeyCode::Char('O') => {
+                                // Toggle expansion on the most recent collapsible Scan or Tool block
+                                if let Some(last_id) =
+                                    state.session_blocks.iter().rev().find_map(|b| match b {
+                                        SessionBlock::Scan(snap) => Some(snap.id),
+                                        SessionBlock::Tool {
+                                            id,
+                                            collapsible_lines,
+                                            ..
+                                        } if !collapsible_lines.is_empty() => Some(*id),
+                                        _ => None,
+                                    })
+                                    && !state.expanded_blocks.remove(&last_id)
+                                {
+                                    state.expanded_blocks.insert(last_id);
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('l') | KeyCode::Char('L') => {
+                                state.session_blocks.clear();
+                                state.session_scroll = 0;
+                                state.session_follow_bottom = true;
+                                continue;
+                            }
+                            KeyCode::Char('a') | KeyCode::Char('A') => {
+                                state.prompt_cursor = 0;
+                                continue;
+                            }
+                            KeyCode::Char('e') | KeyCode::Char('E') => {
+                                state.prompt_cursor = state.prompt_char_len();
+                                continue;
+                            }
+                            KeyCode::Char('k') | KeyCode::Char('K') => {
+                                let b = state.prompt_byte_index(state.prompt_cursor);
+                                state.prompt_input.truncate(b);
+                                state.menu_selected = 0;
+                                state.menu_touched = false;
+                                continue;
+                            }
+                            KeyCode::Char('u') | KeyCode::Char('U') => {
+                                state.clear_prompt();
+                                continue;
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                state.prompt_delete_prev_word();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // 6. Session Scroll & Full Mid-Line Prompt Box Editing
+                    let in_slash =
+                        state.prompt_input.starts_with('/') && !state.prompt_input.contains(' ');
+                    let at_q = extract_at_mention(&state.prompt_input).map(str::to_string);
+
                     match key.code {
-                        KeyCode::Esc => {
-                            state.palette_mode = false;
-                            state.palette_input.clear();
-                            state.palette_selected = 0;
+                        KeyCode::PageUp => {
+                            state.session_follow_bottom = false;
+                            state.session_scroll = state.session_scroll.saturating_sub(8);
                         }
-                        KeyCode::Up => {
-                            let matches = filter_slash_commands(&state.palette_input);
-                            if !matches.is_empty() {
-                                state.palette_selected = if state.palette_selected == 0 {
-                                    matches.len() - 1
-                                } else {
-                                    state.palette_selected - 1
-                                };
+                        KeyCode::PageDown => {
+                            state.session_scroll = state
+                                .session_scroll
+                                .saturating_add(8)
+                                .min(state.last_max_scroll);
+                            if state.session_scroll >= state.last_max_scroll {
+                                state.session_follow_bottom = true;
                             }
                         }
-                        KeyCode::Down => {
-                            let matches = filter_slash_commands(&state.palette_input);
-                            if !matches.is_empty() {
-                                state.palette_selected =
-                                    (state.palette_selected + 1) % matches.len();
+                        KeyCode::Left => {
+                            state.prompt_cursor = state.prompt_cursor.saturating_sub(1);
+                        }
+                        KeyCode::Right => {
+                            let max_c = state.prompt_char_len();
+                            state.prompt_cursor = (state.prompt_cursor + 1).min(max_c);
+                        }
+                        KeyCode::Home => {
+                            state.prompt_cursor = 0;
+                        }
+                        KeyCode::End => {
+                            state.prompt_cursor = state.prompt_char_len();
+                        }
+                        KeyCode::Delete => {
+                            state.prompt_delete_forward();
+                        }
+                        KeyCode::Char('?') if state.prompt_input.is_empty() => {
+                            state.show_shortcuts = !state.show_shortcuts;
+                        }
+                        KeyCode::Down if in_slash => {
+                            let m = filter_slash_commands(&state.prompt_input).len().min(8);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + 1) % m;
+                                state.menu_touched = true;
                             }
                         }
-                        KeyCode::Tab => {
-                            let matches = filter_slash_commands(&state.palette_input);
+                        KeyCode::Up if in_slash => {
+                            let m = filter_slash_commands(&state.prompt_input).len().min(8);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + m - 1) % m;
+                                state.menu_touched = true;
+                            }
+                        }
+                        KeyCode::Down if at_q.is_some() => {
+                            let m =
+                                filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
+                                    .len()
+                                    .min(6);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + 1) % m;
+                            }
+                        }
+                        KeyCode::Up if at_q.is_some() => {
+                            let m =
+                                filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files)
+                                    .len()
+                                    .min(6);
+                            if m > 0 {
+                                state.menu_selected = (state.menu_selected + m - 1) % m;
+                            }
+                        }
+                        KeyCode::Tab if in_slash => {
+                            let matches = filter_slash_commands(&state.prompt_input);
                             if let Some(spec) = matches
-                                .get(state.palette_selected.min(matches.len().saturating_sub(1)))
+                                .get(state.menu_selected.min(matches.len().saturating_sub(1)))
                             {
-                                state.palette_input = if spec.usage.contains('<') {
-                                    format!("{} ", spec.cmd)
-                                } else {
-                                    spec.cmd.to_string()
+                                let completed =
+                                    if spec.usage.contains('<') || spec.usage.contains('[') {
+                                        format!("{} ", spec.cmd)
+                                    } else {
+                                        spec.cmd.to_string()
+                                    };
+                                state.set_prompt_input(completed);
+                            } else if let Some(done) = complete_slash_input(&state.prompt_input) {
+                                state.set_prompt_input(done);
+                            }
+                        }
+                        KeyCode::Tab if at_q.is_some() => {
+                            let files =
+                                filter_repo_files(at_q.as_deref().unwrap_or(""), &state.repo_files);
+                            if let Some(f) =
+                                files.get(state.menu_selected.min(files.len().saturating_sub(1)))
+                                && let Some(pos) = state.prompt_input.rfind('@')
+                            {
+                                state.prompt_input.truncate(pos);
+                                state.prompt_input.push('@');
+                                state.prompt_input.push_str(f);
+                                state.prompt_input.push(' ');
+                                state.prompt_cursor = state.prompt_char_len();
+                                state.menu_selected = 0;
+                                state.menu_touched = false;
+                            }
+                        }
+                        KeyCode::Up if !in_slash && at_q.is_none() => {
+                            if !state.prompt_history.is_empty() {
+                                let next = match state.history_idx {
+                                    None => 0,
+                                    Some(i) => (i + 1).min(state.prompt_history.len() - 1),
                                 };
-                                state.palette_selected = 0;
-                            } else if let Some(done) = complete_slash_input(&state.palette_input) {
-                                state.palette_input = done;
-                                state.palette_selected = 0;
+                                state.history_idx = Some(next);
+                                let h = state.prompt_history[next].clone();
+                                state.set_prompt_input(h);
+                            }
+                        }
+                        KeyCode::Down if !in_slash && at_q.is_none() => match state.history_idx {
+                            Some(0) | None => {
+                                state.history_idx = None;
+                                state.clear_prompt();
+                            }
+                            Some(i) => {
+                                state.history_idx = Some(i - 1);
+                                let h = state.prompt_history[i - 1].clone();
+                                state.set_prompt_input(h);
+                            }
+                        },
+                        KeyCode::Esc => {
+                            if !state.prompt_input.is_empty() {
+                                state.clear_prompt();
+                                state.show_shortcuts = false;
+                                state.last_esc_at = None;
+                            } else if state.show_shortcuts {
+                                state.show_shortcuts = false;
+                                state.last_esc_at = None;
+                            } else if state.watch_active {
+                                state.watch_active = false;
+                                state.last_esc_at = None;
+                                state.push_tool_block(
+                                    SessionIcon::Ok,
+                                    "Watch",
+                                    "stopped",
+                                    "",
+                                    vec![SemLine::single("File watch stopped", TextRole::Muted)],
+                                    vec![],
+                                    "",
+                                    Vec::new(),
+                                );
+                            } else if state
+                                .last_esc_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(650))
+                                && !state.session_blocks.is_empty()
+                            {
+                                // Esc Esc Rewind picker (Claude Code!)
+                                state.last_esc_at = None;
+                                state.picker_modal = Some(PickerModal {
+                                    title: "Rewind session (Esc Esc)".into(),
+                                    items: vec![
+                                        PickerItem {
+                                            prefix: String::new(),
+                                            prefix_role: TextRole::Muted,
+                                            label: "Keep latest scan only".into(),
+                                            meta: "drops later blocks".into(),
+                                            value: "scan".into(),
+                                        },
+                                        PickerItem {
+                                            prefix: String::new(),
+                                            prefix_role: TextRole::Muted,
+                                            label: "Reset to welcome box".into(),
+                                            meta: "fresh scrollback".into(),
+                                            value: "clear".into(),
+                                        },
+                                    ],
+                                    selected: 0,
+                                    kind: PickerKind::Rewind,
+                                });
+                            } else {
+                                state.last_esc_at = Some(Instant::now());
                             }
                         }
                         KeyCode::Backspace => {
-                            state.palette_input.pop();
-                            if state.palette_input.is_empty() {
-                                state.palette_mode = false;
-                            }
-                            state.palette_selected = 0;
+                            state.prompt_backspace();
                         }
                         KeyCode::Enter => {
-                            let trimmed = state.palette_input.trim().to_string();
-                            let matches = filter_slash_commands(&trimmed);
-                            let picked = if !trimmed.contains(' ') {
-                                if matches.iter().any(|s| s.cmd == trimmed) {
-                                    None
-                                } else {
-                                    matches.get(
-                                        state.palette_selected.min(matches.len().saturating_sub(1)),
-                                    )
-                                }
-                            } else {
-                                None
-                            };
-
-                            if let Some(spec) = picked {
-                                if spec.usage.contains('<') {
-                                    state.palette_input = format!("{} ", spec.cmd);
-                                    state.palette_selected = 0;
+                            if let Some(ref at_tok) = at_q {
+                                let files = filter_repo_files(at_tok, &state.repo_files);
+                                if let Some(f) = files
+                                    .get(state.menu_selected.min(files.len().saturating_sub(1)))
+                                    && !f.eq_ignore_ascii_case(at_tok)
+                                    && let Some(pos) = state.prompt_input.rfind('@')
+                                {
+                                    state.prompt_input.truncate(pos);
+                                    state.prompt_input.push('@');
+                                    state.prompt_input.push_str(f);
+                                    state.prompt_input.push(' ');
+                                    state.prompt_cursor = state.prompt_char_len();
+                                    state.menu_selected = 0;
+                                    state.menu_touched = false;
                                     continue;
                                 }
-                                state.palette_mode = false;
-                                state.palette_input.clear();
-                                state.palette_selected = 0;
-                                if let Ok(action) = parse_slash_command(spec.cmd)
-                                    && execute_slash_action(
+                            }
+
+                            let mut raw = state.prompt_input.trim().to_string();
+                            let menu_touched = state.menu_touched;
+                            if in_slash {
+                                let matches = filter_slash_commands(&raw);
+                                // Never let substring matches hijack exact aliases (`/e`, `/y`, `/o`)
+                                // or unknown commands (`/x`). Only auto-pick from menu when:
+                                // (a) bare `/`, (b) user explicitly moved menu selection, or
+                                // (c) unambiguous prefix match that is not already an exact alias.
+                                let should_autocomplete = raw == "/"
+                                    || menu_touched
+                                    || (!is_exact_slash_or_alias(&raw)
+                                        && has_prefix_slash_match(&raw));
+                                if should_autocomplete
+                                    && !matches.iter().any(|m| m.cmd == raw)
+                                    && let Some(spec) = matches.get(
+                                        state.menu_selected.min(matches.len().saturating_sub(1)),
+                                    )
+                                {
+                                    raw = spec.cmd.to_string();
+                                }
+                            }
+                            state.clear_prompt();
+                            state.history_idx = None;
+                            state.show_shortcuts = false;
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            state.prompt_history.insert(0, raw.clone());
+                            state
+                                .session_blocks
+                                .push(SessionBlock::UserPrompt(raw.clone()));
+                            state.session_follow_bottom = true;
+
+                            let resolved_action = match parse_slash_command(&raw) {
+                                Ok(act) => Ok(act),
+                                Err(err) => {
+                                    let is_known_finding = state.graph.findings.iter().any(|f| {
+                                        f.id.eq_ignore_ascii_case(&raw)
+                                            || f.rule_id.eq_ignore_ascii_case(&raw)
+                                    }) || find_rule_doc(&raw).is_some();
+                                    if is_known_finding {
+                                        Ok(SlashAction::Explain(raw.clone()))
+                                    } else {
+                                        Err(err)
+                                    }
+                                }
+                            };
+
+                            match resolved_action {
+                                Ok(action) => {
+                                    if execute_slash_action(
                                         action,
                                         &mut guard,
                                         &mut state,
                                         &launch_cfg,
-                                    )
-                                {
-                                    break;
-                                }
-                            } else {
-                                state.palette_mode = false;
-                                state.palette_input.clear();
-                                state.palette_selected = 0;
-                                match parse_slash_command(&trimmed) {
-                                    Ok(action) => {
-                                        if execute_slash_action(
-                                            action,
-                                            &mut guard,
-                                            &mut state,
-                                            &launch_cfg,
-                                        ) {
-                                            break;
-                                        }
+                                    ) {
+                                        quit_now = true;
+                                        break;
                                     }
-                                    Err(err) => state.push_log(err),
+                                }
+                                Err(err) => {
+                                    let sym = state.theme.symbols();
+                                    state.push_tool_block(
+                                        SessionIcon::Err,
+                                        "Command",
+                                        raw,
+                                        "",
+                                        vec![SemLine::new(vec![
+                                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                                            SemSpan::new(err, TextRole::Text),
+                                        ])],
+                                        vec![],
+                                        "",
+                                        Vec::new(),
+                                    );
                                 }
                             }
                         }
                         KeyCode::Char(c) => {
-                            state.palette_input.push(c);
-                            state.palette_selected = 0;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                if state.search_mode {
-                    match key.code {
-                        KeyCode::Esc => {
-                            state.search_query.clear();
-                            state.search_mode = false;
-                            state.set_selected(0);
-                            state.push_log("Search cleared.".into());
-                        }
-                        KeyCode::Enter => {
-                            state.search_mode = false;
-                            let count = state.filtered_len_mut();
-                            state.push_log(format!(
-                                "Search locked: '{}' ({} matches)",
-                                state.search_query, count
-                            ));
-                        }
-                        KeyCode::Backspace => {
-                            state.search_query.pop();
-                            state.set_selected(0);
-                        }
-                        KeyCode::Char(c) => {
-                            state.search_query.push(c);
-                            state.set_selected(0);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    match key.code {
-                        KeyCode::Char('f') | KeyCode::Char('F') => {
-                            state.workspace = WorkspaceTab::Findings;
-                            state.search_mode = true;
-                            continue;
-                        }
-                        KeyCode::Char('d') | KeyCode::Char('D') => {
-                            step_workspace_selection(&mut state, 8, None);
-                            continue;
-                        }
-                        KeyCode::Char('u') | KeyCode::Char('U') => {
-                            step_workspace_selection(&mut state, -8, None);
-                            continue;
+                            state.prompt_insert_char(c);
+                            state.show_shortcuts = false;
                         }
                         _ => {}
                     }
                 }
-
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('?') => {
-                        state.show_help = !state.show_help;
-                    }
-                    KeyCode::Char('/') => {
-                        state.palette_mode = true;
-                        state.palette_input = "/".to_string();
-                        state.palette_selected = 0;
-                    }
-                    KeyCode::Char('1') => {
-                        state.workspace = WorkspaceTab::Overview;
-                        state.persist_prefs();
-                    }
-                    KeyCode::Char('2') => {
-                        state.workspace = WorkspaceTab::Findings;
-                        state.persist_prefs();
-                    }
-                    KeyCode::Char('3') => {
-                        state.workspace = WorkspaceTab::Sandbox;
-                        state.persist_prefs();
-                    }
-                    KeyCode::Char('4') => {
-                        state.workspace = WorkspaceTab::Rules;
-                        state.persist_prefs();
-                    }
-                    KeyCode::Char('t') => {
-                        state.detail_tab = state.detail_tab.next();
-                        state.persist_prefs();
-                        state.push_log(format!("Detail tab: {}", state.detail_tab.label()));
-                    }
-                    KeyCode::Char('b') => {
-                        state.hide_baselined = !state.hide_baselined;
-                        state.invalidate_filter_cache();
-                        state.set_selected(0);
-                        state.persist_prefs();
-                        state.push_log(if state.hide_baselined {
-                            "Baseline filter: ON (Net-New only).".into()
-                        } else {
-                            "Baseline filter: OFF (showing all findings).".into()
-                        });
-                    }
-                    KeyCode::Char('c') => {
-                        state.category_filter = state.category_filter.next();
-                        state.set_selected(0);
-                        state.persist_prefs();
-                        state.push_log(format!(
-                            "Category filter: {}",
-                            state.category_filter.label()
-                        ));
-                    }
-                    KeyCode::Char('z') => {
-                        state.zoom_source = !state.zoom_source;
-                        state.push_log(if state.zoom_source {
-                            "Source Inspector zoomed ([z] restore).".into()
-                        } else {
-                            "Split dashboard restored.".into()
-                        });
-                    }
-                    KeyCode::Char('[') => {
-                        state.source_scroll = state.source_scroll.saturating_sub(3);
-                    }
-                    KeyCode::Char(']') => {
-                        state.source_scroll = state.source_scroll.saturating_add(3);
-                    }
-                    KeyCode::Char('\\') => {
-                        state.source_scroll = 0;
-                    }
-                    KeyCode::Char('f') => {
-                        state.filter_mode = state.filter_mode.next();
-                        state.set_selected(0);
-                        state.persist_prefs();
-                        state.push_log(format!("Filter set to: {}", state.filter_mode.label()));
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        step_workspace_selection(&mut state, 1, None);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        step_workspace_selection(&mut state, -1, None);
-                    }
-                    KeyCode::PageDown => {
-                        step_workspace_selection(&mut state, 5, None);
-                    }
-                    KeyCode::PageUp => {
-                        step_workspace_selection(&mut state, -5, None);
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => {
-                        step_workspace_selection(&mut state, 0, Some(false));
-                    }
-                    KeyCode::End | KeyCode::Char('G') => {
-                        step_workspace_selection(&mut state, 0, Some(true));
-                    }
-                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                        if let Some(cur) = state.current_finding()
-                            && !cur.witness_path.is_empty()
-                        {
-                            state.selected_hop = (state.selected_hop + 1) % cur.witness_path.len();
-                            state.source_scroll = 0;
-                        }
-                    }
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        if let Some(cur) = state.current_finding()
-                            && !cur.witness_path.is_empty()
-                        {
-                            state.selected_hop = if state.selected_hop == 0 {
-                                cur.witness_path.len() - 1
-                            } else {
-                                state.selected_hop - 1
-                            };
-                            state.source_scroll = 0;
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if state.bg_running.is_some() {
-                            state.push_log("Background job already running...".into());
-                        } else if let Some(cur) = state.current_finding() {
-                            state.push_wire_event(format!(
-                                "[QUEUE] Starting bwrap replay for {}...",
-                                cur.id
-                            ));
-                            spawn_bg_replay(&mut state, &launch_cfg, cur);
-                        }
-                    }
-                    KeyCode::Char('r') => {
-                        if state.bg_running.is_some() {
-                            state.push_log("Background job already running...".into());
-                        } else {
-                            spawn_bg_rescan(&mut state, &launch_cfg);
-                        }
-                    }
-                    KeyCode::Char('p') => {
-                        if state.bg_running.is_some() {
-                            state.push_log("Background job already running...".into());
-                        } else if let Some(cur) = state.current_finding() {
-                            let v_opt = state.verified_map.get(&cur.id).cloned();
-                            spawn_bg_patch(&mut state, &launch_cfg, cur, v_opt);
-                        }
-                    }
-                    KeyCode::Char('e') | KeyCode::Char('o') => {
-                        edit_current_finding(&mut guard, &mut state);
-                    }
-                    KeyCode::Char('y') => copy_current_finding(&mut state),
-                    KeyCode::Char('L') => {
-                        state.show_logs = !state.show_logs;
-                    }
-                    KeyCode::Char('s') => export_report(&mut state, "sarif"),
-                    _ => {}
-                }
+                _ => {}
             }
-            _ => {}
+        }
+        if quit_now {
+            break;
         }
     }
 
     Ok(())
 }
 
-fn open_path_in_browser(path: &std::path::Path) -> std::io::Result<std::process::Child> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Invoke explorer.exe directly (no cmd.exe shell parsing of &, |, ^, %).
-        Command::new("explorer.exe")
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Command::new("xdg-open")
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+fn apply_confirm_choice(
+    idx: usize,
+    modal: ConfirmModal,
+    state: &mut TuiState,
+    launch_cfg: &TuiLaunchConfig,
+) {
+    let sym = state.theme.symbols();
+    match modal.kind {
+        ConfirmKind::OverwriteBaseline => {
+            if idx != 1 {
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Baseline",
+                    "write",
+                    "",
+                    vec![SemLine::single(
+                        "Kept existing baseline (default No)",
+                        TextRole::Muted,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                return;
+            }
+            match write_baseline_file(&state.project_root, &state.graph.findings) {
+                Ok(n) => {
+                    state.baseline_keys = load_baseline_keys(&state.project_root);
+                    state.invalidate_filter_cache();
+                    state.set_selected(0);
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Baseline",
+                        "write",
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(
+                                format!("Wrote {} entries to .shellmind-guard/baseline.json", n),
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("Baseline write failed: {}", e);
+                    state.push_log_entry("ERROR", msg.clone());
+                    state.push_tool_block(
+                        SessionIcon::Err,
+                        "Baseline",
+                        "write",
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            SemSpan::new(msg, TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        ConfirmKind::OverwritePatchFile { rel_path, diff } => {
+            if idx != 1 {
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Save",
+                    rel_path,
+                    "",
+                    vec![SemLine::single(
+                        "Kept existing file (default No)",
+                        TextRole::Muted,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                return;
+            }
+            match validate_safe_patch_save_rel(&rel_path)
+                .and_then(|p| write_patch_diff_confined(&state.project_root, &p, &diff))
+            {
+                Ok(bytes) => {
+                    state.push_log_entry("INFO", format!("Overwrote {} ({} B)", rel_path, bytes));
+                    state.push_tool_block(
+                        SessionIcon::Ok,
+                        "Save",
+                        rel_path.clone(),
+                        "0 ANSI bytes",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.ok), TextRole::Success),
+                            SemSpan::new(
+                                format!("Wrote {} ({} bytes)", rel_path, bytes),
+                                TextRole::Text,
+                            ),
+                        ])],
+                        vec![SemLine::single(
+                            format!("      apply with: git apply {}", rel_path),
+                            TextRole::Muted,
+                        )],
+                        "",
+                        Vec::new(),
+                    );
+                }
+                Err(msg) => {
+                    state.push_log_entry("ERROR", msg.clone());
+                    state.push_tool_block(
+                        SessionIcon::Err,
+                        "Save",
+                        rel_path,
+                        "",
+                        vec![SemLine::new(vec![
+                            SemSpan::new(format!("{} ", sym.err), TextRole::Danger),
+                            SemSpan::new(msg, TextRole::Text),
+                        ])],
+                        vec![],
+                        "",
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        ConfirmKind::UnsafeHostFallback { scope, show_all } => {
+            if idx != 1 {
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Scan",
+                    "--unsafe-host-fallback",
+                    "",
+                    vec![SemLine::single(
+                        "Aborted - default No preserved (sandbox kept)",
+                        TextRole::Muted,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                return;
+            }
+            state.unsafe_host_fallback = true;
+            state.push_log_entry(
+                "WARN",
+                "Unsafe host fallback enabled for this session (unsandboxed replay).".into(),
+            );
+            spawn_bg_rescan(state, launch_cfg, scope, show_all);
+        }
+        ConfirmKind::LabTraffic => {
+            if idx != 1 {
+                state.push_tool_block(
+                    SessionIcon::Info,
+                    "Lab",
+                    "cancelled",
+                    "",
+                    vec![SemLine::single(
+                        "No packets sent (offline)",
+                        TextRole::Muted,
+                    )],
+                    vec![],
+                    "",
+                    Vec::new(),
+                );
+                return;
+            }
+            state.push_tool_block(
+                SessionIcon::Warn,
+                "Lab",
+                "loopback tools",
+                "IMDS/link-local blocked",
+                vec![SemLine::single(
+                    "Active probes send live traffic - loopback default",
+                    TextRole::Text,
+                )],
+                vec![
+                    SemLine::new(vec![
+                        SemSpan::new("      DAST   ", TextRole::TextBold),
+                        SemSpan::new("smg dast http://127.0.0.1:3000", TextRole::Accent),
+                    ]),
+                    SemLine::new(vec![
+                        SemSpan::new("      TLS    ", TextRole::TextBold),
+                        SemSpan::new("smg tls 127.0.0.1:443", TextRole::Accent),
+                    ]),
+                    SemLine::new(vec![
+                        SemSpan::new("      Proxy  ", TextRole::TextBold),
+                        SemSpan::new(
+                            "smg proxy --listen 127.0.0.1:8099 --mitm-ca",
+                            TextRole::Accent,
+                        ),
+                    ]),
+                    SemLine::new(vec![
+                        SemSpan::new("      IDOR   ", TextRole::TextBold),
+                        SemSpan::new(
+                            "smg idor --url http://127.0.0.1:3000/api/invoices/1",
+                            TextRole::Accent,
+                        ),
+                    ]),
+                ],
+                "",
+                Vec::new(),
+            );
+        }
     }
 }
 
@@ -3607,10 +4901,10 @@ mod tests {
     use super::*;
     use crate::session::encode_base64;
     use ratatui::backend::TestBackend;
+    use smg_core::{CliTheme, EnvSnapshot};
     use smg_graph::{GuardKind, SinkKind, TraceHop};
 
-    #[test]
-    fn test_tui_renders_cleanly_at_120x36_and_80x24() {
+    fn sample_graph() -> (GraphAnalysisResult, Vec<VerifiedFinding>) {
         let graph = GraphAnalysisResult {
             parsed_files: 5,
             symbol_count: 8,
@@ -3623,7 +4917,7 @@ mod tests {
                 id: "SMG-RACE-002".into(),
                 rule_id: "SMG-RACE-001".into(),
                 severity: "CRITICAL".into(),
-                title: "Missing tx lock".into(),
+                title: "Double refund: balance checked outside a lock".into(),
                 file: "src/db/queries.ts".into(),
                 line: 1,
                 status: "PROVEN".into(),
@@ -3643,280 +4937,6 @@ mod tests {
                         line: 1,
                     },
                 ],
-                remediation: String::new(),
-                proof_reasons: Vec::new(),
-            }],
-        };
-        let verified = vec![VerifiedFinding {
-            finding_id: "SMG-RACE-002".into(),
-            rule_id: "SMG-RACE-001".into(),
-            entry_route: "POST /api/v1/checkout/withdraw".into(),
-            status: VerificationStatus::Proven,
-            evidence: "Last-Byte Sync (10x): 10x HTTP 2xx".into(),
-            replay_cmd: "smg replay SMG-RACE-002".into(),
-        }];
-
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-            .join("vuln-payment-node");
-        let mut state = TuiState::new(&root, graph, verified, 120);
-
-        for (w, h) in [(120, 36), (80, 24)] {
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-        }
-    }
-
-    #[test]
-    fn test_tui_smg_branding_and_scrollable_queue_with_20_findings() {
-        let mut findings = Vec::new();
-        for i in 0..20usize {
-            findings.push(LatticeFinding {
-                id: format!("SMG-AUTH-{:03}", i + 1),
-                rule_id: "SMG-AUTH-001".into(),
-                severity: if i % 4 == 0 { "CRITICAL" } else { "HIGH" }.into(),
-                title: format!("Missing auth guard #{}", i + 1),
-                file: "src/routes/checkout.ts".into(),
-                line: 8,
-                status: "SUSPECT_UNGUARDED".into(),
-                confidence: Confidence::Confirmed,
-                entry_route: format!("POST /api/v1/route-{}", i + 1),
-                sink_kind: SinkKind::BalanceUpdate,
-                missing_guard: GuardKind::Auth,
-                witness_path: vec![TraceHop {
-                    file: "src/routes/checkout.ts".into(),
-                    symbol: format!("handler_{}", i + 1),
-                    line: 8,
-                }],
-                remediation: "Attach requireAuth middleware.".into(),
-                proof_reasons: Vec::new(),
-            });
-        }
-        let graph = GraphAnalysisResult {
-            parsed_files: 12,
-            symbol_count: 42,
-            edge_count: 35,
-            route_entries: 20,
-            active_domains: vec!["web".to_string()],
-            route_schemas: Vec::new(),
-            degraded_files: 0,
-            findings,
-        };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-            .join("vuln-payment-node");
-        let mut state = TuiState::new(&root, graph, Vec::new(), 45);
-        state.set_selected(15);
-        assert_eq!(state.list_state.selected(), Some(15));
-
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-
-        let buf = terminal.backend().buffer();
-        let top_row: String = (0..100).map(|x| buf[(x, 1)].symbol()).collect();
-        assert!(
-            top_row.contains("SMG") && top_row.contains("PROVEN"),
-            "Expected SMG header and visible PROVEN pill on compact terminal: {}",
-            top_row
-        );
-    }
-
-    #[test]
-    fn test_tui_search_category_and_sort_ordering() {
-        let f1 = LatticeFinding {
-            id: "SMG-INJ-001".into(),
-            rule_id: "SMG-SQLI-001".into(),
-            severity: "HIGH".into(),
-            title: "SQL injection in user query".into(),
-            file: "src/users.ts".into(),
-            line: 12,
-            status: "SUSPECT".into(),
-            confidence: Confidence::Confirmed,
-            entry_route: "GET /api/users".into(),
-            sink_kind: SinkKind::SqlInjection,
-            missing_guard: GuardKind::SqlSanitizer,
-            witness_path: vec![TraceHop {
-                file: "src/users.ts".into(),
-                symbol: "findUsers".into(),
-                line: 12,
-            }],
-            remediation: "Use parameterized query.".into(),
-            proof_reasons: Vec::new(),
-        };
-        let f2 = LatticeFinding {
-            id: "SMG-AUTH-002".into(),
-            rule_id: "SMG-AUTH-001".into(),
-            severity: "CRITICAL".into(),
-            title: "Unauth refund endpoint".into(),
-            file: "src/refund.ts".into(),
-            line: 5,
-            status: "SUSPECT".into(),
-            confidence: Confidence::Confirmed,
-            entry_route: "POST /api/refund".into(),
-            sink_kind: SinkKind::PaymentMutation,
-            missing_guard: GuardKind::Auth,
-            witness_path: vec![TraceHop {
-                file: "src/refund.ts".into(),
-                symbol: "handleRefund".into(),
-                line: 5,
-            }],
-            remediation: "Require auth middleware.".into(),
-            proof_reasons: Vec::new(),
-        };
-        let f3 = LatticeFinding {
-            id: "SMG-RACE-003".into(),
-            rule_id: "SMG-RACE-001".into(),
-            severity: "MEDIUM".into(),
-            title: "Race on balance debit".into(),
-            file: "src/debit.ts".into(),
-            line: 19,
-            status: "SUSPECT".into(),
-            confidence: Confidence::Heuristic,
-            entry_route: "POST /api/debit".into(),
-            sink_kind: SinkKind::BalanceUpdate,
-            missing_guard: GuardKind::TxLock,
-            witness_path: vec![],
-            remediation: "Use DB transaction.".into(),
-            proof_reasons: Vec::new(),
-        };
-        let graph = GraphAnalysisResult {
-            parsed_files: 3,
-            symbol_count: 3,
-            edge_count: 1,
-            route_entries: 3,
-            active_domains: vec!["web".into()],
-            route_schemas: Vec::new(),
-            degraded_files: 0,
-            findings: vec![f3, f1, f2],
-        };
-        // Mark SMG-RACE-003 (MEDIUM) as PROVEN -> must sort first ahead of CRITICAL
-        let verified = vec![VerifiedFinding {
-            finding_id: "SMG-RACE-003".into(),
-            rule_id: "SMG-RACE-001".into(),
-            entry_route: "POST /api/debit".into(),
-            status: VerificationStatus::Proven,
-            evidence: "Proven race".into(),
-            replay_cmd: "smg replay SMG-RACE-003 .".into(),
-        }];
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-            .join("vuln-payment-node");
-        let mut state = TuiState::new(&root, graph, verified, 10);
-        assert_eq!(state.graph.findings[0].id, "SMG-RACE-003");
-        assert_eq!(state.graph.findings[1].id, "SMG-AUTH-002");
-        assert_eq!(state.graph.findings[2].id, "SMG-INJ-001");
-
-        state.category_filter = CategoryFilter::Injection;
-        assert_eq!(state.filtered_findings().len(), 1);
-        assert_eq!(state.filtered_findings()[0].id, "SMG-INJ-001");
-
-        state.category_filter = CategoryFilter::All;
-        state.search_query = "refund".into();
-        assert_eq!(state.filtered_findings().len(), 1);
-        assert_eq!(state.filtered_findings()[0].id, "SMG-AUTH-002");
-    }
-
-    #[test]
-    fn test_tui_zoom_patch_diff_bg_events_and_osc52() {
-        assert_eq!(encode_base64(b""), "");
-        assert_eq!(encode_base64(b"SMG"), "U01H");
-        assert_eq!(encode_base64(b"smg!"), "c21nIQ==");
-
-        let graph = GraphAnalysisResult {
-            parsed_files: 1,
-            symbol_count: 1,
-            edge_count: 0,
-            route_entries: 1,
-            active_domains: vec!["web".into()],
-            route_schemas: Vec::new(),
-            degraded_files: 0,
-            findings: vec![LatticeFinding {
-                id: "SMG-RACE-002".into(),
-                rule_id: "SMG-RACE-001".into(),
-                severity: "CRITICAL".into(),
-                title: "Missing tx lock".into(),
-                file: "src/db/queries.ts".into(),
-                line: 1,
-                status: "SUSPECT".into(),
-                confidence: Confidence::Confirmed,
-                entry_route: "POST /api/v1/checkout/withdraw".into(),
-                sink_kind: SinkKind::BalanceUpdate,
-                missing_guard: GuardKind::TxLock,
-                witness_path: vec![TraceHop {
-                    file: "src/routes/checkout.ts".into(),
-                    symbol: "withdraw".into(),
-                    line: 8,
-                }],
-                remediation: "Lock transaction.".into(),
-                proof_reasons: Vec::new(),
-            }],
-        };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-            .join("vuln-payment-node");
-        let mut state = TuiState::new(&root, graph, Vec::new(), 15);
-        state.zoom_source = true;
-        state.source_scroll = 2;
-        state.search_mode = true;
-        state.search_query = "withdraw".into();
-
-        let (tx, rx) = mpsc::channel();
-        state.bg_running = Some(("Apply-check...".into(), 3));
-        state.bg_rx = Some(rx);
-        tx.send(BgEvent::Patch {
-            fid: "SMG-RACE-002".into(),
-            content: "minimal context".into(),
-            diff: Some("--- a/src/routes/checkout.ts\n+++ b/src/routes/checkout.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n".into()),
-            note: "Diff ready".into(),
-        })
-        .unwrap();
-        handle_bg_events(&mut state);
-        assert!(state.bg_running.is_none());
-        assert!(state.patch_modal.is_some());
-        assert!(state.patch_diff.is_some());
-
-        let backend = TestBackend::new(110, 32);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-    }
-
-    #[test]
-    fn test_tui_workspaces_detail_tabs_and_slash_palette_render() {
-        let graph = GraphAnalysisResult {
-            parsed_files: 4,
-            symbol_count: 10,
-            edge_count: 7,
-            route_entries: 3,
-            active_domains: vec!["web".into(), "concurrency".into()],
-            route_schemas: Vec::new(),
-            degraded_files: 0,
-            findings: vec![LatticeFinding {
-                id: "SMG-RACE-002".into(),
-                rule_id: "SMG-RACE-001".into(),
-                severity: "CRITICAL".into(),
-                title: "Missing tx lock".into(),
-                file: "src/db/queries.ts".into(),
-                line: 1,
-                status: "PROVEN".into(),
-                confidence: Confidence::Proven,
-                entry_route: "POST /api/v1/checkout/withdraw".into(),
-                sink_kind: SinkKind::BalanceUpdate,
-                missing_guard: GuardKind::TxLock,
-                witness_path: vec![TraceHop {
-                    file: "src/routes/checkout.ts".into(),
-                    symbol: "withdraw".into(),
-                    line: 8,
-                }],
                 remediation: "Use SELECT ... FOR UPDATE".into(),
                 proof_reasons: Vec::new(),
             }],
@@ -3926,63 +4946,356 @@ mod tests {
             rule_id: "SMG-RACE-001".into(),
             entry_route: "POST /api/v1/checkout/withdraw".into(),
             status: VerificationStatus::Proven,
-            evidence: "2/2 concurrent overdraft succeeded".into(),
+            evidence: "Last-Byte Sync (12x): 5 refunds paid".into(),
             replay_cmd: "smg replay SMG-RACE-002".into(),
         }];
+        (graph, verified)
+    }
+
+    #[test]
+    fn test_claude_style_session_triage_and_trust_render_cleanly_across_sizes_and_ascii() {
+        let (graph, verified) = sample_graph();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("fixtures")
             .join("vuln-payment-node");
-        let mut state = TuiState::new(&root, graph, verified, 25);
+        let mut state = TuiState::new(&root, graph, verified, 120);
+        state.push_explain_block("SMG-RACE-002");
 
-        for (w, h) in [(100, 24), (120, 36)] {
-            for ws in WorkspaceTab::ALL {
-                state.workspace = ws;
+        for (w, h) in [(80, 24), (100, 30), (120, 36)] {
+            for screen in [UiScreen::Session, UiScreen::Triage, UiScreen::Trust] {
+                state.screen = screen;
                 let backend = TestBackend::new(w, h);
                 let mut terminal = Terminal::new(backend).unwrap();
-                terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-                let buf = terminal.backend().buffer();
-                let text: String = (0..h)
-                    .flat_map(|y| (0..w).map(move |x| buf[(x, y)].symbol()))
-                    .collect();
-                assert!(text.contains("SMG"));
+                terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
             }
-
-            state.workspace = WorkspaceTab::Findings;
-            for dt in [
-                DetailTab::TraceSource,
-                DetailTab::ProofDiff,
-                DetailTab::RuleDocs,
-            ] {
-                state.detail_tab = dt;
-                let backend = TestBackend::new(w, h);
-                let mut terminal = Terminal::new(backend).unwrap();
-                terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-            }
-
-            state.palette_mode = true;
-            state.palette_input = "/re".into();
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| render_ui(f, &mut state)).unwrap();
-            let buf = terminal.backend().buffer();
-            let text: String = (0..h)
-                .flat_map(|y| (0..w).map(move |x| buf[(x, y)].symbol()))
-                .collect();
-            assert!(text.contains("/replay"));
-            assert!(text.contains("smg>"));
-            state.palette_mode = false;
         }
+
+        // Verify LC_ALL=C ASCII mode renders true `+---+` borders and `[OK]` / `>` glyphs
+        let ascii_env = EnvSnapshot::from_map(&HashMap::from([("LC_ALL", "C")]));
+        state.theme = TuiTheme::new(CliTheme::resolve(
+            Some(ThemeName::Ansi),
+            ThemeName::Ansi,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            true,
+            false,
+            false,
+            &ascii_env,
+        ));
+        state.screen = UiScreen::Session;
+        state.session_blocks.clear();
+        state.push_initial_scan_block();
+        state.push_explain_block("SMG-RACE-002");
+        for screen in [UiScreen::Session, UiScreen::Triage, UiScreen::Trust] {
+            state.screen = screen;
+            let tabs: &[WorkspaceTab] = if screen == UiScreen::Triage {
+                &WorkspaceTab::ALL
+            } else {
+                &[WorkspaceTab::Findings]
+            };
+            for &ws in tabs {
+                state.workspace = ws;
+                let backend = TestBackend::new(100, 30);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+                let buf = terminal.backend().buffer();
+                for y in 0..30 {
+                    for x in 0..100 {
+                        let cell = &buf[(x, y)];
+                        assert_eq!(
+                            cell.bg,
+                            ratatui::style::Color::Reset,
+                            "ASCII mode must have 0 bg fills at ({x},{y}) in {screen:?}/{ws:?}"
+                        );
+                        assert!(
+                            cell.symbol().is_ascii(),
+                            "LC_ALL=C leaked non-ASCII {:?} at ({x},{y}) in {screen:?}/{ws:?}",
+                            cell.symbol()
+                        );
+                    }
+                }
+            }
+        }
+        state.screen = UiScreen::Session;
+        state.session_follow_bottom = false;
+        state.session_scroll = 0;
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let full: String = (0..30)
+            .flat_map(|y| (0..100).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(
+            full.contains(".----."),
+            "Expected ASCII Guard Sentinel emblem under LC_ALL=C"
+        );
+        assert!(
+            full.contains("/[ o  o ]\\"),
+            "Expected ASCII Guard Sentinel visor under LC_ALL=C"
+        );
+        assert!(full.contains("ShellMind Guard"));
+        assert!(full.contains("type a command or a finding ID"));
+        assert!(full.contains("/ commands - ? keys"));
+        assert!(
+            !full.contains("TTY UTF-8"),
+            "Top telemetry bar must not appear in Session"
+        );
+
+        // Verify boxed Trust modal still uses pure ASCII `+---` border under LC_ALL=C
+        state.screen = UiScreen::Trust;
+        let backend_t = TestBackend::new(100, 30);
+        let mut terminal_t = Terminal::new(backend_t).unwrap();
+        terminal_t
+            .draw(|f| views::render_app(f, &mut state))
+            .unwrap();
+        let buf_t = terminal_t.backend().buffer();
+        let full_t: String = (0..30)
+            .flat_map(|y| (0..100).map(move |x| buf_t[(x, y)].symbol()))
+            .collect();
+        assert!(
+            full_t.contains("+---"),
+            "Expected ASCII +--- box border on Trust modal"
+        );
     }
 
     #[test]
-    fn test_tui_baseline_cache_and_vim_stepping() {
+    fn test_reference_slide7_patch_diff_open_prompt_and_real_fixture_mitigation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("vuln-payment-node");
+        let cfg = ShellMindGuardConfig::default();
+        let summary = scan_repository(&root, &cfg).unwrap();
+        let graph = smg_graph::analyze_codebase(&summary.files, &cfg).unwrap();
+
+        // Both SMG-RACE-001 and SMG-AUTH-001 in vuln-payment-node must synthesize real valid diffs
+        // and verify as MITIGATED on an isolated copy without touching the fixture!
+        let race = graph
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SMG-RACE-001")
+            .expect("vuln-payment-node must contain SMG-RACE-001");
+        let race_diff = synthesize_deterministic_codemod_diff(&root, race)
+            .expect("SMG-RACE-001 must synthesize a real deterministic diff");
+        assert!(
+            race_diff.contains("src/services/ledger.ts"),
+            "TxLock codemod should patch service boundary src/services/ledger.ts, got:\n{race_diff}"
+        );
+        let probe = SandboxProbeConfig::from_sandbox_config(&cfg.sandbox);
+        let race_check = verify_patch_in_isolated_copy(&ApplyCheckParams {
+            project_root: &root,
+            cfg: &cfg,
+            finding: race,
+            raw_diff: &race_diff,
+            boot_cmd: None,
+            port: 39911,
+            sync_race: 12,
+            unsafe_host_fallback: false,
+            probe_cfg: &probe,
+        })
+        .unwrap();
+        assert!(
+            race_check.mitigated,
+            "Isolated copy check must mitigate SMG-RACE-001, got: {}",
+            race_check.summary
+        );
+
+        let auth = graph
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SMG-AUTH-001")
+            .expect("vuln-payment-node must contain SMG-AUTH-001");
+        let auth_diff = synthesize_deterministic_codemod_diff(&root, auth)
+            .expect("SMG-AUTH-001 must synthesize a real deterministic diff");
+        assert!(
+            auth_diff.contains("src/routes/checkout.ts"),
+            "Auth codemod should patch entry route src/routes/checkout.ts, got:\n{auth_diff}"
+        );
+        let auth_check = verify_patch_in_isolated_copy(&ApplyCheckParams {
+            project_root: &root,
+            cfg: &cfg,
+            finding: auth,
+            raw_diff: &auth_diff,
+            boot_cmd: None,
+            port: 39911,
+            sync_race: 12,
+            unsafe_host_fallback: false,
+            probe_cfg: &probe,
+        })
+        .unwrap();
+        assert!(
+            auth_check.mitigated,
+            "Isolated copy check must mitigate SMG-AUTH-001, got: {}",
+            auth_check.summary
+        );
+
+        // Render Slide-7 style Patch + Check + Note + Open Dual-Hairline Prompt + Live Status Bar
+        let mut state = TuiState::new(&root, graph, Vec::new(), 25);
+        state.session_blocks.clear();
+        state
+            .session_blocks
+            .push(SessionBlock::UserPrompt("/patch SMG-RACE-001".into()));
+        let ledger_lines = state.read_lines_contained("src/services/ledger.ts");
+        let parsed = views::format_numbered_diff_lines(
+            &race_diff,
+            &ledger_lines,
+            "src/services/ledger.ts",
+            92,
+            state.theme,
+        );
+        assert!(parsed.added >= 3 && parsed.removed >= 1);
+        state.session_blocks.push(SessionBlock::PatchDiff {
+            fallback_file: parsed.display_file,
+            file_lines: ledger_lines,
+            raw_diff: race_diff.clone(),
+        });
+        let sym = state.theme.symbols();
+        state.push_tool_block(
+            SessionIcon::Ok,
+            "Check",
+            "syntax + graph lattice against the copy",
+            "",
+            vec![SemLine::new(vec![
+                SemSpan::new(format!("{} MITIGATED", sym.ok), TextRole::Success),
+                SemSpan::new("  syntax valid, finding eliminated", TextRole::Text),
+            ])],
+            vec![SemLine::new(vec![
+                SemSpan::new("      ", TextRole::Text),
+                SemSpan::new(format!("{} ", sym.warn), TextRole::Warning),
+                SemSpan::new(
+                    "Not checked: your tests, other callers, runtime replay (--boot-cmd)",
+                    TextRole::Text,
+                ),
+            ])],
+            "",
+            Vec::new(),
+        );
+        state.push_note_block(SemLine::new(vec![
+            SemSpan::new("Your files are unchanged. ", TextRole::Text),
+            SemSpan::new("/patch save", TextRole::TextBold),
+            SemSpan::new("  writes fix.diff", TextRole::Muted),
+        ]));
+
+        let backend = TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..32)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let screen_txt = rows.join("\n");
+
+        // Zero background fills on every single cell
+        for y in 0..32 {
+            for x in 0..100 {
+                assert_eq!(buf[(x, y)].bg, ratatui::style::Color::Reset);
+            }
+        }
+        // Verify exact Slide 7 structure
+        assert!(screen_txt.contains("Patch(src/services/ledger.ts)"));
+        assert!(screen_txt.contains("on a copy"));
+        assert!(screen_txt.contains("Added "));
+        assert!(screen_txt.contains("processWithdrawal"));
+        assert!(
+            !screen_txt.contains("--- a/"),
+            "Inline numbered diff must not show raw git headers"
+        );
+        assert!(
+            !screen_txt.contains("@@ -"),
+            "Inline numbered diff must not show raw @@ hunk headers"
+        );
+        assert!(screen_txt.contains("MITIGATED"));
+        assert!(screen_txt.contains("Not checked: your tests, other callers"));
+        assert!(screen_txt.contains("Your files are unchanged."));
+        assert!(screen_txt.contains("/patch save"));
+        assert!(screen_txt.contains("type a command or a finding ID"));
+        assert!(screen_txt.contains("2 blocking"));
+        assert!(screen_txt.contains("network off"));
+        assert!(screen_txt.contains("/ commands"));
+        assert!(screen_txt.contains("? keys"));
+        // Open dual-hairline prompt must NOT have boxed vertical side borders on the prompt input row
+        let prompt_row = rows
+            .iter()
+            .find(|r| r.contains("type a command or a finding ID"))
+            .expect("Prompt input row must be visible");
+        assert!(!prompt_row.contains('│') && !prompt_row.contains('|'));
+
+        // Verify safe /patch save path confinement
+        assert!(validate_safe_patch_save_rel("../escape.diff").is_err());
+        assert!(validate_safe_patch_save_rel("/etc/passwd").is_err());
+        assert!(validate_safe_patch_save_rel(".git/config").is_err());
+        assert!(validate_safe_patch_save_rel("fix.diff").is_ok());
+
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("smg_tui_base_{}", nanos));
+        let tmp = std::env::temp_dir().join(format!("smg_patch_save_{}", nanos));
+        fs::create_dir_all(&tmp).unwrap();
+        let rel = validate_safe_patch_save_rel("fix.diff").unwrap();
+        let bytes = write_patch_diff_confined(&tmp, &rel, &race_diff).unwrap();
+        assert_eq!(bytes, race_diff.len());
+        let saved = fs::read_to_string(tmp.join("fix.diff")).unwrap();
+        assert_eq!(saved, race_diff);
+        assert!(!saved.contains('\x1b'));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_triage_workspaces_slash_menu_at_mention_and_zero_bg_fills() {
+        let (graph, verified) = sample_graph();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("vuln-payment-node");
+        let mut state = TuiState::new(&root, graph, verified, 45);
+
+        // Verify `/` slash menu in Session
+        state.screen = UiScreen::Session;
+        state.prompt_input = "/re".into();
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let txt: String = (0..30)
+            .flat_map(|y| (0..100).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(txt.contains("/replay"));
+
+        // Verify ZERO explicit RGB background fills on every single cell of Triage screen!
+        state.screen = UiScreen::Triage;
+        for ws in WorkspaceTab::ALL {
+            state.workspace = ws;
+            let backend = TestBackend::new(100, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 0..30 {
+                for x in 0..100 {
+                    assert_eq!(
+                        buf[(x, y)].bg,
+                        ratatui::style::Color::Reset,
+                        "CLI Color System v1.0 forbids background color fills at ({x},{y}) in {:?}",
+                        ws
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_baseline_cache_vim_stepping_and_osc52() {
+        assert_eq!(encode_base64(b"SMG"), "U01H");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("smg_tui_b_{}", nanos));
         fs::create_dir_all(&tmp).unwrap();
 
         let f1 = LatticeFinding {
@@ -4036,9 +5349,6 @@ mod tests {
             findings: vec![f1.clone(), f2],
         };
         let mut state = TuiState::new(&tmp, graph, Vec::new(), 5);
-        assert_eq!(state.filtered_len_mut(), 2);
-
-        // Baseline only f1 -> Net-New mode must leave only f2
         assert_eq!(write_baseline_file(&tmp, &[f1]).unwrap(), 1);
         state.baseline_keys = load_baseline_keys(&tmp);
         state.hide_baselined = true;
@@ -4046,44 +5356,25 @@ mod tests {
         assert_eq!(state.filtered_len_mut(), 1);
         assert_eq!(state.filtered_findings()[0].id, "SMG-SQLI-001");
 
-        // Toggle off -> both back
         state.hide_baselined = false;
         assert_eq!(state.filtered_len_mut(), 2);
 
-        // Vim navigation across workspaces
         state.workspace = WorkspaceTab::Findings;
         step_workspace_selection(&mut state, 0, Some(true));
         assert_eq!(state.selected_idx, 1);
         step_workspace_selection(&mut state, 0, Some(false));
         assert_eq!(state.selected_idx, 0);
 
-        state.workspace = WorkspaceTab::Rules;
-        step_workspace_selection(&mut state, 1, None);
-        assert_eq!(state.rules_selected, 1);
-        step_workspace_selection(&mut state, 0, Some(true));
-        assert_eq!(state.rules_selected, RULE_CATALOG.len() - 1);
-
-        let diff = "--- a/app.ts\n+++ b/app.ts\n@@ -1,3 +1,3 @@\n const a = 1;\n-db.query(`SELECT * FROM u WHERE id = ${id}`);\n+db.query('SELECT * FROM u WHERE id = $1', [id]);\n return true;";
-        let rows = build_side_by_side_diff_rows(diff);
-        let mod_row = rows
-            .iter()
-            .find(|r| r.tag == '~')
-            .expect("Side-by-side diff must align -/+ replacement row");
-        assert!(mod_row.left.as_deref().unwrap().contains("${id}"));
-        assert!(mod_row.right.as_deref().unwrap().contains("$1"));
-
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn test_phase4_tui_virtualized_window_and_compound_chains() {
-        // UX-001: 25,000 findings virtualized into 40-row viewport in O(1)
         let (s, e) = virtualized_window(25_000, 12_345, 40);
         assert_eq!(e - s, 40);
         assert!(s <= 12_345 && 12_345 < e);
         assert_eq!(virtualized_window(0, 0, 40), (0, 0));
 
-        // UX-002: Compound chains summary correlates auth + sqli on same route
         let mk = |rule_id: &str, severity: &str, line: usize| LatticeFinding {
             id: rule_id.into(),
             rule_id: rule_id.into(),
@@ -4098,12 +5389,143 @@ mod tests {
             missing_guard: GuardKind::Auth,
             witness_path: vec![],
             remediation: "Fix".into(),
-            proof_reasons: vec![],
+            proof_reasons: Vec::new(),
         };
         let chains = compound_chains_summary(&[
             mk("SMG-AUTH-001", "HIGH", 10),
             mk("SMG-SQLI-001", "CRITICAL", 20),
         ]);
         assert!(chains.iter().any(|c| c.severity == "CRITICAL"));
+    }
+
+    #[test]
+    fn test_audit_regressions_live_retheme_wrap_scroll_prompt_utf8_and_diff_scope() {
+        let (graph, verified) = sample_graph();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("vuln-payment-node");
+
+        // 1. Live theme switch recolors ALL existing Scan/Explain/Note blocks (zero stale light RGBs!)
+        let tc_env = EnvSnapshot::from_map(&HashMap::from([
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+        ]));
+        let mut state = TuiState::new(&root, graph, verified, 42);
+        state.theme = TuiTheme::new(CliTheme::resolve(
+            Some(ThemeName::Light),
+            ThemeName::Light,
+            ColorChoice::Auto,
+            ColorChoice::Auto,
+            true,
+            false,
+            false,
+            &tc_env,
+        ));
+        state.push_explain_block("SMG-RACE-002");
+
+        // Switch live to dark theme
+        state.theme = state.theme.with_theme_name(ThemeName::Dark);
+        let backend = TestBackend::new(96, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..30 {
+            for x in 0..96 {
+                let fg = buf[(x, y)].fg;
+                assert_ne!(
+                    fg,
+                    ratatui::style::Color::Rgb(135, 0, 0),
+                    "Stale light-theme danger RGB remained at ({x},{y}) after /theme dark"
+                );
+                assert_ne!(
+                    fg,
+                    ratatui::style::Color::Rgb(95, 95, 95),
+                    "Stale light-theme muted RGB remained at ({x},{y}) after /theme dark"
+                );
+                assert_ne!(
+                    fg,
+                    ratatui::style::Color::Rgb(135, 95, 0),
+                    "Stale light-theme warning RGB remained at ({x},{y}) after /theme dark"
+                );
+            }
+        }
+        // Bottom Note line after Explain must NOT be clipped by word-wrap max_scroll underestimation!
+        let txt: String = (0..30)
+            .flat_map(|y| (0..96).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(
+            txt.contains("/patch SMG-RACE-002"),
+            "Word-wrap max_scroll must keep bottom Note fully visible on 96x30"
+        );
+
+        // 2. UTF-8 NBSP Ctrl+W and mid-line cursor editing never panic
+        state.set_prompt_input("hello\u{00a0}world".into());
+        state.prompt_delete_prev_word();
+        assert_eq!(state.prompt_input, "hello\u{00a0}");
+        state.set_prompt_input("abcd".into());
+        state.prompt_cursor = 2;
+        state.prompt_insert_char('X');
+        assert_eq!(state.prompt_input, "abXcd");
+        state.prompt_delete_forward();
+        assert_eq!(state.prompt_input, "abXd");
+        state.prompt_backspace();
+        assert_eq!(state.prompt_input, "abd");
+
+        // 3. Patch diff strictly scoped by finding_id (never leaks onto other findings)
+        state.patch_diff = Some(("SMG-RACE-002".into(), "--- a/x\n+++ b/x\n".into()));
+        assert!(state.patch_diff_for("SMG-RACE-002").is_some());
+        assert!(state.patch_diff_for("SMG-AUTH-001").is_none());
+
+        // 4. Persisted theme stays isolated from one-off `--theme` CLI flag
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("smg_tui_pt_{}", nanos));
+        fs::create_dir_all(&tmp).unwrap();
+        let (g2, v2) = sample_graph();
+        let mut st2 = TuiState::new(&tmp, g2, v2, 10);
+        let cfg = TuiLaunchConfig {
+            theme: Some(ThemeName::Light),
+            ..Default::default()
+        };
+        st2.apply_launch_config(&cfg);
+        assert_eq!(st2.theme.inner.name, ThemeName::Light);
+        assert_eq!(st2.persisted_theme, ThemeName::Ansi);
+        st2.persist_prefs();
+        let reloaded = load_session_prefs(&tmp);
+        assert_eq!(reloaded.theme, "ansi");
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 5. Triage 80x24 bottom keybar and Help modal must not clip critical hints
+        state.screen = UiScreen::Triage;
+        state.workspace = WorkspaceTab::Findings;
+        state.show_help = false;
+        let b80 = TestBackend::new(80, 24);
+        let mut t80 = Terminal::new(b80).unwrap();
+        t80.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf80 = t80.backend().buffer();
+        let keybar: String = (0..80).map(|x| buf80[(x, 23)].symbol()).collect();
+        assert!(
+            keybar.contains("Esc session"),
+            "80x24 triage keybar clipped: {keybar:?}"
+        );
+        assert!(
+            keybar.contains("? help"),
+            "80x24 triage keybar missing ? help: {keybar:?}"
+        );
+
+        state.show_help = true;
+        t80.draw(|f| views::render_app(f, &mut state)).unwrap();
+        let buf_help = t80.backend().buffer();
+        let help_txt: String = (0..24)
+            .flat_map(|y| (0..80).map(move |x| buf_help[(x, y)].symbol()))
+            .collect();
+        assert!(
+            help_txt.contains("Return to session"),
+            "80x24 triage Help overlay clipped bottom line"
+        );
     }
 }

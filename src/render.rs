@@ -156,6 +156,7 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) sarif_payload: Option<&'a str>,
     pub(crate) patch: bool,
     pub(crate) color_mode: ColorMode,
+    pub(crate) theme: Option<smg_core::ThemeName>,
     pub(crate) output: Option<&'a Path>,
 }
 
@@ -245,16 +246,17 @@ pub(crate) fn summarize_findings_counts(
     (crit, high, med, low, proven, cats)
 }
 
-pub(crate) fn clip_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn clip_str_with(s: &str, max_chars: usize, ellipsis: &str) -> String {
     let len = s.chars().count();
     if len <= max_chars || max_chars == 0 {
         return s.to_string();
     }
-    if max_chars <= 1 {
-        return "…".to_string();
+    let e_len = ellipsis.chars().count();
+    if max_chars <= e_len {
+        return ellipsis.chars().take(max_chars).collect();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('…');
+    let mut out: String = s.chars().take(max_chars - e_len).collect();
+    out.push_str(ellipsis);
     out
 }
 
@@ -293,7 +295,16 @@ pub(crate) fn format_scan_output(
     } else {
         opts.color_mode
     };
-    let pal = AnsiPalette::resolve(effective_color, std::io::stdout().is_terminal());
+    let pal = AnsiPalette::resolve_with_theme(
+        opts.theme,
+        smg_core::ThemeName::Ansi,
+        effective_color,
+        smg_core::ColorChoice::Auto,
+        opts.output.is_none() && std::io::stdout().is_terminal(),
+        false,
+        false,
+    );
+    let sym = pal.symbols();
 
     let mut out = String::new();
     match opts.format {
@@ -323,35 +334,38 @@ pub(crate) fn format_scan_output(
         OutputFormat::Compact => {
             if outcome.graph.findings.is_empty() {
                 out.push_str(&format!(
-                    "{}\n",
-                    pal.green(&format!(
-                        "[OK] SMG Scan clean ({} files, {}ms)",
-                        outcome.graph.parsed_files, outcome.elapsed_ms
-                    ))
+                    "{} PASS ({} files, {}ms)\n",
+                    pal.success(sym.ok),
+                    outcome.graph.parsed_files,
+                    outcome.elapsed_ms
                 ));
             } else {
                 for f in &outcome.graph.findings {
-                    let sev = match f.severity.as_str() {
-                        "CRITICAL" => pal.purple(&f.severity),
-                        "HIGH" => pal.coral(&f.severity),
-                        "MEDIUM" => pal.amber(&f.severity),
-                        _ => pal.dim(&f.severity),
-                    };
-                    let st = if f.status == "PROVEN" {
-                        pal.red("PROVEN")
-                    } else if f.status == "MITIGATED" {
-                        pal.green("MITIGATED")
+                    let proof_glyph = if f.status == "PROVEN" || f.confidence == Confidence::Proven
+                    {
+                        sym.proven
+                    } else if f.confidence == Confidence::Confirmed {
+                        sym.confirmed
                     } else {
-                        pal.amber(f.confidence.as_str())
+                        sym.heuristic
+                    };
+                    let badge = pal.severity_badge(&f.severity, proof_glyph);
+                    let st = if f.status == "PROVEN" {
+                        pal.danger("proven")
+                    } else if f.status == "MITIGATED" {
+                        pal.success("mitigated")
+                    } else {
+                        pal.muted(f.confidence.as_str())
                     };
                     out.push_str(&format!(
-                        "[{}][{}] {} {} {}:{} — {} ({})\n",
-                        sev,
+                        "{} [{}] {} {} {}:{} {} {} ({})\n",
+                        badge,
                         st,
                         pal.bold(&f.id),
                         f.rule_id,
                         f.file,
                         f.line,
+                        sym.dot,
                         smg_report::redact_secrets_in_text(&f.title),
                         f.entry_route
                     ));
@@ -360,37 +374,48 @@ pub(crate) fn format_scan_output(
         }
         OutputFormat::Table => {
             out.push_str(&format!(
-                "{} | {} files | {}ms\n",
-                pal.cyan("SMG · ShellMind Guard"),
+                "{} {} {} files {} {}ms\n",
+                pal.bold("smg"),
+                pal.muted(sym.dot),
                 outcome.graph.parsed_files,
+                pal.muted(sym.dot),
                 outcome.elapsed_ms
             ));
             if outcome.graph.findings.is_empty() {
                 out.push_str(&format!(
-                    "  {}\n",
-                    pal.green("[OK] No security or logic issues detected.")
+                    "  {} PASS  no security or logic findings detected\n",
+                    pal.success(sym.ok)
                 ));
             } else {
                 out.push_str(&format!(
-                    "{:<15} {:<8} {:<10} {:<14} {:<30} {}\n",
-                    "ID", "SEV", "STATUS", "RULE", "LOCATION", "TITLE"
+                    "{:<15} {:<8} {:<10} {:<16} {:<30} {}\n",
+                    pal.bold("ID"),
+                    pal.bold("SEV"),
+                    pal.bold("PROOF"),
+                    pal.bold("RULE"),
+                    pal.bold("LOCATION"),
+                    pal.bold("TITLE")
                 ));
-                out.push_str(&"-".repeat(108));
+                out.push_str(&pal.muted(&sym.hr.repeat(100)));
                 out.push('\n');
                 for f in &outcome.graph.findings {
-                    let loc = clip_str(&format!("{}:{}", f.file, f.line), 30);
-                    let title = clip_str(&smg_report::redact_secrets_in_text(&f.title), 36);
+                    let loc = clip_str_with(&format!("{}:{}", f.file, f.line), 30, sym.ellipsis);
+                    let title = clip_str_with(
+                        &smg_report::redact_secrets_in_text(&f.title),
+                        36,
+                        sym.ellipsis,
+                    );
                     let status = if f.status == "PROVEN" {
-                        "PROVEN"
+                        "proven"
                     } else {
                         f.confidence.as_str()
                     };
                     out.push_str(&format!(
-                        "{:<15} {:<8} {:<10} {:<14} {:<30} {}\n",
-                        clip_str(&f.id, 15),
-                        clip_str(&f.severity, 8),
-                        clip_str(status, 10),
-                        clip_str(&f.rule_id, 14),
+                        "{:<15} {:<8} {:<10} {:<16} {:<30} {}\n",
+                        clip_str_with(&f.id, 15, sym.ellipsis),
+                        clip_str_with(&f.severity, 8, sym.ellipsis),
+                        clip_str_with(status, 10, sym.ellipsis),
+                        clip_str_with(&f.rule_id, 16, sym.ellipsis),
                         loc,
                         title
                     ));
@@ -398,7 +423,7 @@ pub(crate) fn format_scan_output(
                 let (crit, high, med, low, proven, _) =
                     summarize_findings_counts(&outcome.graph.findings);
                 out.push_str(&format!(
-                    "\nTotal: {} (CRIT={}, HIGH={}, MED={}, LOW={}, PROVEN={})\n",
+                    "\nTotal: {} (CRIT={} HIGH={} MED={} LOW={} PROVEN={})\n",
                     outcome.graph.findings.len(),
                     crit,
                     high,
@@ -477,50 +502,100 @@ pub(crate) fn format_scan_output(
             }
         }
         OutputFormat::Text => {
+            let secs = outcome.elapsed_ms as f64 / 1000.0;
+            let domains_str = if outcome.graph.active_domains.is_empty() {
+                "core".to_string()
+            } else {
+                outcome.graph.active_domains.join(&format!(" {} ", sym.dot))
+            };
+            let hr = pal.muted(&sym.hr.repeat(96));
+
+            // 1. Compact Claude-Code phase summary (symbols colored, text uncolored, timing muted)
             out.push_str(&format!(
-                "{} | {} files ({} symbols, {} edges, {} routes) | {}ms (delta: +{} / {} cached)\n",
-                pal.cyan("ShellMind Guard Scan"),
+                "{} Read      {} files {}      {}\n",
+                pal.success(sym.ok),
                 outcome.graph.parsed_files,
-                outcome.graph.symbol_count,
-                outcome.graph.edge_count,
-                outcome.graph.route_entries,
-                outcome.elapsed_ms,
-                outcome.delta.added_or_modified,
-                outcome.delta.unchanged_cached
+                pal.muted(&format!(
+                    "(delta: +{} / {} cached)",
+                    outcome.delta.added_or_modified, outcome.delta.unchanged_cached
+                )),
+                pal.muted(&format!("{secs:.2}s"))
             ));
-            if outcome.graph.degraded_files > 0 {
+            out.push_str(&format!(
+                "{} Graph     {} symbols {} {} edges {} {} routes\n",
+                pal.success(sym.ok),
+                outcome.graph.symbol_count,
+                pal.muted(sym.dot),
+                outcome.graph.edge_count,
+                pal.muted(sym.dot),
+                outcome.graph.route_entries
+            ));
+            out.push_str(&format!(
+                "{} Domains   {}\n",
+                pal.success(sym.ok),
+                domains_str
+            ));
+            if let Some((bwrap, verified)) = &outcome.sandbox {
+                let proven_n = verified
+                    .iter()
+                    .filter(|v| matches!(v.status, VerificationStatus::Proven))
+                    .count();
+                let mit_n = verified
+                    .iter()
+                    .filter(|v| matches!(v.status, VerificationStatus::Mitigated))
+                    .count();
+                let iso = if *bwrap { "bwrap isolated" } else { "loopback" };
                 out.push_str(&format!(
-                    "  {} {} file(s) had degraded AST parses (syntax errors or 2s timeout); static findings preserved.\n",
-                    pal.cyan("[i]"),
+                    "{} Proof     {} proven {} {} mitigated {}\n",
+                    if proven_n > 0 {
+                        pal.danger(sym.err)
+                    } else {
+                        pal.success(sym.ok)
+                    },
+                    proven_n,
+                    pal.muted(sym.dot),
+                    mit_n,
+                    pal.muted(&format!("({iso})"))
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} Proof     sandbox not run {}\n",
+                    pal.warning(sym.warn),
+                    pal.muted("(add --boot-cmd to prove findings)")
+                ));
+            }
+            out.push('\n');
+
+            // 2. Honest Verdict First
+            let mut not_checked: Vec<String> = Vec::new();
+            if outcome.graph.degraded_files > 0 {
+                not_checked.push(format!(
+                    "{} file(s) had syntax/parse errors",
                     outcome.graph.degraded_files
                 ));
             }
+            if outcome.sandbox.is_none() {
+                not_checked.push("runtime behaviour (--boot-cmd)".into());
+            }
+
             if outcome.graph.findings.is_empty() {
                 out.push_str(&format!(
-                    "  {}\n",
-                    pal.green("[OK] No security or logic issues detected.")
+                    "{} {}  no findings detected   {}\n",
+                    pal.success(sym.ok),
+                    pal.bold("PASS"),
+                    pal.muted("exit 0")
                 ));
+                out.push_str(&hr);
+                out.push('\n');
+                if !not_checked.is_empty() {
+                    out.push_str(&format!(
+                        "{} {}\n{}\n",
+                        pal.muted("Not checked:"),
+                        not_checked.join(&format!(" {} ", sym.dot)),
+                        pal.muted("Clean never hides what was skipped.")
+                    ));
+                }
             } else {
-                let (crit, high, med, low, proven, cats) =
-                    summarize_findings_counts(&outcome.graph.findings);
-                let cat_summary = cats
-                    .iter()
-                    .take(6)
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str(&format!(
-                    "  {} finding(s) detected | CRIT:{} HIGH:{} MED:{} LOW:{} PROVEN:{} | [{}]\n",
-                    pal.amber(&outcome.graph.findings.len().to_string()),
-                    crit,
-                    high,
-                    med,
-                    low,
-                    proven,
-                    cat_summary
-                ));
-                let canon_root = fs::canonicalize(path).ok();
-                let mut src_cache: HashMap<String, Vec<String>> = HashMap::new();
                 let mut sorted_refs: Vec<&LatticeFinding> = outcome.graph.findings.iter().collect();
                 sorted_refs.sort_by(|a, b| {
                     let a_prov =
@@ -534,100 +609,215 @@ pub(crate) fn format_scan_output(
                         .then_with(|| a.file.cmp(&b.file))
                         .then_with(|| a.line.cmp(&b.line))
                 });
+
+                let fix_first: Vec<&LatticeFinding> = sorted_refs
+                    .iter()
+                    .copied()
+                    .filter(|f| matches!(f.severity.as_str(), "CRITICAL" | "HIGH"))
+                    .collect();
+                let review: Vec<&LatticeFinding> = sorted_refs
+                    .iter()
+                    .copied()
+                    .filter(|f| !matches!(f.severity.as_str(), "CRITICAL" | "HIGH"))
+                    .collect();
                 let heuristic_count = sorted_refs
                     .iter()
                     .filter(|f| f.confidence == Confidence::Heuristic && f.status != "PROVEN")
                     .count();
-                for f in sorted_refs {
-                    let sev_badge = match f.severity.as_str() {
-                        "CRITICAL" => pal.purple(&format!("[{}]", f.severity)),
-                        "HIGH" => pal.coral(&format!("[{}]", f.severity)),
-                        "MEDIUM" => pal.amber(&format!("[{}]", f.severity)),
-                        _ => pal.dim(&format!("[{}]", f.severity)),
-                    };
-                    let conf_badge = if f.status == "PROVEN" || f.confidence == Confidence::Proven {
-                        pal.red("[PROVEN]")
-                    } else if f.status == "MITIGATED" {
-                        pal.green("[MITIGATED]")
-                    } else if f.confidence == Confidence::Confirmed {
-                        pal.cyan("[CONFIRMED]")
+                let chains = smg_graph::correlate_compound_chains(&outcome.graph.findings);
+
+                out.push_str(&format!(
+                    "{} {}  {} to fix {} {} to review{}{}\n",
+                    pal.danger(sym.err),
+                    pal.bold("NOT READY"),
+                    fix_first.len(),
+                    pal.muted(sym.dot),
+                    review.len(),
+                    if !chains.is_empty() {
+                        format!(
+                            " {} {}",
+                            pal.muted(sym.dot),
+                            pal.danger(&format!("{} chain(s)", chains.len()))
+                        )
                     } else {
-                        pal.amber("[HEURISTIC]")
-                    };
+                        String::new()
+                    },
+                    if heuristic_count > 0 {
+                        format!(
+                            " {}",
+                            pal.muted(&format!("{} {} heuristic", sym.dot, heuristic_count))
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+                out.push_str(&hr);
+                out.push('\n');
+
+                // Compound Attack Chains upfront
+                if !chains.is_empty() {
                     out.push_str(&format!(
-                        "\n  {} {} {} ({}) -> {}\n",
-                        sev_badge,
-                        conf_badge,
-                        pal.bold(&f.id),
-                        f.rule_id,
-                        smg_report::redact_secrets_in_text(&f.title)
+                        "{} {}\n",
+                        pal.bold("COMPOUND CHAIN"),
+                        pal.muted("(cross-layer correlator)")
                     ));
-                    out.push_str(&format!("      Entry: {}\n", f.entry_route));
-                    for (i, hop) in f.witness_path.iter().enumerate() {
+                    for ch in chains.iter().take(5) {
                         out.push_str(&format!(
-                            "      [{}] {}:{}  {}\n",
-                            i + 1,
-                            hop.file,
-                            hop.line,
-                            hop.symbol
+                            " {}  {} + {}  {}\n",
+                            pal.severity_badge(&ch.severity, sym.proven),
+                            pal.bold(&ch.rule_a),
+                            pal.bold(&ch.rule_b),
+                            pal.bold(&ch.chain_id)
+                        ));
+                        out.push_str(&format!(
+                            "          {} {} {}\n",
+                            ch.anchor,
+                            pal.muted(sym.dot),
+                            pal.muted(&ch.fix_first)
                         ));
                     }
-                    let (snip_file, snip_line) = f
-                        .witness_path
-                        .last()
-                        .map(|h| (h.file.as_str(), h.line))
-                        .unwrap_or((f.file.as_str(), f.line));
-                    let snippet = read_source_snippet_lines(
-                        canon_root.as_deref(),
-                        snip_file,
-                        snip_line,
-                        &mut src_cache,
-                    );
-                    for (ln, code, is_target) in snippet {
-                        let safe_code = smg_report::redact_secrets_in_text(code.trim_end());
-                        let clipped = clip_str(&safe_code, 96);
-                        if is_target {
-                            out.push_str(&format!(
-                                "      {} {:>4} │ {}\n",
-                                pal.red(">"),
-                                ln,
-                                clipped
-                            ));
+                    out.push('\n');
+                }
+
+                let canon_root = fs::canonicalize(path).ok();
+                let mut src_cache: HashMap<String, Vec<String>> = HashMap::new();
+
+                let mut render_group = |heading: &str,
+                                        items: &[&LatticeFinding],
+                                        show_code: bool| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    out.push_str(&format!("{}\n", pal.bold(heading)));
+                    for f in items {
+                        let proof_glyph =
+                            if f.status == "PROVEN" || f.confidence == Confidence::Proven {
+                                sym.proven
+                            } else if f.confidence == Confidence::Confirmed {
+                                sym.confirmed
+                            } else {
+                                sym.heuristic
+                            };
+                        let badge = if f.status == "MITIGATED" {
+                            pal.success(&format!("{} FIX ", sym.ok))
                         } else {
-                            out.push_str(&format!("        {:>4} │ {}\n", ln, pal.dim(&clipped)));
+                            pal.severity_badge(&f.severity, proof_glyph)
+                        };
+                        let title = smg_report::redact_secrets_in_text(&f.title);
+                        out.push_str(&format!(
+                            " {}  {}  {}\n",
+                            badge,
+                            clip_str_with(&title, 66, sym.ellipsis),
+                            pal.bold(&f.id)
+                        ));
+                        let (loc_file, loc_line) = f
+                            .witness_path
+                            .last()
+                            .map(|h| (h.file.as_str(), h.line))
+                            .unwrap_or((f.file.as_str(), f.line));
+                        out.push_str(&format!(
+                            "          {}:{}   {}\n",
+                            loc_file,
+                            loc_line,
+                            pal.muted(&f.entry_route)
+                        ));
+                        if show_code {
+                            let snippet = read_source_snippet_lines(
+                                canon_root.as_deref(),
+                                loc_file,
+                                loc_line,
+                                &mut src_cache,
+                            );
+                            for (ln, code, is_target) in snippet {
+                                let safe_code = smg_report::redact_secrets_in_text(code.trim_end());
+                                let clipped = clip_str_with(&safe_code, 84, sym.ellipsis);
+                                if is_target {
+                                    out.push_str(&format!(
+                                        "        {} {}  {}\n",
+                                        pal.danger_bold(">"),
+                                        pal.muted(&format!("{:>4}", ln)),
+                                        pal.bold(&clipped)
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "          {}  {}\n",
+                                        pal.muted(&format!("{:>4}", ln)),
+                                        clipped
+                                    ));
+                                }
+                            }
+                        }
+                        if !f.remediation.is_empty() && show_code {
+                            out.push_str(&format!(
+                                "          {} {}\n",
+                                pal.bold("FIX"),
+                                clip_str_with(&f.remediation, 84, sym.ellipsis)
+                            ));
                         }
                     }
-                    if !f.remediation.is_empty() {
-                        out.push_str(&format!("      Fix  : {}\n", pal.green(&f.remediation)));
-                    }
-                }
-                if heuristic_count > 0 {
+                    out.push('\n');
+                };
+
+                render_group("FIX FIRST", &fix_first, true);
+                render_group("REVIEW", &review, false);
+
+                if let Some((bwrap, verified)) = &outcome.sandbox
+                    && !verified.is_empty()
+                {
                     out.push_str(&format!(
-                        "\n  {}\n",
-                        pal.dim(&format!(
-                            "[i] {} heuristic finding(s) shown after Proven/Confirmed — pass `--min-confidence confirmed` for strict high-signal mode.",
-                            heuristic_count
-                        ))
+                        "{} {}\n",
+                        pal.bold("PROOF"),
+                        pal.muted(&if *bwrap {
+                            format!("isolated sandbox {} network off", sym.dot)
+                        } else {
+                            "loopback fallback".to_string()
+                        })
+                    ));
+                    for v in verified {
+                        let tag = verification_status_tag(&v.status);
+                        let sym_tag = match v.status {
+                            VerificationStatus::Proven => {
+                                format!("{} {}", pal.danger(sym.err), pal.bold(tag))
+                            }
+                            VerificationStatus::Mitigated => {
+                                format!("{} {}", pal.success(sym.ok), pal.bold(tag))
+                            }
+                            _ => format!("{} {}", pal.warning(sym.warn), pal.bold(tag)),
+                        };
+                        out.push_str(&format!(
+                            "  {}  {} ({}) {} {}\n",
+                            sym_tag,
+                            pal.bold(&v.finding_id),
+                            v.rule_id,
+                            pal.muted(sym.dot),
+                            v.evidence
+                        ));
+                    }
+                    out.push('\n');
+                }
+
+                out.push_str(&hr);
+                out.push('\n');
+                out.push_str(&format!(
+                    "{}\n",
+                    pal.muted(&format!(
+                        "{} proven   {} confirmed   {} heuristic",
+                        sym.proven, sym.confirmed, sym.heuristic
+                    ))
+                ));
+                if !not_checked.is_empty() {
+                    out.push_str(&format!(
+                        "{} {}\n{}\n",
+                        pal.muted("Not checked:"),
+                        not_checked.join(&format!(" {} ", sym.dot)),
+                        pal.muted("Clean never hides what was skipped.")
                     ));
                 }
-            }
-
-            if let Some((bwrap, verified)) = &outcome.sandbox {
-                out.push_str(&format!(
-                    "\n{} (bwrap={}):\n",
-                    pal.cyan("ShellMind Guard Sandbox Proof"),
-                    if *bwrap { "isolated" } else { "local-loopback" }
-                ));
-                for v in verified {
-                    let tag = verification_status_tag(&v.status);
-                    let colored_tag = match v.status {
-                        VerificationStatus::Proven => pal.red(tag),
-                        VerificationStatus::Mitigated => pal.green(tag),
-                        _ => pal.amber(tag),
-                    };
+                if let Some(first) = sorted_refs.first() {
                     out.push_str(&format!(
-                        "  [{}] {} ({}) -> {}\n",
-                        colored_tag, v.finding_id, v.rule_id, v.evidence
+                        "\n{}  smg explain {}      smg ui      smg scan --write-baseline .shellmind-guard/baseline.json\n",
+                        pal.accent("next"),
+                        first.id
                     ));
                 }
             }
@@ -637,7 +827,8 @@ pub(crate) fn format_scan_output(
                     let v_opt = verified_list.iter().find(|v| v.finding_id == f.id);
                     if let Ok(p) = build_minimal_patch_prompt(path, f, v_opt) {
                         out.push_str(&format!(
-                            "\n=== Minimal Patch Context ({} bytes) ===\n{}\n",
+                            "\n{} ({} bytes)\n{}\n",
+                            pal.bold("MINIMAL PATCH CONTEXT"),
                             p.len(),
                             p
                         ));
@@ -658,6 +849,7 @@ pub(crate) fn render_scan_output(
     sarif_payload: Option<&str>,
     patch: bool,
     color_mode: ColorMode,
+    theme: Option<smg_core::ThemeName>,
     output: Option<&Path>,
 ) -> Result<()> {
     let opts = RenderOptions {
@@ -665,6 +857,7 @@ pub(crate) fn render_scan_output(
         sarif_payload,
         patch,
         color_mode,
+        theme,
         output,
     };
     let rendered = format_scan_output(path, outcome, verified_list, &opts)?;

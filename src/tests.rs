@@ -685,6 +685,7 @@ mod main_tests {
                     sarif_payload: None,
                     patch: false,
                     color_mode: ColorMode::Never,
+                    theme: None,
                     output: None,
                 },
             )

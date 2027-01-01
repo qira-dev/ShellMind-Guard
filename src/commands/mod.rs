@@ -220,6 +220,9 @@ pub(crate) struct UiLaunchArgs {
     cgroup_v2: bool,
     unsafe_host_fallback: bool,
     trust_repo_config: bool,
+    theme: Option<smg_core::ThemeName>,
+    color: smg_core::ColorChoice,
+    no_anim: bool,
 }
 
 pub(crate) fn launch_tui_dashboard(args: UiLaunchArgs) -> Result<()> {
@@ -349,6 +352,9 @@ pub(crate) fn launch_tui_dashboard(args: UiLaunchArgs) -> Result<()> {
             sandbox_tls: args.sandbox_tls,
             mock_shims: args.mock_shims,
             cgroup_v2: args.cgroup_v2,
+            theme: args.theme,
+            color: args.color,
+            no_anim: args.no_anim,
             rescan_hook: Some(rescan_hook),
         },
     )
@@ -373,6 +379,9 @@ pub fn run_cli() -> Result<ExitCode> {
         }
     };
     let color_mode = cli.color;
+    let theme_arg = cli.theme.map(|t| t.to_core());
+    let no_anim = cli.no_anim;
+    let yes_flag = cli.yes;
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             launch_tui_dashboard(UiLaunchArgs {
@@ -389,6 +398,9 @@ pub fn run_cli() -> Result<ExitCode> {
                 cgroup_v2: false,
                 unsafe_host_fallback: false,
                 trust_repo_config: false,
+                theme: theme_arg,
+                color: color_mode.to_core(),
+                no_anim,
             })?;
         } else {
             Cli::command().print_help()?;
@@ -529,6 +541,36 @@ pub fn run_cli() -> Result<ExitCode> {
                     );
                 }
             };
+            if unsafe_host_fallback
+                && boot_cmd.is_some()
+                && !yes_flag
+                && std::io::stdin().is_terminal()
+            {
+                let err_pal = AnsiPalette::resolve_with_theme(
+                    theme_arg,
+                    smg_core::ThemeName::Ansi,
+                    color_mode,
+                    smg_core::ColorChoice::Auto,
+                    std::io::stderr().is_terminal(),
+                    no_anim,
+                    false,
+                );
+                let sym = err_pal.symbols();
+                eprintln!(
+                    "{} {}  --unsafe-host-fallback runs repository code directly on your machine.",
+                    err_pal.warning(sym.warn),
+                    err_pal.bold("UNSANDBOXED")
+                );
+                eprint!("        Continue? [y/N] ");
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err()
+                    || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                {
+                    eprintln!("Aborted.");
+                    return Ok(ExitCode::from(2));
+                }
+            }
             if boot_cmd.is_some() && std::io::stderr().is_terminal() {
                 eprintln!(
                     "[SMG] Scanning {} with live sandbox exploit verification...",
@@ -822,6 +864,7 @@ pub fn run_cli() -> Result<ExitCode> {
                 sarif_payload.as_deref(),
                 patch,
                 color_mode,
+                theme_arg,
                 output.as_deref(),
             )?;
 
@@ -953,6 +996,7 @@ pub fn run_cli() -> Result<ExitCode> {
                             next_sarif.as_deref(),
                             patch,
                             color_mode,
+                            theme_arg,
                             output.as_deref(),
                         ) {
                             eprintln!("[SMG watch] render error: {}", e);
@@ -1176,6 +1220,9 @@ pub fn run_cli() -> Result<ExitCode> {
                 cgroup_v2,
                 unsafe_host_fallback,
                 trust_repo_config,
+                theme: theme_arg,
+                color: color_mode.to_core(),
+                no_anim,
             })?;
         }
         Commands::Rules { layer, json } => {
@@ -1194,32 +1241,43 @@ pub fn run_cli() -> Result<ExitCode> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&matched)?);
             } else {
-                let pal = AnsiPalette::resolve(color_mode, std::io::stdout().is_terminal());
-                println!(
-                    "{} ({} rules)",
-                    pal.cyan("SMG · Built-in Guard Rules Catalog"),
-                    matched.len()
+                let pal = AnsiPalette::resolve_with_theme(
+                    theme_arg,
+                    smg_core::ThemeName::Ansi,
+                    color_mode,
+                    smg_core::ColorChoice::Auto,
+                    std::io::stdout().is_terminal(),
+                    no_anim,
+                    false,
                 );
-                println!("{}", "-".repeat(88));
+                let sym = pal.symbols();
+                println!(
+                    "{} {}",
+                    pal.bold("smg rules"),
+                    pal.muted(&format!(
+                        "({} rules {} 32 layers {} 337 chains)",
+                        matched.len(),
+                        sym.dot,
+                        sym.dot
+                    ))
+                );
+                println!("{}", pal.muted(&sym.hr.repeat(88)));
                 for r in matched {
                     let sev_colored = match r.severity {
-                        "CRITICAL" => pal.purple(r.severity),
-                        "HIGH" => pal.coral(r.severity),
-                        "MEDIUM" => pal.amber(r.severity),
-                        _ => pal.dim(r.severity),
+                        "CRITICAL" => pal.danger_bold("CRIT"),
+                        "HIGH" => pal.danger("HIGH"),
+                        "MEDIUM" => pal.warning("MED "),
+                        _ => pal.muted("LOW "),
                     };
                     println!(
-                        "{:<16} {:<10} {:<10} {}",
-                        pal.bold(r.rule_id),
+                        "{} {}  {} {}",
+                        pal.bold(&format!("{:<24}", r.rule_id)),
                         sev_colored,
-                        pal.cyan(r.layer),
+                        pal.muted(&format!("{:<10}", r.layer)),
                         r.title
                     );
                 }
-                println!(
-                    "\nRun `{}` for vulnerable vs fixed code examples.",
-                    pal.cyan("smg explain <RULE_ID>")
-                );
+                println!("\n{}  smg explain <RULE_ID>", pal.accent("next"));
             }
         }
         Commands::Explain { id, path, json } => {
@@ -1254,42 +1312,159 @@ pub fn run_cli() -> Result<ExitCode> {
                     }))?
                 );
             } else {
-                let pal = AnsiPalette::resolve(color_mode, std::io::stdout().is_terminal());
-                if let Some(doc) = resolved_doc {
+                let pal = AnsiPalette::resolve_with_theme(
+                    theme_arg,
+                    smg_core::ThemeName::Ansi,
+                    color_mode,
+                    smg_core::ColorChoice::Auto,
+                    std::io::stdout().is_terminal(),
+                    no_anim,
+                    false,
+                );
+                let sym = pal.symbols();
+                if let Some(ref f) = finding_opt {
+                    let proof_glyph = if f.status == "PROVEN" || f.confidence == Confidence::Proven
+                    {
+                        sym.proven
+                    } else if f.confidence == Confidence::Confirmed {
+                        sym.confirmed
+                    } else {
+                        sym.heuristic
+                    };
+                    let layer_str = resolved_doc.map(|d| d.layer).unwrap_or("core");
                     println!(
-                        "{} [{} · layer={}]",
-                        pal.cyan(doc.rule_id),
-                        doc.severity,
-                        doc.layer
+                        "{}  {}",
+                        pal.severity_badge(&f.severity, proof_glyph),
+                        pal.bold(&smg_report::redact_secrets_in_text(&f.title))
                     );
-                    println!("{}", pal.bold(doc.title));
-                    println!("\n{}\n  {}", pal.bold("Why It Happens:"), doc.description);
-                    println!(
-                        "\n{}\n  {}",
-                        pal.red("Vulnerable Pattern:"),
-                        doc.vulnerable_example
-                    );
-                    println!(
-                        "\n{}\n  {}",
-                        pal.green("Recommended Fix:"),
-                        doc.fixed_example
-                    );
-                    println!("\n{}\n  {}", pal.bold("Remediation:"), doc.remediation);
-                }
-                if let Some(f) = finding_opt {
-                    println!(
-                        "\n{} {} ({}) at {}:{}",
-                        pal.cyan("Matched Live Finding:"),
-                        f.id,
-                        f.rule_id,
-                        f.file,
-                        f.line
-                    );
-                    println!("  Route: {}", f.entry_route);
+                    let subtitle = if f.id == f.rule_id {
+                        format!(
+                            "{} {} {} {} {}",
+                            f.id,
+                            sym.dot,
+                            f.confidence.as_str(),
+                            sym.dot,
+                            layer_str
+                        )
+                    } else {
+                        format!(
+                            "{} {} {} {} {} {} {}",
+                            f.id,
+                            sym.dot,
+                            f.rule_id,
+                            sym.dot,
+                            f.confidence.as_str(),
+                            sym.dot,
+                            layer_str
+                        )
+                    };
+                    println!("{}", pal.muted(&subtitle));
+                    println!("\n{}", pal.bold("PATH"));
+                    let total = f.witness_path.len();
                     for (i, hop) in f.witness_path.iter().enumerate() {
-                        println!("  [{}] {}:{}  {}", i + 1, hop.file, hop.line, hop.symbol);
+                        let is_sink = i + 1 == total;
+                        if is_sink && total > 1 {
+                            println!(
+                                "  {}   missing guard: {:?}",
+                                pal.danger(sym.rail_break),
+                                f.missing_guard
+                            );
+                            println!("  {}", pal.muted(sym.vr));
+                        }
+                        let dot = if is_sink {
+                            pal.danger(sym.sink)
+                        } else {
+                            pal.accent(sym.node)
+                        };
+                        let right = if is_sink {
+                            format!("sink {} {}:{}", sym.dot, hop.file, hop.line)
+                        } else {
+                            format!("{}:{}", hop.file, hop.line)
+                        };
+                        println!("  {} {:<36} {}", dot, hop.symbol, pal.muted(&right));
+                        if !is_sink {
+                            println!("  {}", pal.muted(sym.vr));
+                        }
                     }
-                    println!("  Replay: smg replay {} {}", f.id, path.display());
+                    let canon_root = fs::canonicalize(&path).ok();
+                    let mut src_cache = HashMap::new();
+                    let (snip_file, snip_line) = f
+                        .witness_path
+                        .last()
+                        .map(|h| (h.file.as_str(), h.line))
+                        .unwrap_or((f.file.as_str(), f.line));
+                    let snippet = read_source_snippet_lines(
+                        canon_root.as_deref(),
+                        snip_file,
+                        snip_line,
+                        &mut src_cache,
+                    );
+                    if !snippet.is_empty() {
+                        println!(
+                            "\n{}  {}",
+                            pal.bold("CODE"),
+                            pal.muted(&format!("{snip_file}:{snip_line}"))
+                        );
+                        for (ln, code, is_target) in snippet {
+                            let safe = smg_report::redact_secrets_in_text(code.trim_end());
+                            if is_target {
+                                println!(
+                                    " {} {}  {}",
+                                    pal.danger_bold(">"),
+                                    pal.muted(&format!("{:>3}", ln)),
+                                    pal.bold(&safe)
+                                );
+                            } else {
+                                println!("   {}  {}", pal.muted(&format!("{:>3}", ln)), safe);
+                            }
+                        }
+                    }
+                    println!(
+                        "\n{}    {}",
+                        pal.bold("FIX"),
+                        if !f.remediation.is_empty() {
+                            f.remediation.as_str()
+                        } else {
+                            resolved_doc
+                                .map(|d| d.remediation)
+                                .unwrap_or("Apply required guard.")
+                        }
+                    );
+                    if let Some(doc) = resolved_doc {
+                        for l in doc.vulnerable_example.lines().take(3) {
+                            println!("       {}", pal.danger(&format!("- {l}")));
+                        }
+                        for l in doc.fixed_example.lines().take(3) {
+                            println!("       {}", pal.success(&format!("+ {l}")));
+                        }
+                    }
+                    println!(
+                        "\n{}  smg replay {} {}          re-run this proof\n      smg replay {} {} --apply-check --patch-file fix.diff",
+                        pal.accent("next"),
+                        f.id,
+                        path.display(),
+                        f.id,
+                        path.display()
+                    );
+                } else if let Some(doc) = resolved_doc {
+                    println!(
+                        "{}  {}",
+                        pal.severity_badge(doc.severity, sym.confirmed),
+                        pal.bold(doc.title)
+                    );
+                    println!(
+                        "{}",
+                        pal.muted(&format!("{} {} {}", doc.rule_id, sym.dot, doc.layer))
+                    );
+                    println!("\n{}\n  {}", pal.bold("WHY"), doc.description);
+                    println!("\n{}", pal.bold("PATTERN"));
+                    for l in doc.vulnerable_example.lines() {
+                        println!("  {}", pal.danger(&format!("- {l}")));
+                    }
+                    for l in doc.fixed_example.lines() {
+                        println!("  {}", pal.success(&format!("+ {l}")));
+                    }
+                    println!("\n{}  {}", pal.bold("FIX"), doc.remediation);
                 }
             }
         }
@@ -2025,9 +2200,19 @@ pub fn run_cli() -> Result<ExitCode> {
                     }
                 }
             } else {
-                smg_tui::proxy_tui::run_proxy_tui(
+                let proxy_theme = smg_core::CliTheme::from_process(
+                    theme_arg,
+                    smg_core::ThemeName::Ansi,
+                    color_mode.to_core(),
+                    smg_core::ColorChoice::Auto,
+                    std::io::stdout().is_terminal(),
+                    no_anim,
+                    false,
+                );
+                smg_tui::proxy_tui::run_proxy_tui_with_theme(
                     Arc::clone(&handle.entries),
                     Arc::clone(&handle.summary),
+                    proxy_theme,
                 )?;
             }
             handle.stop.store(true, Ordering::Relaxed);
@@ -2214,7 +2399,16 @@ pub fn run_cli() -> Result<ExitCode> {
             handle_enterprise_command(*action)?;
         }
         Commands::Doctor { path, probe_ai } => {
-            run_doctor(&path, probe_ai);
+            let pal = AnsiPalette::resolve_with_theme(
+                theme_arg,
+                smg_core::ThemeName::Ansi,
+                color_mode,
+                smg_core::ColorChoice::Auto,
+                std::io::stdout().is_terminal(),
+                no_anim,
+                false,
+            );
+            run_doctor(&path, probe_ai, pal);
         }
         Commands::ProbeNetns {
             port,
