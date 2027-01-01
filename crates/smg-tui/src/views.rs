@@ -1219,6 +1219,115 @@ fn render_explain_block_lines(
     );
 }
 
+/// Calm, fixed-footprint (`4`-cell visor inside `10x4` helmet) animation state for the
+/// Guard Sentinel emblem. Zero bouncing/jumping — only quiet living visor eyes and a subtle
+/// crown sheen; 100% static when `!animate` (`--no-anim` / `NO_ANIMATION=1` / `TERM=dumb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SentinelFrame {
+    pub visor: &'static str,
+    pub crown_glint: bool,
+    pub visor_is_scan: bool,
+}
+
+pub(crate) fn sentinel_emblem_frame(
+    unicode: bool,
+    animate: bool,
+    bg_tick: Option<usize>,
+    watch_active: bool,
+    sentinel_tick: u64,
+) -> SentinelFrame {
+    let rest = if unicode { "▄  ▄" } else { "o  o" };
+    if !animate {
+        return SentinelFrame {
+            visor: rest,
+            crown_glint: false,
+            visor_is_scan: false,
+        };
+    }
+
+    // Active scan / replay / patch: smooth 6-frame ping-pong scanner sweep across 4-cell visor
+    if let Some(t) = bg_tick {
+        const UNI_SCAN: [&str; 6] = ["█▁  ", "▁█▁ ", " ▁█▁", "  ▁█", " ▁█▁", "▁█▁ "];
+        const ASC_SCAN: [&str; 6] = ["=   ", " =  ", "  = ", "   =", "  = ", " =  "];
+        let idx = t % 6;
+        return SentinelFrame {
+            visor: if unicode {
+                UNI_SCAN[idx]
+            } else {
+                ASC_SCAN[idx]
+            },
+            crown_glint: t.is_multiple_of(6),
+            visor_is_scan: true,
+        };
+    }
+
+    let blink = if unicode { "▁  ▁" } else { "-  -" };
+    let look_right = if unicode { " ▄ ▄" } else { " o o" };
+    let look_left = if unicode { "▄ ▄ " } else { "o o " };
+
+    // Live `/watch` patrol mode: calm 16-tick left/right sentinel sweep
+    if watch_active {
+        let phase = sentinel_tick % 16;
+        return match phase {
+            4..=6 => SentinelFrame {
+                visor: look_right,
+                crown_glint: false,
+                visor_is_scan: false,
+            },
+            11..=13 => SentinelFrame {
+                visor: look_left,
+                crown_glint: false,
+                visor_is_scan: false,
+            },
+            14 => SentinelFrame {
+                visor: blink,
+                crown_glint: false,
+                visor_is_scan: false,
+            },
+            15 => SentinelFrame {
+                visor: rest,
+                crown_glint: true,
+                visor_is_scan: false,
+            },
+            _ => SentinelFrame {
+                visor: rest,
+                crown_glint: false,
+                visor_is_scan: false,
+            },
+        };
+    }
+
+    // Idle mode: quiet 40-tick (6.4s) breathing cycle — subtle blinks, gentle gaze, rare sheen
+    let phase = sentinel_tick % 40;
+    match phase {
+        18 | 37 => SentinelFrame {
+            visor: blink,
+            crown_glint: false,
+            visor_is_scan: false,
+        },
+        25..=27 => SentinelFrame {
+            visor: look_right,
+            crown_glint: false,
+            visor_is_scan: false,
+        },
+        30..=32 => SentinelFrame {
+            visor: look_left,
+            crown_glint: false,
+            visor_is_scan: false,
+        },
+        38 | 39 => SentinelFrame {
+            visor: rest,
+            crown_glint: true,
+            visor_is_scan: false,
+        },
+        _ => SentinelFrame {
+            visor: rest,
+            crown_glint: false,
+            visor_is_scan: false,
+        },
+    }
+}
+
 fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'static>> {
     let theme = state.theme;
     let sym = theme.symbols();
@@ -1315,10 +1424,28 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
         sym.ellipsis,
     );
 
+    let sf = sentinel_emblem_frame(
+        theme.inner.unicode,
+        theme.inner.animate,
+        state.bg_running.as_ref().map(|b| b.tick),
+        state.watch_active,
+        state.sentinel_tick,
+    );
+    let crown_style = if sf.crown_glint {
+        theme.accent_bold()
+    } else {
+        theme.accent()
+    };
+    let visor_style = if sf.visor_is_scan {
+        theme.accent()
+    } else {
+        eyes_style
+    };
+
     if theme.inner.unicode {
         out.push(Line::from(vec![
             Span::raw(pad.clone()),
-            Span::styled(" ▗▄████▄▖ ", theme.accent()),
+            Span::styled(" ▗▄████▄▖ ", crown_style),
             Span::raw("   "),
             Span::styled("ShellMind Guard", theme.text_bold()),
             Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), theme.muted()),
@@ -1326,7 +1453,7 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
         out.push(Line::from(vec![
             Span::raw(pad.clone()),
             Span::styled("▟█▌", theme.accent()),
-            Span::styled("▄  ▄", eyes_style),
+            Span::styled(sf.visor, visor_style),
             Span::styled("▐█▙", theme.accent()),
             Span::raw("   "),
             Span::styled(info_row_1, theme.muted()),
@@ -1346,7 +1473,7 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
     } else {
         out.push(Line::from(vec![
             Span::raw(pad.clone()),
-            Span::styled("  .----.  ", theme.accent()),
+            Span::styled("  .----.  ", crown_style),
             Span::raw("   "),
             Span::styled("ShellMind Guard", theme.text_bold()),
             Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), theme.muted()),
@@ -1354,7 +1481,7 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
         out.push(Line::from(vec![
             Span::raw(pad.clone()),
             Span::styled("/[ ", theme.accent()),
-            Span::styled("o  o", eyes_style),
+            Span::styled(sf.visor, visor_style),
             Span::styled(" ]\\", theme.accent()),
             Span::raw("   "),
             Span::styled(info_row_1, theme.muted()),
