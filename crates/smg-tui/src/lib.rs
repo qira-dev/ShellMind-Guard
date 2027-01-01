@@ -4008,7 +4008,7 @@ pub fn run_tui(
     let mut state = TuiState::new(project_root, graph, verified, elapsed_ms);
     state.apply_launch_config(&launch_cfg);
     let mut last_tick = Instant::now();
-    let mut last_sentinel_tick = Instant::now();
+    let sentinel_started = Instant::now();
 
     loop {
         handle_bg_events(&mut state);
@@ -4024,12 +4024,8 @@ pub fn run_tui(
             }
             last_tick = Instant::now();
         }
-        if state.theme.inner.animate
-            && state.screen == UiScreen::Session
-            && last_sentinel_tick.elapsed() >= Duration::from_millis(160)
-        {
-            state.sentinel_tick = state.sentinel_tick.wrapping_add(1);
-            last_sentinel_tick = Instant::now();
+        if state.theme.inner.animate && state.screen == UiScreen::Session {
+            state.sentinel_tick = (sentinel_started.elapsed().as_millis() / 120) as u64;
         }
 
         // Incremental `/watch` file-change polling
@@ -4053,7 +4049,12 @@ pub fn run_tui(
             .terminal_mut()
             .draw(|f| views::render_app(f, &mut state))?;
 
-        if !event::poll(Duration::from_millis(80))? {
+        let poll_ms = if state.theme.inner.animate && state.screen == UiScreen::Session {
+            60
+        } else {
+            80
+        };
+        if !event::poll(Duration::from_millis(poll_ms))? {
             continue;
         }
 
@@ -6215,67 +6216,100 @@ mod tests {
     fn test_guard_sentinel_living_animation_geometry_ascii_and_no_anim() {
         use ratatui::text::Span;
 
+        let check_dims = |sf: views::SentinelFrame, unicode: bool| {
+            assert_eq!(Span::raw(sf.row0).width(), 10);
+            assert_eq!(Span::raw(sf.visor).width(), 4);
+            assert_eq!(
+                Span::raw(sf.row1_left).width()
+                    + Span::raw(sf.visor).width()
+                    + Span::raw(sf.row1_right).width(),
+                10
+            );
+            assert_eq!(Span::raw(sf.row2).width(), 10);
+            assert_eq!(Span::raw(sf.row3).width(), 10);
+            if !unicode {
+                assert!(sf.row0.is_ascii());
+                assert!(sf.row1_left.is_ascii());
+                assert!(sf.visor.is_ascii());
+                assert!(sf.row1_right.is_ascii());
+                assert!(sf.row2.is_ascii());
+                assert!(sf.row3.is_ascii());
+            }
+        };
+
         for unicode in [true, false] {
             let rest_visor = if unicode { "▄  ▄" } else { "o  o" };
+            let rest_row0 = if unicode {
+                " ▗▄████▄▖ "
+            } else {
+                "  .----.  "
+            };
+            let inhale_row0 = if unicode {
+                " ▗██████▖ "
+            } else {
+                "  ,----,  "
+            };
 
-            // `--no-anim` / `NO_ANIMATION=1` stays strictly static across every mode and tick
-            for tick in 0..45u64 {
+            // `--no-anim` / `NO_ANIMATION=1` stays strictly static at Frame A
+            for tick in 0..40u64 {
                 let sf = views::sentinel_emblem_frame(unicode, false, None, false, tick);
+                check_dims(sf, unicode);
+                assert_eq!(sf.row0, rest_row0);
                 assert_eq!(sf.visor, rest_visor);
                 assert!(!sf.crown_glint);
                 assert!(!sf.visor_is_scan);
                 let sf_scan =
                     views::sentinel_emblem_frame(unicode, false, Some(tick as usize), true, tick);
+                assert_eq!(sf_scan.row0, rest_row0);
                 assert_eq!(sf_scan.visor, rest_visor);
-                assert!(!sf_scan.crown_glint);
-                assert!(!sf_scan.visor_is_scan);
             }
 
-            // Every animated idle (0..40), watch (0..16), and scan (0..6) visor frame is exact width 4
+            // Idle (32 ticks), watch (16 ticks), and scan (12 ticks) all maintain exact 10x4 box
+            let mut idle_row0s = std::collections::HashSet::new();
             let mut idle_visors = std::collections::HashSet::new();
             let mut saw_glint = false;
-            for tick in 0..40u64 {
+            for tick in 0..32u64 {
                 let sf = views::sentinel_emblem_frame(unicode, true, None, false, tick);
-                assert_eq!(Span::raw(sf.visor).width(), 4);
-                if !unicode {
-                    assert!(sf.visor.is_ascii());
-                }
+                check_dims(sf, unicode);
+                idle_row0s.insert(sf.row0);
                 idle_visors.insert(sf.visor);
                 saw_glint |= sf.crown_glint;
             }
             assert!(saw_glint, "idle cycle must emit subtle crown sheen");
+            assert!(idle_row0s.contains(rest_row0));
+            assert!(idle_row0s.contains(inhale_row0));
             if unicode {
+                assert!(idle_visors.contains("▄  ▄"));
+                assert!(idle_visors.contains("▀  ▀"));
+                assert!(idle_visors.contains("▝  ▝"));
+                assert!(idle_visors.contains("▘  ▘"));
                 assert!(idle_visors.contains("▁  ▁"));
-                assert!(idle_visors.contains(" ▄ ▄"));
-                assert!(idle_visors.contains("▄ ▄ "));
             } else {
+                assert!(idle_visors.contains("o  o"));
+                assert!(idle_visors.contains("O  O"));
                 assert!(idle_visors.contains("-  -"));
-                assert!(idle_visors.contains(" o o"));
-                assert!(idle_visors.contains("o o "));
             }
 
             for tick in 0..16u64 {
                 let sf = views::sentinel_emblem_frame(unicode, true, None, true, tick);
-                assert_eq!(Span::raw(sf.visor).width(), 4);
-                if !unicode {
-                    assert!(sf.visor.is_ascii());
-                }
+                check_dims(sf, unicode);
             }
 
             let mut scan_visors = std::collections::HashSet::new();
-            for t in 0..6usize {
+            let mut scan_row0s = std::collections::HashSet::new();
+            for t in 0..12usize {
                 let sf = views::sentinel_emblem_frame(unicode, true, Some(t), false, 0);
-                assert_eq!(Span::raw(sf.visor).width(), 4);
+                check_dims(sf, unicode);
                 assert!(sf.visor_is_scan);
-                if !unicode {
-                    assert!(sf.visor.is_ascii());
-                }
                 scan_visors.insert(sf.visor);
+                scan_row0s.insert(sf.row0);
             }
             assert!(scan_visors.len() >= 4);
+            assert!(scan_row0s.contains(rest_row0));
+            assert!(scan_row0s.contains(inhale_row0));
         }
 
-        // Render TestBackend across key idle ticks (0, 18, 26, 31, 38) -> 0 jitter, 0 bg fills
+        // Render TestBackend across key idle ticks -> 0 jitter, 0 bg fills
         let (graph, verified) = sample_graph();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -6287,7 +6321,7 @@ mod tests {
         state.screen = UiScreen::Session;
 
         let mut expected_title_x: Option<usize> = None;
-        for tick in [0u64, 18, 26, 31, 38] {
+        for tick in [0u64, 6, 9, 17, 25, 31] {
             state.sentinel_tick = tick;
             let backend = TestBackend::new(80, 24);
             let mut terminal = Terminal::new(backend).unwrap();

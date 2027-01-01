@@ -1219,12 +1219,21 @@ fn render_explain_block_lines(
     );
 }
 
-/// Calm, fixed-footprint (`4`-cell visor inside `10x4` helmet) animation state for the
-/// Guard Sentinel emblem. Zero bouncing/jumping — only quiet living visor eyes and a subtle
-/// crown sheen; 100% static when `!animate` (`--no-anim` / `NO_ANIMATION=1` / `TERM=dumb`).
+/// Calm, fixed-footprint (`10 cols x 4 rows` = `20x8` half-block sub-pixel grid) living
+/// animation for the Guard Sentinel emblem:
+/// - Smooth `1/2`-cell vertical breathing (`Frame A` grounded <-> `Frame B` +0.5 row inhale)
+///   strictly inside the same `10x4` bounding box — zero jumping or text shift.
+/// - Symmetric half-block sub-pixel eye gazes preserving exact 6-subpixel spacing.
+/// - 3-stage eyelid blink (`▀  ▀` -> `▄  ▄` -> `▁  ▁` -> `▄  ▄`) and subtle crown sheen.
+/// - 100% ASCII-pure under `LC_ALL=C`, 100% static when `!animate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SentinelFrame {
+    pub row0: &'static str,
+    pub row1_left: &'static str,
     pub visor: &'static str,
+    pub row1_right: &'static str,
+    pub row2: &'static str,
+    pub row3: &'static str,
     pub crown_glint: bool,
     pub visor_is_scan: bool,
 }
@@ -1236,95 +1245,116 @@ pub(crate) fn sentinel_emblem_frame(
     watch_active: bool,
     sentinel_tick: u64,
 ) -> SentinelFrame {
-    let rest = if unicode { "▄  ▄" } else { "o  o" };
+    // Frame A (grounded — exact approved Guard Sentinel #02 geometry)
+    let frame_a = |visor: &'static str, crown_glint: bool, visor_is_scan: bool| -> SentinelFrame {
+        if unicode {
+            SentinelFrame {
+                row0: " ▗▄████▄▖ ",
+                row1_left: "▟█▌",
+                visor,
+                row1_right: "▐█▙",
+                row2: " ▜▙▄▄▄▄▟▛ ",
+                row3: "  ▝▀▄▄▀▘  ",
+                crown_glint,
+                visor_is_scan,
+            }
+        } else {
+            SentinelFrame {
+                row0: "  .----.  ",
+                row1_left: "/[ ",
+                visor,
+                row1_right: " ]\\",
+                row2: " '\\____/' ",
+                row3: "   \\__/   ",
+                crown_glint,
+                visor_is_scan,
+            }
+        }
+    };
+
+    // Frame B (+1/2 sub-pixel smooth hover inhale inside the exact same 10x4 box)
+    let frame_b = |visor: &'static str, crown_glint: bool, visor_is_scan: bool| -> SentinelFrame {
+        if unicode {
+            SentinelFrame {
+                row0: " ▗██████▖ ",
+                row1_left: "▟█▌",
+                visor,
+                row1_right: "▐█▙",
+                row2: " ▜██████▛ ",
+                row3: "  ▝▀▀▀▀▘  ",
+                crown_glint,
+                visor_is_scan,
+            }
+        } else {
+            SentinelFrame {
+                row0: "  ,----,  ",
+                row1_left: "/[ ",
+                visor,
+                row1_right: " ]\\",
+                row2: " '\\====/' ",
+                row3: "   '--'   ",
+                crown_glint,
+                visor_is_scan,
+            }
+        }
+    };
+
+    let rest_a = if unicode { "▄  ▄" } else { "o  o" };
     if !animate {
-        return SentinelFrame {
-            visor: rest,
-            crown_glint: false,
-            visor_is_scan: false,
-        };
+        return frame_a(rest_a, false, false);
     }
 
-    // Active scan / replay / patch: smooth 6-frame ping-pong scanner sweep across 4-cell visor
+    // Active scan / replay / patch: 6-frame ping-pong visor sweep + calm breath every 6 ticks
     if let Some(t) = bg_tick {
         const UNI_SCAN: [&str; 6] = ["█▁  ", "▁█▁ ", " ▁█▁", "  ▁█", " ▁█▁", "▁█▁ "];
         const ASC_SCAN: [&str; 6] = ["=   ", " =  ", "  = ", "   =", "  = ", " =  "];
-        let idx = t % 6;
-        return SentinelFrame {
-            visor: if unicode {
-                UNI_SCAN[idx]
-            } else {
-                ASC_SCAN[idx]
-            },
-            crown_glint: t.is_multiple_of(6),
-            visor_is_scan: true,
+        let visor = if unicode {
+            UNI_SCAN[t % 6]
+        } else {
+            ASC_SCAN[t % 6]
+        };
+        let glint = t.is_multiple_of(6);
+        return if (t / 6).is_multiple_of(2) {
+            frame_a(visor, glint, true)
+        } else {
+            frame_b(visor, glint, true)
         };
     }
 
-    let blink = if unicode { "▁  ▁" } else { "-  -" };
-    let look_right = if unicode { " ▄ ▄" } else { " o o" };
-    let look_left = if unicode { "▄ ▄ " } else { "o o " };
+    let rest_b = if unicode { "▀  ▀" } else { "O  O" };
+    let blink_a = if unicode { "▁  ▁" } else { "-  -" };
+    let right_b = if unicode { "▝  ▝" } else { "O  O" };
+    let left_b = if unicode { "▘  ▘" } else { "O  O" };
 
-    // Live `/watch` patrol mode: calm 16-tick left/right sentinel sweep
+    // Live `/watch` patrol mode: 16-tick steady breath + symmetric left/right patrol + blink
     if watch_active {
         let phase = sentinel_tick % 16;
         return match phase {
-            4..=6 => SentinelFrame {
-                visor: look_right,
-                crown_glint: false,
-                visor_is_scan: false,
-            },
-            11..=13 => SentinelFrame {
-                visor: look_left,
-                crown_glint: false,
-                visor_is_scan: false,
-            },
-            14 => SentinelFrame {
-                visor: blink,
-                crown_glint: false,
-                visor_is_scan: false,
-            },
-            15 => SentinelFrame {
-                visor: rest,
-                crown_glint: true,
-                visor_is_scan: false,
-            },
-            _ => SentinelFrame {
-                visor: rest,
-                crown_glint: false,
-                visor_is_scan: false,
-            },
+            0..=2 => frame_a(rest_a, false, false),
+            3..=4 => frame_b(rest_b, false, false),
+            5..=7 => frame_b(right_b, phase == 6, false),
+            8..=10 => frame_a(rest_a, false, false),
+            11..=13 => frame_b(left_b, phase == 12, false),
+            14 => frame_a(blink_a, false, false),
+            _ => frame_a(rest_a, true, false),
         };
     }
 
-    // Idle mode: quiet 40-tick (6.4s) breathing cycle — subtle blinks, gentle gaze, rare sheen
-    let phase = sentinel_tick % 40;
+    // Idle mode: 32-tick (3.84s @ 120ms) silky sub-pixel breathing cycle (first lift at 0.6s)
+    let phase = sentinel_tick % 32;
     match phase {
-        18 | 37 => SentinelFrame {
-            visor: blink,
-            crown_glint: false,
-            visor_is_scan: false,
-        },
-        25..=27 => SentinelFrame {
-            visor: look_right,
-            crown_glint: false,
-            visor_is_scan: false,
-        },
-        30..=32 => SentinelFrame {
-            visor: look_left,
-            crown_glint: false,
-            visor_is_scan: false,
-        },
-        38 | 39 => SentinelFrame {
-            visor: rest,
-            crown_glint: true,
-            visor_is_scan: false,
-        },
-        _ => SentinelFrame {
-            visor: rest,
-            crown_glint: false,
-            visor_is_scan: false,
-        },
+        0..=4 => frame_a(rest_a, false, false),
+        5..=7 => frame_b(rest_b, false, false),
+        8..=10 => frame_b(right_b, phase == 9, false),
+        11..=12 => frame_b(rest_b, false, false),
+        13..=16 => frame_a(rest_a, false, false),
+        17 => frame_a(blink_a, false, false),
+        18..=20 => frame_a(rest_a, false, false),
+        21..=23 => frame_b(rest_b, false, false),
+        24..=26 => frame_b(left_b, phase == 25, false),
+        27..=28 => frame_b(rest_b, false, false),
+        29..=30 => frame_a(rest_a, false, false),
+        _ => frame_a(blink_a, false, false),
     }
 }
 
@@ -1442,63 +1472,33 @@ fn build_session_stream_lines(state: &TuiState, area_width: u16) -> Vec<Line<'st
         eyes_style
     };
 
-    if theme.inner.unicode {
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled(" ▗▄████▄▖ ", crown_style),
-            Span::raw("   "),
-            Span::styled("ShellMind Guard", theme.text_bold()),
-            Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), theme.muted()),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("▟█▌", theme.accent()),
-            Span::styled(sf.visor, visor_style),
-            Span::styled("▐█▙", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_1, theme.muted()),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled(" ▜▙▄▄▄▄▟▛ ", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_2_txt, info_row_2_style),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("  ▝▀▄▄▀▘  ", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_3, theme.muted()),
-        ]));
-    } else {
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("  .----.  ", crown_style),
-            Span::raw("   "),
-            Span::styled("ShellMind Guard", theme.text_bold()),
-            Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), theme.muted()),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("/[ ", theme.accent()),
-            Span::styled(sf.visor, visor_style),
-            Span::styled(" ]\\", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_1, theme.muted()),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled(" '\\____/' ", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_2_txt, info_row_2_style),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("   \\__/   ", theme.accent()),
-            Span::raw("   "),
-            Span::styled(info_row_3, theme.muted()),
-        ]));
-    }
+    out.push(Line::from(vec![
+        Span::raw(pad.clone()),
+        Span::styled(sf.row0, crown_style),
+        Span::raw("   "),
+        Span::styled("ShellMind Guard", theme.text_bold()),
+        Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), theme.muted()),
+    ]));
+    out.push(Line::from(vec![
+        Span::raw(pad.clone()),
+        Span::styled(sf.row1_left, theme.accent()),
+        Span::styled(sf.visor, visor_style),
+        Span::styled(sf.row1_right, theme.accent()),
+        Span::raw("   "),
+        Span::styled(info_row_1, theme.muted()),
+    ]));
+    out.push(Line::from(vec![
+        Span::raw(pad.clone()),
+        Span::styled(sf.row2, theme.accent()),
+        Span::raw("   "),
+        Span::styled(info_row_2_txt, info_row_2_style),
+    ]));
+    out.push(Line::from(vec![
+        Span::raw(pad.clone()),
+        Span::styled(sf.row3, theme.accent()),
+        Span::raw("   "),
+        Span::styled(info_row_3, theme.muted()),
+    ]));
     out.push(Line::from(""));
 
     // 2. Session blocks — all styled dynamically from `state.theme` & `inner_w` (live re-theme + live resize!)
