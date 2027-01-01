@@ -607,6 +607,122 @@ struct FilterSignature {
     search_query: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextSelection {
+    pub(crate) anchor: (u16, u16),
+    pub(crate) head: (u16, u16),
+    pub(crate) dragging: bool,
+}
+
+impl TextSelection {
+    pub(crate) fn normalized(self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.head.1, self.head.0) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub(crate) fn is_non_empty(self) -> bool {
+        self.anchor != self.head
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CopyViewport {
+    pub(crate) area: Rect,
+    pub(crate) row_text: Vec<String>,
+    pub(crate) row_col_bytes: Vec<Vec<usize>>,
+}
+
+impl CopyViewport {
+    pub(crate) fn clear_area(&mut self) {
+        self.area = Rect::default();
+        self.row_text.clear();
+        self.row_col_bytes.clear();
+    }
+
+    pub(crate) fn capture_from_buffer(&mut self, buf: &ratatui::buffer::Buffer, area: Rect) {
+        self.area = area;
+        let w = area.width as usize;
+        let h = area.height as usize;
+        if w == 0 || h == 0 {
+            self.row_text.clear();
+            self.row_col_bytes.clear();
+            return;
+        }
+        self.row_text.resize_with(h, String::new);
+        self.row_col_bytes.resize_with(h, Vec::new);
+        for r in 0..h {
+            let line = &mut self.row_text[r];
+            let offsets = &mut self.row_col_bytes[r];
+            line.clear();
+            offsets.clear();
+            offsets.reserve(w + 1);
+            let mut skip_cols = 0usize;
+            for c in 0..w {
+                offsets.push(line.len());
+                if skip_cols > 0 {
+                    skip_cols -= 1;
+                    continue;
+                }
+                let sym = buf[(area.x + c as u16, area.y + r as u16)].symbol();
+                let dw = ratatui::text::Span::raw(sym).width();
+                if !sym.is_empty() {
+                    line.push_str(sym);
+                }
+                if dw > 1 {
+                    skip_cols = dw - 1;
+                }
+            }
+            offsets.push(line.len());
+        }
+    }
+
+    pub(crate) fn extract_selection(&self, sel: TextSelection) -> String {
+        let w = self.area.width as usize;
+        if w == 0 || self.area.height == 0 || !sel.is_non_empty() || self.row_text.is_empty() {
+            return String::new();
+        }
+        let ((sc_u16, sr_u16), (ec_u16, er_u16)) = sel.normalized();
+        let max_r = self.row_text.len() - 1;
+        let sr = (sr_u16 as usize).min(max_r);
+        let er = (er_u16 as usize).min(max_r);
+        let sc = (sc_u16 as usize).min(w - 1);
+        let ec = (ec_u16 as usize).min(w - 1);
+
+        let mut lines = Vec::with_capacity(er.saturating_sub(sr) + 1);
+        for r in sr..=er {
+            let c_start = if r == sr { sc } else { 0 };
+            let c_end_excl = if r == er { (ec + 1).min(w) } else { w };
+            let text = &self.row_text[r];
+            let offsets = &self.row_col_bytes[r];
+            let b0 = offsets
+                .get(c_start)
+                .copied()
+                .unwrap_or(text.len())
+                .min(text.len());
+            let b1 = offsets
+                .get(c_end_excl)
+                .copied()
+                .unwrap_or(text.len())
+                .min(text.len());
+            if b0 <= b1 && text.is_char_boundary(b0) && text.is_char_boundary(b1) {
+                lines.push(text[b0..b1].trim_end());
+            } else {
+                lines.push("");
+            }
+        }
+        let joined = lines.join("\n");
+        let clean = smg_core::sanitize_terminal_text(&joined).into_owned();
+        if clean.trim().is_empty() {
+            String::new()
+        } else {
+            clean
+        }
+    }
+}
+
 pub(crate) struct TuiState {
     pub(crate) project_root: PathBuf,
     canon_root: Option<PathBuf>,
@@ -636,6 +752,9 @@ pub(crate) struct TuiState {
     pub(crate) menu_selected: usize,
     pub(crate) menu_scroll: usize,
     pub(crate) menu_area: Rect,
+    pub(crate) copy_viewport: CopyViewport,
+    pub(crate) text_sel: Option<TextSelection>,
+    pub(crate) copy_flash: Option<(bool, String, Instant)>,
     menu_touched: bool,
     pub(crate) repo_files: Vec<String>,
     active_scan_scope: Option<String>,
@@ -941,6 +1060,9 @@ impl TuiState {
             menu_selected: 0,
             menu_scroll: 0,
             menu_area: Rect::default(),
+            copy_viewport: CopyViewport::default(),
+            text_sel: None,
+            copy_flash: None,
             menu_touched: false,
             repo_files,
             active_scan_scope: None,
@@ -2763,6 +2885,49 @@ fn point_in_rect(col: u16, row: u16, rect: Rect) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
 
+fn clamp_to_rect_rel(col: u16, row: u16, rect: Rect) -> Option<(u16, u16)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let cx = col.clamp(rect.x, rect.x + rect.width - 1);
+    let cy = row.clamp(rect.y, rect.y + rect.height - 1);
+    Some((cx - rect.x, cy - rect.y))
+}
+
+fn copy_active_selection(state: &mut TuiState) -> bool {
+    let Some(sel) = state.text_sel else {
+        return false;
+    };
+    if !sel.is_non_empty() {
+        return false;
+    }
+    let extracted = state.copy_viewport.extract_selection(sel);
+    if extracted.trim().is_empty() {
+        return false;
+    }
+    let char_count = extracted.chars().count();
+    match copy_clipboard(&extracted) {
+        Ok(method) => {
+            let msg = format!("Copied {} chars via {}", char_count, method);
+            if state.screen == UiScreen::Session {
+                state.copy_flash = Some((true, msg, Instant::now()));
+            } else {
+                state.triage_toast = msg;
+            }
+            true
+        }
+        Err(e) => {
+            let msg = format!("Clipboard copy failed: {}", e);
+            if state.screen == UiScreen::Session {
+                state.copy_flash = Some((false, msg, Instant::now()));
+            } else {
+                state.triage_toast = msg;
+            }
+            false
+        }
+    }
+}
+
 fn sync_finding_to_selected_chain(state: &mut TuiState) {
     let Some(ch) = state
         .cached_compound_chains
@@ -4027,6 +4192,13 @@ pub fn run_tui(
         if state.theme.inner.animate && state.screen == UiScreen::Session {
             state.sentinel_tick = (sentinel_started.elapsed().as_millis() / 120) as u64;
         }
+        if state
+            .copy_flash
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_millis(2500))
+        {
+            state.copy_flash = None;
+        }
 
         // Incremental `/watch` file-change polling
         if state.watch_active
@@ -4078,7 +4250,11 @@ pub fn run_tui(
                 Err(e) => return Err(e.into()),
             };
             match ev {
+                Event::Resize(_, _) => {
+                    state.text_sel = None;
+                }
                 Event::Paste(raw_paste) => {
+                    state.text_sel = None;
                     let clean = smg_core::sanitize_terminal_inline(&raw_paste);
                     let mut cut = clean.len().min(MAX_PASTE_BYTES);
                     while cut > 0 && !clean.is_char_boundary(cut) {
@@ -4122,6 +4298,9 @@ pub fn run_tui(
                         } else {
                             None
                         };
+                        let modal_blocking_drag = state.confirm_modal.is_some()
+                            || state.picker_modal.is_some()
+                            || state.rev_search.is_some();
                         match mouse.kind {
                             MouseEventKind::ScrollUp if in_slash_menu => {
                                 let m = filter_slash_commands(&state.prompt_input).len();
@@ -4142,6 +4321,7 @@ pub fn run_tui(
                                 if in_slash_menu
                                     && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
                             {
+                                state.text_sel = None;
                                 let m = filter_slash_commands(&state.prompt_input).len();
                                 let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
                                 let idx = state.menu_scroll.saturating_add(rel);
@@ -4169,6 +4349,7 @@ pub fn run_tui(
                                 if in_arg_menu.is_some()
                                     && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
                             {
+                                state.text_sel = None;
                                 let m = in_arg_menu.unwrap_or(0);
                                 let rel = mouse.row.saturating_sub(state.menu_area.y) as usize;
                                 let idx = state.menu_scroll.saturating_add(rel);
@@ -4202,6 +4383,7 @@ pub fn run_tui(
                                 if at_menu_q.is_some()
                                     && point_in_rect(mouse.column, mouse.row, state.menu_area) =>
                             {
+                                state.text_sel = None;
                                 let m = filter_repo_files(
                                     at_menu_q.as_deref().unwrap_or(""),
                                     &state.repo_files,
@@ -4213,11 +4395,75 @@ pub fn run_tui(
                                     state.menu_selected = idx;
                                 }
                             }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if !modal_blocking_drag
+                                    && point_in_rect(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    ) =>
+                            {
+                                let rel = (
+                                    mouse.column - state.copy_viewport.area.x,
+                                    mouse.row - state.copy_viewport.area.y,
+                                );
+                                state.text_sel = Some(TextSelection {
+                                    anchor: rel,
+                                    head: rel,
+                                    dragging: true,
+                                });
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                state.text_sel = None;
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(mut sel) = state.text_sel
+                                    && sel.dragging
+                                    && let Some(rel) = clamp_to_rect_rel(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    )
+                                {
+                                    sel.head = rel;
+                                    state.text_sel = Some(sel);
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let Some(mut sel) = state.text_sel
+                                    && sel.dragging
+                                {
+                                    if let Some(rel) = clamp_to_rect_rel(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    ) {
+                                        sel.head = rel;
+                                    }
+                                    sel.dragging = false;
+                                    state.text_sel = Some(sel);
+                                    if sel.is_non_empty() {
+                                        if !copy_active_selection(&mut state) {
+                                            state.text_sel = None;
+                                        }
+                                    } else {
+                                        state.text_sel = None;
+                                    }
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Right) => {
+                                if state.text_sel.is_some_and(TextSelection::is_non_empty) {
+                                    copy_active_selection(&mut state);
+                                    state.text_sel = None;
+                                }
+                            }
                             MouseEventKind::ScrollUp => {
+                                state.text_sel = None;
                                 state.session_follow_bottom = false;
                                 state.session_scroll = state.session_scroll.saturating_sub(3);
                             }
                             MouseEventKind::ScrollDown => {
+                                state.text_sel = None;
                                 state.session_scroll = state
                                     .session_scroll
                                     .saturating_add(3)
@@ -4231,9 +4477,11 @@ pub fn run_tui(
                     }
                     UiScreen::Triage => {
                         let in_queue = point_in_rect(mouse.column, mouse.row, state.queue_area);
+                        let modal_blocking_drag = state.show_help || state.search_mode;
                         let filtered_len = state.filtered_len_mut();
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) if in_queue => {
+                                state.text_sel = None;
                                 let rel_row =
                                     mouse.row.saturating_sub(state.queue_area.y + 1) as usize;
                                 if state.show_chains {
@@ -4249,7 +4497,71 @@ pub fn run_tui(
                                     }
                                 }
                             }
+                            MouseEventKind::Down(MouseButton::Left)
+                                if !modal_blocking_drag
+                                    && !in_queue
+                                    && point_in_rect(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    ) =>
+                            {
+                                let rel = (
+                                    mouse.column - state.copy_viewport.area.x,
+                                    mouse.row - state.copy_viewport.area.y,
+                                );
+                                state.text_sel = Some(TextSelection {
+                                    anchor: rel,
+                                    head: rel,
+                                    dragging: true,
+                                });
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                state.text_sel = None;
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(mut sel) = state.text_sel
+                                    && sel.dragging
+                                    && let Some(rel) = clamp_to_rect_rel(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    )
+                                {
+                                    sel.head = rel;
+                                    state.text_sel = Some(sel);
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let Some(mut sel) = state.text_sel
+                                    && sel.dragging
+                                {
+                                    if let Some(rel) = clamp_to_rect_rel(
+                                        mouse.column,
+                                        mouse.row,
+                                        state.copy_viewport.area,
+                                    ) {
+                                        sel.head = rel;
+                                    }
+                                    sel.dragging = false;
+                                    state.text_sel = Some(sel);
+                                    if sel.is_non_empty() {
+                                        if !copy_active_selection(&mut state) {
+                                            state.text_sel = None;
+                                        }
+                                    } else {
+                                        state.text_sel = None;
+                                    }
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Right) => {
+                                if state.text_sel.is_some_and(TextSelection::is_non_empty) {
+                                    copy_active_selection(&mut state);
+                                    state.text_sel = None;
+                                }
+                            }
                             MouseEventKind::ScrollDown => {
+                                state.text_sel = None;
                                 if state.workspace == WorkspaceTab::Rules {
                                     state.rules_doc_scroll =
                                         state.rules_doc_scroll.saturating_add(3);
@@ -4260,6 +4572,7 @@ pub fn run_tui(
                                 }
                             }
                             MouseEventKind::ScrollUp => {
+                                state.text_sel = None;
                                 if state.workspace == WorkspaceTab::Rules {
                                     state.rules_doc_scroll =
                                         state.rules_doc_scroll.saturating_sub(3);
@@ -4281,8 +4594,29 @@ pub fn run_tui(
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
                     {
+                        if state.text_sel.is_some_and(TextSelection::is_non_empty) {
+                            copy_active_selection(&mut state);
+                            state.text_sel = None;
+                            continue;
+                        }
                         quit_now = true;
                         break;
+                    }
+                    let esc_clears_sel = key.code == KeyCode::Esc
+                        && state.text_sel.is_some()
+                        && match state.screen {
+                            UiScreen::Session => {
+                                state.confirm_modal.is_none()
+                                    && state.picker_modal.is_none()
+                                    && state.rev_search.is_none()
+                                    && state.bg_running.is_none()
+                            }
+                            UiScreen::Triage => !state.show_help && !state.search_mode,
+                            UiScreen::Trust => false,
+                        };
+                    if esc_clears_sel {
+                        state.text_sel = None;
+                        continue;
                     }
 
                     // Dispatch by active screen
@@ -4406,6 +4740,7 @@ pub fn run_tui(
                             }
                             match key.code {
                                 KeyCode::Esc | KeyCode::Char('q') => {
+                                    state.text_sel = None;
                                     if state.workspace == WorkspaceTab::Findings
                                         && state.zoom_source
                                     {
@@ -4415,25 +4750,31 @@ pub fn run_tui(
                                     }
                                 }
                                 KeyCode::Char('1') => {
+                                    state.text_sel = None;
                                     state.workspace = WorkspaceTab::Findings;
                                     state.zoom_source = false;
                                 }
                                 KeyCode::Char('2') => {
+                                    state.text_sel = None;
                                     state.workspace = WorkspaceTab::Sandbox;
                                     state.zoom_source = false;
                                 }
                                 KeyCode::Char('3') => {
+                                    state.text_sel = None;
                                     state.workspace = WorkspaceTab::Rules;
                                     state.zoom_source = false;
                                 }
                                 KeyCode::Char('4') => {
+                                    state.text_sel = None;
                                     state.workspace = WorkspaceTab::Overview;
                                     state.zoom_source = false;
                                 }
                                 KeyCode::Char('t') if state.workspace == WorkspaceTab::Findings => {
+                                    state.text_sel = None;
                                     state.detail_tab = state.detail_tab.next();
                                 }
                                 KeyCode::Char('z') if state.workspace == WorkspaceTab::Findings => {
+                                    state.text_sel = None;
                                     state.zoom_source = !state.zoom_source;
                                 }
                                 KeyCode::Char('C') if state.workspace == WorkspaceTab::Findings => {
@@ -4738,6 +5079,7 @@ pub fn run_tui(
 
                     // 4. Esc interrupts active background job cleanly (`└ ✗ Interrupted by user`)
                     if key.code == KeyCode::Esc && state.bg_running.is_some() {
+                        state.text_sel = None;
                         state.bg_running = None;
                         state.bg_rx = None;
                         let sym = state.theme.symbols();
@@ -4787,6 +5129,7 @@ pub fn run_tui(
                                 continue;
                             }
                             KeyCode::Char('l') | KeyCode::Char('L') => {
+                                state.text_sel = None;
                                 state.session_blocks.clear();
                                 state.session_scroll = 0;
                                 state.session_follow_bottom = true;
@@ -4801,6 +5144,7 @@ pub fn run_tui(
                                 continue;
                             }
                             KeyCode::Char('k') | KeyCode::Char('K') => {
+                                state.text_sel = None;
                                 let b = state.prompt_byte_index(state.prompt_cursor);
                                 state.prompt_input.truncate(b);
                                 state.menu_selected = 0;
@@ -4809,10 +5153,12 @@ pub fn run_tui(
                                 continue;
                             }
                             KeyCode::Char('u') | KeyCode::Char('U') => {
+                                state.text_sel = None;
                                 state.clear_prompt();
                                 continue;
                             }
                             KeyCode::Char('w') | KeyCode::Char('W') => {
+                                state.text_sel = None;
                                 state.prompt_delete_prev_word();
                                 continue;
                             }
@@ -4945,10 +5291,12 @@ pub fn run_tui(
                             }
                         }
                         KeyCode::PageUp => {
+                            state.text_sel = None;
                             state.session_follow_bottom = false;
                             state.session_scroll = state.session_scroll.saturating_sub(8);
                         }
                         KeyCode::PageDown => {
+                            state.text_sel = None;
                             state.session_scroll = state
                                 .session_scroll
                                 .saturating_add(8)
@@ -4971,6 +5319,7 @@ pub fn run_tui(
                             state.prompt_cursor = state.prompt_char_len();
                         }
                         KeyCode::Delete => {
+                            state.text_sel = None;
                             state.prompt_delete_forward();
                         }
                         KeyCode::Char('?') if state.prompt_input.is_empty() => {
@@ -5139,6 +5488,7 @@ pub fn run_tui(
                             }
                         }
                         KeyCode::Backspace => {
+                            state.text_sel = None;
                             state.prompt_backspace();
                         }
                         KeyCode::Enter => {
@@ -5253,6 +5603,7 @@ pub fn run_tui(
                             }
                         }
                         KeyCode::Char(c) => {
+                            state.text_sel = None;
                             state.prompt_insert_char(c);
                             state.show_shortcuts = false;
                         }
@@ -6342,5 +6693,198 @@ mod tests {
                 expected_title_x = Some(tx);
             }
         }
+    }
+
+    #[test]
+    fn test_mouse_drag_selection_extract_highlight_and_zero_bg_fills() {
+        use ratatui::style::Modifier;
+
+        let (graph, verified) = sample_graph();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("vuln-payment-node");
+
+        for unicode in [true, false] {
+            let mut state = TuiState::new(&root, graph.clone(), verified.clone(), 12);
+            state.theme.inner.unicode = unicode;
+            state.screen = UiScreen::Session;
+
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+
+            assert!(state.copy_viewport.area.height >= 4);
+            let title_row = state
+                .copy_viewport
+                .row_text
+                .iter()
+                .position(|r| r.contains("ShellMind Guard"))
+                .expect("ShellMind Guard title row captured");
+            let title_line = &state.copy_viewport.row_text[title_row];
+            let byte_start = title_line.find("ShellMind Guard").unwrap();
+            let byte_end = byte_start + "ShellMind Guard".len();
+            let col_start = state.copy_viewport.row_col_bytes[title_row]
+                .iter()
+                .position(|&b| b == byte_start)
+                .unwrap() as u16;
+            let col_end = (state.copy_viewport.row_col_bytes[title_row]
+                .iter()
+                .position(|&b| b == byte_end)
+                .unwrap()
+                - 1) as u16;
+
+            // Single click (`anchor == head`) yields empty string
+            let single_click = TextSelection {
+                anchor: (col_start, title_row as u16),
+                head: (col_start, title_row as u16),
+                dragging: false,
+            };
+            assert!(!single_click.is_non_empty());
+            assert_eq!(state.copy_viewport.extract_selection(single_click), "");
+
+            // Single-line forward drag
+            let fwd = TextSelection {
+                anchor: (col_start, title_row as u16),
+                head: (col_end, title_row as u16),
+                dragging: false,
+            };
+            assert_eq!(
+                state.copy_viewport.extract_selection(fwd),
+                "ShellMind Guard"
+            );
+
+            // Single-line reverse drag (`end -> start`)
+            let rev = TextSelection {
+                anchor: (col_end, title_row as u16),
+                head: (col_start, title_row as u16),
+                dragging: false,
+            };
+            assert_eq!(
+                state.copy_viewport.extract_selection(rev),
+                "ShellMind Guard"
+            );
+
+            // Multi-line drag trims trailing spaces and never emits ESC
+            let multi = TextSelection {
+                anchor: (col_start, title_row as u16),
+                head: (79, (title_row + 1) as u16),
+                dragging: false,
+            };
+            let multi_txt = state.copy_viewport.extract_selection(multi);
+            assert!(multi_txt.starts_with("ShellMind Guard"));
+            assert!(multi_txt.contains('\n'));
+            for ln in multi_txt.split('\n') {
+                assert_eq!(ln, ln.trim_end());
+            }
+            assert!(!multi_txt.as_bytes().contains(&0x1B));
+
+            // Out-of-bounds clamping helper & extraction safety
+            assert_eq!(
+                clamp_to_rect_rel(999, 999, state.copy_viewport.area),
+                Some((
+                    state.copy_viewport.area.width - 1,
+                    state.copy_viewport.area.height - 1
+                ))
+            );
+            assert_eq!(clamp_to_rect_rel(5, 5, Rect::default()), None);
+            let oob = TextSelection {
+                anchor: (0, 0),
+                head: (999, 999),
+                dragging: false,
+            };
+            let oob_txt = state.copy_viewport.extract_selection(oob);
+            assert!(oob_txt.contains("ShellMind Guard"));
+            assert!(!oob_txt.as_bytes().contains(&0x1B));
+
+            // Active selection renders with Modifier::REVERSED and ZERO bg fills
+            state.text_sel = Some(fwd);
+            state.copy_flash = Some((true, "Copied 15 chars via OSC 52".into(), Instant::now()));
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 0..24 {
+                for x in 0..80 {
+                    assert_eq!(buf[(x, y)].bg, ratatui::style::Color::Reset);
+                    if !unicode {
+                        assert!(
+                            buf[(x, y)].symbol().is_ascii(),
+                            "non-ASCII under LC_ALL=C at ({x},{y}): {:?}",
+                            buf[(x, y)].symbol()
+                        );
+                    }
+                }
+            }
+            let sy = state.copy_viewport.area.y + title_row as u16;
+            for x in
+                (state.copy_viewport.area.x + col_start)..=(state.copy_viewport.area.x + col_end)
+            {
+                assert!(
+                    buf[(x, sy)].modifier.contains(Modifier::REVERSED),
+                    "expected REVERSED at ({x},{sy})"
+                );
+            }
+            assert!(
+                !buf[(state.copy_viewport.area.x + col_end + 1, sy)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            );
+
+            // Flash renders cleanly across narrow and wide viewports
+            let mut saw_copied = false;
+            for (w, h) in [(40, 12), (60, 20), (80, 24), (200, 50)] {
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| views::render_app(f, &mut state)).unwrap();
+                let b = terminal.backend().buffer();
+                if (w, h) == (80, 24) {
+                    let bottom: String = (0..w).map(|x| b[(x, h - 1)].symbol()).collect();
+                    saw_copied = bottom.contains("Copied 15 chars via OSC 52");
+                }
+            }
+            assert!(saw_copied);
+        }
+
+        // Synthetic wide Unicode char + embedded CSI escape sequence split across cells
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 1));
+        buf[(0, 0)].set_symbol("你");
+        buf[(1, 0)].set_symbol(" ");
+        buf[(2, 0)].set_symbol("A");
+        buf[(3, 0)].set_symbol("\x1b");
+        buf[(4, 0)].set_symbol("[");
+        buf[(5, 0)].set_symbol("3");
+        buf[(6, 0)].set_symbol("1");
+        buf[(7, 0)].set_symbol("m");
+        buf[(8, 0)].set_symbol("B");
+        let mut vp = CopyViewport::default();
+        vp.capture_from_buffer(&buf, Rect::new(0, 0, 10, 1));
+        let sel_wide = TextSelection {
+            anchor: (0, 0),
+            head: (8, 0),
+            dragging: false,
+        };
+        let wide_txt = vp.extract_selection(sel_wide);
+        assert_eq!(wide_txt, "你AB");
+        assert!(!wide_txt.as_bytes().contains(&0x1B));
+        let sel_cont = TextSelection {
+            anchor: (1, 0),
+            head: (2, 0),
+            dragging: false,
+        };
+        assert_eq!(vp.extract_selection(sel_cont), "A");
+
+        // Triage copy viewport covers detail pane without overlapping queue_area
+        let mut tstate = TuiState::new(&root, graph, verified, 12);
+        tstate.screen = UiScreen::Triage;
+        tstate.workspace = WorkspaceTab::Findings;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| views::render_app(f, &mut tstate))
+            .unwrap();
+        assert!(tstate.copy_viewport.area.width > 0);
+        assert!(tstate.copy_viewport.area.x >= tstate.queue_area.x + tstate.queue_area.width);
     }
 }
