@@ -11,8 +11,8 @@ use crate::palette::{
 };
 use crate::theme::TuiTheme;
 use crate::{
-    ConfirmModal, ExplainBlockSnapshot, PickerModal, ScanBlockSnapshot, SessionBlock, SessionIcon,
-    TuiState, clip_right_chars, virtualized_window,
+    ConfirmModal, CopyViewport, ExplainBlockSnapshot, PickerModal, ScanBlockSnapshot, SessionBlock,
+    SessionIcon, TextSelection, TuiState, clip_right_chars, virtualized_window,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -30,7 +30,45 @@ pub(crate) fn render_app(f: &mut Frame, state: &mut TuiState) {
     match state.screen {
         UiScreen::Session => render_session_screen(f, area, state),
         UiScreen::Triage => render_triage_screen(f, area, state),
-        UiScreen::Trust => render_trust_screen(f, area, state),
+        UiScreen::Trust => {
+            state.copy_viewport.clear_area();
+            render_trust_screen(f, area, state);
+        }
+    }
+}
+
+/// Captures exact rendered cells inside `area` for mouse drag-to-copy and highlights active
+/// selection using reverse video (`ESC[7m`) only — strictly zero background fills.
+fn capture_and_highlight_selection(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    sel: Option<TextSelection>,
+    viewport: &mut CopyViewport,
+) {
+    viewport.capture_from_buffer(buf, area);
+    let Some(s) = sel else {
+        return;
+    };
+    if !s.is_non_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let ((sc_u16, sr_u16), (ec_u16, er_u16)) = s.normalized();
+    let max_c = area.width - 1;
+    let max_r = area.height - 1;
+    let sr = sr_u16.min(max_r);
+    let er = er_u16.min(max_r);
+    let sc = sc_u16.min(max_c);
+    let ec = ec_u16.min(max_c);
+    for r in sr..=er {
+        let c_start = if r == sr { sc } else { 0 };
+        let c_end = if r == er { ec } else { max_c };
+        for c in c_start..=c_end {
+            let cell = &mut buf[(area.x + c, area.y + r)];
+            let st = cell
+                .style()
+                .add_modifier(ratatui::style::Modifier::REVERSED);
+            cell.set_style(st);
+        }
     }
 }
 
@@ -651,6 +689,16 @@ fn render_session_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
             .scroll((state.session_scroll, 0)),
         chunks[0],
     );
+    if show_prompt {
+        capture_and_highlight_selection(
+            f.buffer_mut(),
+            chunks[0],
+            state.text_sel,
+            &mut state.copy_viewport,
+        );
+    } else {
+        state.copy_viewport.clear_area();
+    }
 
     // 2. Bottom interactive dock
     let dock_chunks = Layout::default()
@@ -2109,6 +2157,19 @@ fn render_session_below(f: &mut Frame, area: Rect, state: &mut TuiState, show_pr
     let compact_right = format!("/ {} ?", sym.dot);
     let build_left = |compact: bool| -> Vec<Span<'static>> {
         let mut spans: Vec<Span<'static>> = vec![Span::raw(format!("{}  ", pad_str))];
+        if let Some((ok, ref msg, at)) = state.copy_flash
+            && at.elapsed() < std::time::Duration::from_millis(2500)
+        {
+            spans.push(Span::styled(
+                format!("{} ", if ok { sym.ok } else { sym.err }),
+                if ok { theme.success() } else { theme.danger() },
+            ));
+            spans.push(Span::styled(
+                clip_right_chars(msg, if compact { 24 } else { 52 }, sym.ellipsis),
+                theme.text(),
+            ));
+            return spans;
+        }
         if state.bg_running.is_some() {
             spans.push(Span::styled("esc to interrupt", theme.muted()));
             return spans;
@@ -2353,20 +2414,33 @@ fn render_triage_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
     f.render_widget(Paragraph::new(hrule_line(area.width, theme)), chunks[2]);
 
     // 4. Workspace body
-    match state.workspace {
+    let triage_copy_rect = match state.workspace {
         WorkspaceTab::Findings => render_triage_findings(f, chunks[3], state),
         WorkspaceTab::Sandbox => {
             state.queue_area = Rect::default();
             render_triage_proof(f, chunks[3], state);
+            chunks[3]
         }
         WorkspaceTab::Rules => {
             state.queue_area = Rect::default();
             render_triage_rules(f, chunks[3], state);
+            chunks[3]
         }
         WorkspaceTab::Overview => {
             state.queue_area = Rect::default();
             render_triage_health(f, chunks[3], state);
+            chunks[3]
         }
+    };
+    if state.show_help {
+        state.copy_viewport.clear_area();
+    } else {
+        capture_and_highlight_selection(
+            f.buffer_mut(),
+            triage_copy_rect,
+            state.text_sel,
+            &mut state.copy_viewport,
+        );
     }
 
     // 5. Optional toast & inline `/` filter bar
@@ -2462,14 +2536,14 @@ fn render_triage_screen(f: &mut Frame, area: Rect, state: &mut TuiState) {
     }
 }
 
-fn render_triage_findings(f: &mut Frame, area: Rect, state: &mut TuiState) {
+fn render_triage_findings(f: &mut Frame, area: Rect, state: &mut TuiState) -> Rect {
     let theme = state.theme;
     let sym = theme.symbols();
 
     if state.zoom_source {
         state.queue_area = Rect::default();
         render_source_zoom(f, area, state);
-        return;
+        return area;
     }
 
     // Borderless 2-column vertical rule split (39% left | 1ch vertical rule | rest right)
@@ -2497,6 +2571,7 @@ fn render_triage_findings(f: &mut Frame, area: Rect, state: &mut TuiState) {
         DetailTab::ProofDiff => render_triage_right_proof_diff(f, cols[2], state),
         DetailTab::RuleDocs => render_triage_right_rule_docs(f, cols[2], state),
     }
+    cols[2]
 }
 
 fn render_triage_left_queue(f: &mut Frame, area: Rect, state: &mut TuiState) {
